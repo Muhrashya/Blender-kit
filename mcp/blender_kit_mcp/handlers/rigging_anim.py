@@ -178,6 +178,18 @@ def kit_rig_build_armature(
     }
 
 
+def _iter_action_fcurves(act):
+    if hasattr(act, "fcurves"):
+        for fc in act.fcurves:
+            yield fc
+        return
+    for layer in getattr(act, "layers", []):
+        for strip in getattr(layer, "strips", []):
+            for cb in getattr(strip, "channelbags", []):
+                for fc in getattr(cb, "fcurves", []):
+                    yield fc
+
+
 def kit_pro_motion(
     armature_name: str,
     clip_name: str = "idle_loop",
@@ -199,7 +211,7 @@ def kit_pro_motion(
     if not arm.animation_data:
         arm.animation_data_create()
 
-    act_name = f"AN_{arm.name}_{clip_name}"
+    act_name = clip_name if clip_name.startswith("AN_") else f"AN_{arm.name}_{clip_name}"
     act = bpy.data.actions.get(act_name) or bpy.data.actions.new(name=act_name)
     act.use_fake_user = True
     arm.animation_data.action = act
@@ -239,19 +251,23 @@ def kit_pro_motion(
                 pb.rotation_euler = (ang_x, 0.0, ang_z)
                 pb.keyframe_insert(data_path="rotation_euler", frame=f)
 
-    for fc in getattr(act, "fcurves", []):
+    fcurves = list(_iter_action_fcurves(act))
+    for fc in fcurves:
         for kp in fc.keyframe_points:
             kp.interpolation = 'BEZIER'
             kp.handle_left_type = 'AUTO_CLAMPED'
             kp.handle_right_type = 'AUTO_CLAMPED'
+
+    loop_closed = all(abs(fc.evaluate(frame_start) - fc.evaluate(frame_end)) <= 1e-3 for fc in fcurves) if fcurves else False
 
     return {
         "armature": arm.name,
         "action": act.name,
         "motion_type": motion_type,
         "bones_keyed": len(pbones),
+        "fcurves": len(fcurves),
         "frames": [frame_start, frame_end],
-        "loop_closed": True,
+        "loop_closed": loop_closed,
     }
 
 

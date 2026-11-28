@@ -3,6 +3,8 @@ Declarative Shader, Geometry Nodes & Compositor DAG Builder, Context-Guarded UV 
 Material Presets, and Gleam/Shimmer VFX Handlers for blender-kit v3.0.
 """
 import math
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -15,10 +17,10 @@ except ImportError:
     Vector = None
 
 try:
-    from .session_store import atomic_context_guard
+    from .session_store import atomic_context_guard, resolve_session_dir
     from .modeling_subd import kit_create_primitive
 except ImportError:
-    from session_store import atomic_context_guard
+    from session_store import atomic_context_guard, resolve_session_dir
     from modeling_subd import kit_create_primitive
 
 
@@ -209,6 +211,18 @@ def kit_material_preset(
     _resolve_socket(bsdf.inputs, "base_color").default_value = (*cfg["col"][:3], 1.0)
     _resolve_socket(bsdf.inputs, "roughness").default_value = float(cfg["rough"])
     _resolve_socket(bsdf.inputs, "metallic").default_value = float(cfg["metal"])
+    if preset == "stylized_pbr" and tuple(base_color[:3]) != tuple(secondary_color[:3]):
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 6.0
+        noise.inputs["Detail"].default_value = 4.0
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.25
+        ramp.color_ramp.elements[0].color = (*base_color[:3], 1.0)
+        ramp.color_ramp.elements[1].position = 0.78
+        ramp.color_ramp.elements[1].color = (*secondary_color[:3], 1.0)
+        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], _resolve_socket(bsdf.inputs, "base_color"))
+
     if cfg.get("emit", 0.0) > 0.0:
         em_col = _resolve_socket(bsdf.inputs, "emission")
         if em_col:
@@ -223,12 +237,145 @@ def kit_material_preset(
         else:
             obj.data.materials[0] = mat
 
+    baked_info = None
+    if bake_to_texture and obj is not None:
+        baked_info = kit_bake_maps(
+            lp_obj_name=obj.name,
+            maps=["DIFFUSE", "ROUGHNESS"],
+            texture_size=int(texture_size),
+            asset_name=obj.name,
+        )
+
     return {
         "object": obj.name if obj else None,
         "material": mat.name,
         "preset": preset,
-        "bake_to_texture": bake_to_texture,
+        "bake_to_texture": bool(bake_to_texture),
         "texture_size": texture_size,
+        "baked": baked_info,
+    }
+
+
+def kit_bake_maps(
+    lp_obj_name: str,
+    hp_obj_name: Optional[str] = None,
+    maps: Optional[List[str]] = None,
+    texture_size: int = 1024,
+    cage_extrusion: float = 0.02,
+    max_ray_distance: float = 0.0,
+    margin: int = 8,
+    samples: int = 16,
+    asset_name: Optional[str] = None,
+    output_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    lp_obj = bpy.data.objects.get(lp_obj_name)
+    if not lp_obj or lp_obj.type != 'MESH':
+        return {"error": f"Low-poly mesh '{lp_obj_name}' not found"}
+    hp_obj = bpy.data.objects.get(hp_obj_name) if hp_obj_name else None
+    if hp_obj_name and (not hp_obj or hp_obj.type != 'MESH'):
+        return {"error": f"High-poly mesh '{hp_obj_name}' not found"}
+
+    if not lp_obj.data.uv_layers:
+        kit_uv_unwrap(lp_obj.name, method="auto_seams", texture_size=int(texture_size))
+
+    if not lp_obj.data.materials:
+        mat = bpy.data.materials.new(name=f"MAT_{lp_obj.name}_Bake")
+        mat.use_nodes = True
+        lp_obj.data.materials.append(mat)
+    else:
+        mat = lp_obj.data.materials[0]
+        mat.use_nodes = True
+
+    nt = mat.node_tree
+    req_maps = [m.upper() for m in (maps or (["NORMAL", "AO"] if hp_obj else ["DIFFUSE", "ROUGHNESS"]))]
+    asset = asset_name or lp_obj.name
+    if output_dir:
+        tex_dir = Path(output_dir)
+    else:
+        tex_dir = Path(resolve_session_dir(asset)) / "textures"
+    tex_dir.mkdir(parents=True, exist_ok=True)
+
+    sc = bpy.context.scene
+    prev_engine = sc.render.engine
+    prev_samples = getattr(sc.cycles, "samples", 64) if hasattr(sc, "cycles") else 64
+    prev_device = getattr(sc.cycles, "device", "CPU") if hasattr(sc, "cycles") else "CPU"
+    prev_s2a = sc.render.bake.use_selected_to_active
+    prev_cage = sc.render.bake.cage_extrusion
+    prev_ray = sc.render.bake.max_ray_distance
+    prev_margin = sc.render.bake.margin
+
+    baked_files: List[Dict[str, Any]] = []
+    try:
+        sc.render.engine = 'CYCLES'
+        if hasattr(sc, "cycles"):
+            sc.cycles.device = 'CPU'
+            sc.cycles.samples = max(1, int(samples))
+        b = sc.render.bake
+        b.use_selected_to_active = bool(hp_obj is not None)
+        b.cage_extrusion = float(cage_extrusion)
+        b.max_ray_distance = float(max_ray_distance)
+        b.margin = int(margin)
+        if hasattr(b, "normal_space"):
+            b.normal_space = 'TANGENT'
+
+        extra_sel = [hp_obj] if hp_obj is not None else None
+        with atomic_context_guard(lp_obj, mode="OBJECT", extra_selected=extra_sel):
+            for map_type in req_maps:
+                slot_label = {"DIFFUSE": "BaseColor", "NORMAL": "Normal", "AO": "AO", "ROUGHNESS": "Roughness", "EMIT": "Emission"}.get(map_type, map_type.title())
+                img_name = f"T_{asset}_{slot_label}"
+                img = bpy.data.images.get(img_name)
+                if img is not None:
+                    bpy.data.images.remove(img)
+                img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False)
+                is_color = map_type in ("DIFFUSE", "EMIT")
+                img.colorspace_settings.name = 'sRGB' if is_color else 'Non-Color'
+
+                tex_node = nt.nodes.new("ShaderNodeTexImage")
+                tex_node.name = f"_KIT_BAKE_{slot_label}"
+                tex_node.image = img
+                for n in nt.nodes:
+                    n.select = False
+                tex_node.select = True
+                nt.nodes.active = tex_node
+
+                bake_kwargs: Dict[str, Any] = {"type": map_type, "use_clear": True}
+                if map_type == "DIFFUSE":
+                    bake_kwargs["pass_filter"] = {'COLOR'}
+                bpy.ops.object.bake(**bake_kwargs)
+
+                out_file = tex_dir / f"{img_name}.png"
+                img.filepath_raw = str(out_file)
+                img.file_format = 'PNG'
+                img.save()
+                try:
+                    img.pack()
+                except Exception:
+                    pass
+                nt.nodes.remove(tex_node)
+
+                baked_files.append({
+                    "map": map_type,
+                    "image": img.name,
+                    "color_space": img.colorspace_settings.name,
+                    "path": str(out_file),
+                    "bytes": out_file.stat().st_size if out_file.exists() else 0,
+                })
+    finally:
+        sc.render.engine = prev_engine
+        if hasattr(sc, "cycles"):
+            sc.cycles.samples = prev_samples
+            sc.cycles.device = prev_device
+        sc.render.bake.use_selected_to_active = prev_s2a
+        sc.render.bake.cage_extrusion = prev_cage
+        sc.render.bake.max_ray_distance = prev_ray
+        sc.render.bake.margin = prev_margin
+
+    return {
+        "lp_object": lp_obj.name,
+        "hp_object": hp_obj.name if hp_obj else None,
+        "texture_size": int(texture_size),
+        "maps": baked_files,
+        "pass": bool(baked_files) and all(f["bytes"] > 0 for f in baked_files),
     }
 
 
@@ -387,14 +534,40 @@ def _expand_macro_preset(macro: str) -> Tuple[List[Dict[str, Any]], List[Dict[st
                 {"from_node": "disp", "from_socket": "Displacement", "to_node": "out", "to_socket": "Displacement"},
             ],
         )
-    elif macro in ("gn_surface_scatter", "gn_curve_profile_sweep"):
+    elif macro == "gn_surface_scatter":
         return (
             [
                 {"id": "in", "type": "NodeGroupInput"},
+                {"id": "dist", "type": "GeometryNodeDistributePointsOnFaces", "inputs": {"Density": 12.0}},
+                {"id": "ico", "type": "GeometryNodeMeshIcoSphere", "inputs": {"Radius": 0.12, "Subdivisions": 2}},
+                {"id": "inst", "type": "GeometryNodeInstanceOnPoints"},
+                {"id": "join", "type": "GeometryNodeJoinGeometry"},
                 {"id": "out", "type": "NodeGroupOutput"},
             ],
             [
-                {"from_node": "in", "from_socket": "Geometry", "to_node": "out", "to_socket": "Geometry"},
+                {"from_node": "in", "from_socket": "Geometry", "to_node": "dist", "to_socket": "Mesh"},
+                {"from_node": "dist", "from_socket": "Points", "to_node": "inst", "to_socket": "Points"},
+                {"from_node": "dist", "from_socket": "Rotation", "to_node": "inst", "to_socket": "Rotation"},
+                {"from_node": "ico", "from_socket": "Mesh", "to_node": "inst", "to_socket": "Instance"},
+                {"from_node": "in", "from_socket": "Geometry", "to_node": "join", "to_socket": "Geometry"},
+                {"from_node": "inst", "from_socket": "Instances", "to_node": "join", "to_socket": "Geometry"},
+                {"from_node": "join", "from_socket": "Geometry", "to_node": "out", "to_socket": "Geometry"},
+            ],
+        )
+    elif macro == "gn_curve_profile_sweep":
+        return (
+            [
+                {"id": "in", "type": "NodeGroupInput"},
+                {"id": "prof", "type": "GeometryNodeCurvePrimitiveCircle", "inputs": {"Resolution": 12, "Radius": 0.08}},
+                {"id": "c2m", "type": "GeometryNodeCurveToMesh", "inputs": {"Fill Caps": True}},
+                {"id": "smooth", "type": "GeometryNodeSetShadeSmooth", "inputs": {"Shade Smooth": True}},
+                {"id": "out", "type": "NodeGroupOutput"},
+            ],
+            [
+                {"from_node": "in", "from_socket": "Geometry", "to_node": "c2m", "to_socket": "Curve"},
+                {"from_node": "prof", "from_socket": "Curve", "to_node": "c2m", "to_socket": "Profile Curve"},
+                {"from_node": "c2m", "from_socket": "Mesh", "to_node": "smooth", "to_socket": "Geometry"},
+                {"from_node": "smooth", "from_socket": "Geometry", "to_node": "out", "to_socket": "Geometry"},
             ],
         )
     elif macro == "comp_cinematic_glare_grade":
@@ -420,6 +593,7 @@ def kit_node_graph_build(
     interface_sockets: Optional[List[Dict[str, Any]]] = None,
     macro: Optional[str] = None,
     clear_existing: bool = True,
+    attach_object: Optional[str] = None,
 ) -> Dict[str, Any]:
     ttype = tree_type.upper()
     if macro:
@@ -431,6 +605,7 @@ def kit_node_graph_build(
     links = links or []
 
     # 1. Resolve or create target NodeTree
+    attached_to = None
     if ttype == "SHADER":
         mat = bpy.data.materials.get(target_name) or bpy.data.materials.new(name=target_name)
         mat.use_nodes = True
@@ -448,10 +623,12 @@ def kit_node_graph_build(
                     in_out=isock.get("in_out", "INPUT").upper(),
                     socket_type=isock.get("socket_type", "NodeSocketFloat"),
                 )
-        obj = bpy.data.objects.get(target_name)
-        if obj and obj.type == 'MESH':
+        bind_name = attach_object or target_name
+        obj = bpy.data.objects.get(bind_name)
+        if obj and obj.type in ('MESH', 'CURVE'):
             mod = obj.modifiers.get("KIT_GEONODES") or obj.modifiers.new(name="KIT_GEONODES", type="NODES")
             mod.node_group = nt
+            attached_to = obj.name
     elif ttype == "COMPOSITOR":
         scene = bpy.data.scenes.get(target_name) or bpy.context.scene
         if hasattr(scene, "compositing_node_group"):
@@ -524,6 +701,7 @@ def kit_node_graph_build(
     return {
         "tree_type": ttype,
         "target_name": target_name,
+        "attached_object": attached_to,
         "macro": macro,
         "nodes_created": len(created_nodes),
         "links_created": len(links),

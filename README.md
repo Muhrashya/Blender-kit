@@ -2,11 +2,12 @@
 
 Universal agent skills and bundled **Context-Free Native Creation, SubD, Node-Graph, Rigging & Multi-Agent Swarm MCP** for Blender 3D pipelines (`game_realtime`, `film_cinematic` Catmull-Clark SubD, and `dual_cage` high-to-low baking):
 - Interactive `Q1..Qn` Matt Pocock-style decision interviews
-- **18 Context-Free Native MCP Tools** (`mcp/blender_kit_mcp/`) executing directly on `bpy.data` / `bmesh` without mutating global viewport selection or generating fragile raw Python scripts
+- **20 Context-Free Native MCP Tools** (`mcp/blender_kit_mcp/`, MCP SDK v1 & v2 compatible) executing directly on `bpy.data` / `bmesh` without mutating global viewport selection or generating fragile raw Python scripts
 - **Universal Quad Control Cage & Dual-Target Compiler** (`mesh_subd_and_loops` + `mesh_compile_target`) supporting holding loops, edge creases, Catmull-Clark `SUBSURF`, and smart quads-to-triangles game compilation
-- **Declarative Shader, Geometry Nodes & Compositor Graph Builder** (`node_graph_build`) with version-safe Blender 4.x/5.x socket aliases and macro presets
-- **Declarative Armature, IK, Constraint & Analytical Weight Builder** (`rig_build_armature` + `anim_pro_motion`)
-- **5-Role Multi-Agent Swarm Architecture** (`Orchestrator`, `Modeler`, `Material Maker`, `Rigger/Animator`, and read-only `Isolated Auditor`) with server-side Datablock Leases (`_DATABLOCK_LEASES`)
+- **7-Mode UV Unwrap, Cycles Map Baking & SHIP-Gated Export** (`uv_unwrap_and_pack` + `bake_maps` + `export_asset`) with automatic texel density scaling, high-to-low baking, and Blender-version RNA option introspection
+- **Declarative Shader, Geometry Nodes & Compositor Graph Builder** (`node_graph_build`) with version-safe Blender 4.x/5.x socket aliases, `attach_object` binding, and 6 real macro presets
+- **Declarative Armature, IK, Constraint & Analytical Weight Builder** (`rig_build_armature` + `anim_pro_motion`, Blender 3/4/5 slotted-action safe)
+- **5-Role Multi-Agent Swarm Architecture** (`Orchestrator`, `Modeler`, `Material Maker`, `Rigger/Animator`, and permanently read-only `Isolated Auditor`) with server-side Datablock Leases (`_DATABLOCK_LEASES`), privilege-escalation guards, and overlap rejection
 - **Zero-Footprint OS App-Data Session Vault** (`session_manage`) keyed to `.blend` scene UUID and mirrored into `bpy.data.texts[".blender_kit_session"]` so your working folder stays 100% clean
 
 Contains **21 specialized skills** and **9 universal object archetypes** coordinated through a single router command: `/blender`.
@@ -20,8 +21,8 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 
 ## Key Capabilities (v3.0)
 
-1. **18 Context-Free Native MCP Tools (`mcp/blender_kit_mcp/`)**:
-   Executes primitive creation, BMesh modeling (`bevel`, `extrude`, `inset`, `subdivide_edges`, `bisect`, `taper_twist`, `spin_lathe`, `symmetrize`), SubD holding loops and creases (`mesh_subd_and_loops`), dual-target compilation (`mesh_compile_target`), isolated single-modifier evaluation (`mesh_modifier`), declarative Shader/Geometry/Compositor graphs (`node_graph_build`), batch Armature/IK/KDTree-weight rigging (`rig_build_armature`), and read-only isolated audits (`audit_run_isolated`) via native JSON-RPC handlers.
+1. **20 Context-Free Native MCP Tools (`mcp/blender_kit_mcp/`)**:
+   Executes primitive creation, BMesh modeling (`bevel`, `extrude`, `inset`, `subdivide_edges`, `bisect`, `taper_twist`, `spin_lathe`, `symmetrize`), SubD holding loops and creases (`mesh_subd_and_loops`), dual-target compilation (`mesh_compile_target`), isolated single-modifier evaluation (`mesh_modifier`), 7-mode UV unwrap & texel scaling (`uv_unwrap_and_pack`), Cycles HP→LP and procedural baking (`bake_maps`), declarative Shader/Geometry/Compositor graphs (`node_graph_build`), batch Armature/IK/KDTree-weight rigging (`rig_build_armature`), Blender 4/5 layered-action animation (`anim_pro_motion`), read-only isolated audits (`audit_run_isolated`), and SHIP-gated export (`export_asset`) via native JSON-RPC handlers.
 2. **5-Role Multi-Agent Swarm on the Same Asset (`swarm-protocol.md`)**:
    - **Phase 1 (Lease-Isolated Parallel Datablock Authoring):** `Modeler(s)` author `SM_<Asset>_<Part_k>`, `Material Maker` authors standalone `MAT_<Asset>_*` node graphs, and `Rigger/Animator` authors `ARM_<Asset>` bones/IK and `AN_<Asset>_*` clips concurrently under `_DATABLOCK_LEASES`.
    - **Phase 2 (Assembly Barrier & Isolated Audit):** `Orchestrator` binds materials, UVs, and skin weights, and dispatches the read-only `Isolated Auditor` (`audit_run_isolated` + `look`).
@@ -87,18 +88,20 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 | 4 | `mesh_bmesh_edit` | `kit_bmesh_edit` | `kit_bmesh_edit` | Context-free BMesh operations: `bevel`, `extrude`, `inset`, `subdivide_edges`, `bisect`, `taper_twist`, `spin_lathe`, `symmetrize`. |
 | 5 | `mesh_subd_and_loops` | `kit_subd_and_loops` | `kit_subd_and_loops` | Pure-BMesh SubD cage tools: `add_holding_loops` (`segments=2, profile=1.0`), `set_crease`, `set_bevel_weight`, `bridge_loops`, `grid_fill`, `setup_subsurf`. |
 | 6 | `mesh_compile_target` | `kit_compile_target` | `kit_compile_target` | Compiles a Universal Quad Control Cage for `game_realtime`, `film_cinematic` (SubD), or `dual_cage` (`_HP` + `_LP`) while backing up `.kit_cage_<obj>`. |
-| 7 | `mesh_transform_and_assemble` | `kit_transform_and_assemble` | `kit_transform_and_assemble` | Applies location/rotation/scale in pure BMesh, sets origins (`BOTTOM_CENTER`, `GEOMETRY_CENTER`, `WORLD_ORIGIN`), joins meshes, and assigns material slots. |
-| 8 | `mesh_modifier` | `kit_modifier` | `kit_modifier` | Adds, applies (via isolated single-modifier dependency-graph evaluation), or removes modifiers (`BEVEL`, `SUBSURF`, `MIRROR`, `SOLIDIFY`, `ARRAY`, `BOOLEAN`, etc.). |
-| 9 | `curve_create_tube` | `kit_curve_tube` | `kit_curve_tube` | Builds 3D spline tubes, cables, pipes, hilts, horns, branches, or hair strips with radius taper. |
-| 10 | `node_graph_build` | `kit_node_graph_build` | `kit_node_graph_build` | Builds declarative `SHADER`, `GEOMETRY`, and `COMPOSITOR` node graphs with version-safe socket aliases and 6 built-in macros (`triplanar_pbr`, `edge_cavity_wear`, `subd_micro_displacement`, `gn_surface_scatter`, `gn_curve_profile_sweep`, `comp_cinematic_glare_grade`). |
-| 11 | `uv_unwrap_and_pack` | `kit_uv_unwrap` | `kit_uv_unwrap` | Context-guarded auto-seam marking, `ANGLE_BASED` / `smart_project` / `cube_project` unwrapping, and island packing. |
-| 12 | `material_apply_preset` | `kit_material_preset` | `kit_material_preset` | Creates standalone or object-bound Principled BSDF presets (`metal_steel`, `gold_trim`, `wood_warm`, `stone_slate`, `crystal_glow`, `foliage_leaf`, `stylized_pbr`). |
-| 13 | `surface_add_gleam_effect` | `kit_add_gleam_effect` | `surface_add_gleam_effect` | Authors animated diagonal emission sweeps (`shader_sweep`) or 3D diamond starburst glints (`starburst_mesh`). |
-| 14 | `rig_build_armature` | `kit_rig_build_armature` | `kit_rig_build_armature` | Context-guarded batch `EditBone` creation, `PoseBone` constraints (`IK`, `COPY_ROTATION`, `DAMPED_TRACK`, etc.), and analytical `ENVELOPE_KDTREE` / `RIGID_BONE` / `AUTO_HEAT` weight binding. |
-| 15 | `anim_pro_motion` | `kit_pro_motion` | `anim_pro_motion` | Generates phase-offset `overlapping_wave`, `floating_idle`, and 5-phase `attack_anticipation` clips with `AUTO_CLAMPED` Bezier handles. |
-| 16 | `mesh_clean_and_strip_shells` | `kit_clean_and_strip_shells` | `mesh_clean_and_strip_shells` | Welds seams (`0.5mm`), BVH-raycasts to strip hidden inner duplicate AI shells, and clears custom split normals. |
-| 17 | `topo_optimize_quads_to_tris` | `kit_optimize_quads_to_tris` | `topo_optimize_quads_to_tris` | Preserves 3-ring quad loops around joints, dissolves coplanar loops, and beauty-triangulates static facets. |
-| 18 | `audit_run_isolated` | `kit_audit_run_isolated` | `kit_audit_run_isolated` | Runs read-only context-free `mesh`, `topology`, `visual_match`, and `rig` audits on explicit object lists and writes JSON reports to the Session Vault. |
+| 7 | `mesh_transform_and_assemble` | `kit_transform_and_assemble` | `kit_transform_and_assemble` | Applies location/rotation/scale in pure BMesh, sets origins (`BOTTOM_CENTER`, `GEOMETRY_CENTER`, `WORLD_ORIGIN`), joins meshes while preserving material slots & vertex groups, and assigns material slots. |
+| 8 | `mesh_modifier` | `kit_modifier` | `kit_modifier` | Adds, configures (including RNA object pointers like `Shrinkwrap.target`), single-applies via depsgraph evaluation, or removes modifiers (`BEVEL`, `SUBSURF`, `MIRROR`, `SOLIDIFY`, `SHRINKWRAP`, `ARRAY`, `BOOLEAN`, etc.). |
+| 9 | `curve_create_tube` | `kit_curve_tube` | `kit_curve_tube` | Builds 3D spline tubes, cables, pipes, hilts, horns, branches, or hair strips with radius taper and exact mesh naming. |
+| 10 | `node_graph_build` | `kit_node_graph_build` | `kit_node_graph_build` | Builds declarative `SHADER`, `GEOMETRY` (with `attach_object`), and Blender 4/5 `COMPOSITOR` node graphs with version-safe socket aliases and 6 real macros (`triplanar_pbr`, `edge_cavity_wear`, `subd_micro_displacement`, `gn_surface_scatter`, `gn_curve_profile_sweep`, `comp_cinematic_glare_grade`). |
+| 11 | `uv_unwrap_and_pack` | `kit_uv_unwrap` | `kit_uv_unwrap` | Context-guarded 7-mode UV unwrap (`auto_seams`, `conformal`, `smart_project`, `cube_project`, `cylinder_project`, `sphere_project`, `zero_bleed_facet_atlas`), island packing, and optional `scale_to_target_density`. |
+| 12 | `material_apply_preset` | `kit_material_preset` | `kit_material_preset` | Creates standalone or object-bound Principled BSDF presets (`metal_steel`, `gold_trim`, `wood_warm`, `stone_slate`, `crystal_glow`, `foliage_leaf`, `stylized_pbr` with 2-tone noise gradient) and optional `bake_to_texture`. |
+| 13 | `bake_maps` | `kit_bake_maps` | `kit_bake_maps` | Runs Cycles high-to-low (`hp_obj_name -> lp_obj_name`) or procedural baking (`NORMAL`, `AO`, `DIFFUSE`, `ROUGHNESS`, `EMIT`) inside `atomic_context_guard`, saving & packing PNGs into the Session Vault. |
+| 14 | `surface_add_gleam_effect` | `kit_add_gleam_effect` | `surface_add_gleam_effect` | Authors animated diagonal emission sweeps (`shader_sweep`) or 3D diamond starburst glints (`starburst_mesh`). |
+| 15 | `rig_build_armature` | `kit_rig_build_armature` | `kit_rig_build_armature` | Context-guarded batch `EditBone` creation, `PoseBone` constraints (`IK`, `COPY_ROTATION`, `DAMPED_TRACK`, etc.), and analytical `ENVELOPE_KDTREE` / `RIGID_BONE` / `AUTO_HEAT` weight binding. |
+| 16 | `anim_pro_motion` | `kit_pro_motion` | `anim_pro_motion` | Generates phase-offset `overlapping_wave`, `floating_idle`, and 5-phase `attack_anticipation` clips with `AUTO_CLAMPED` Bezier handles across Blender 3/4/5 slotted actions. |
+| 17 | `mesh_clean_and_strip_shells` | `kit_clean_and_strip_shells` | `mesh_clean_and_strip_shells` | Welds seams (`0.5mm`), BVH-raycasts to strip hidden inner duplicate AI shells, and clears custom split normals. |
+| 18 | `topo_optimize_quads_to_tris` | `kit_optimize_quads_to_tris` | `topo_optimize_quads_to_tris` | Preserves 3-ring quad loops around joints, dissolves coplanar loops, and beauty-triangulates static facets. |
+| 19 | `audit_run_isolated` | `kit_audit_run_isolated` | `kit_audit_run_isolated` | Runs read-only context-free `mesh`, `topology`, `uv`, `visual_match` (multi-material), `rig`, `anim` (Blender 5.x safe), `naming`, and `all` audits, recording `SHIP`/`NO-SHIP` verdicts to the Session Vault. |
+| 20 | `export_asset` | `kit_export_asset` | `kit_export_asset` | Exports verified deliverables (`GLB`, `GLTF`, `FBX`, `USD`, `ALEMBIC`) inside `atomic_context_guard` with version-safe RNA option filtering and `last_qa_verdict == "SHIP"` enforcement. |
 
 ---
 
@@ -107,9 +110,11 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 ```bash
 npm run sync             # Bundle mcp/blender_kit_mcp/handlers/*.py -> blender_kit_ops.py
 npm run validate         # Lint all 21 skill definition files and cross-references (0 warnings, 0 errors)
-npm run test             # Run Python unit & 5-role swarm lease tests (tests/test_v3_handlers.py)
+npm run test             # Run unit, 20-tool FastMCP parity, lease escalation & Blender 5.x action tests
 npm run check            # Run sync + validate + python compileall + unit tests
 npm run bundle:chatgpt   # Build bundled documentation files for ChatGPT
+# Headless live Blender verification (tested 105/105 PASS on Blender 4.4.1 & 5.3.0):
+blender --background --factory-startup --python tests/blender_smoke.py
 ```
 
 ## License

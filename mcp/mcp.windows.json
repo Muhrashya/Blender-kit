@@ -1,5 +1,6 @@
 {
   "mcpServers": {
-    "blender": { "command": "cmd", "args": ["/c", "uvx", "blender-mcp"] }
+    "blender": { "command": "cmd", "args": ["/c", "uvx", "blender-mcp"] },
+    "blender-kit": { "command": "cmd", "args": ["/c", "uv", "run", "--directory", "./mcp/blender_kit_mcp", "blender-kit-mcp"] }
   }
 }

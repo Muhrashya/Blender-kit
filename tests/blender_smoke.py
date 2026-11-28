@@ -69,6 +69,12 @@ run("modifier add+apply SHRINKWRAP", "kit_modifier", obj_name="SM_icosphere", ac
 run("curve tube", "kit_curve_tube", name="SM_Tube", points=[[0, 0, 0], [0, 1, 1], [0, 2, 0]],
     check=lambda r: "SM_Tube" in bpy.data.objects and bpy.data.objects["SM_Tube"].type == "MESH")
 run("transform/assemble", "kit_transform_and_assemble", obj_name="SM_cone", set_origin="BOTTOM_CENTER")
+run("join preserve mats+vgs A", "kit_create_primitive", name="SM_JoinA", shape="box", location=[0, 0, 0], bone_name="boneA")
+run("join preserve mats+vgs B", "kit_create_primitive", name="SM_JoinB", shape="box", location=[2, 0, 0], bone_name="boneB")
+run("mat JoinA", "kit_material_preset", obj_name="SM_JoinA", preset="metal_steel", material_name="MAT_JoinA")
+run("mat JoinB", "kit_material_preset", obj_name="SM_JoinB", preset="gold_trim", material_name="MAT_JoinB")
+run("join A+B", "kit_transform_and_assemble", obj_name="SM_JoinA", join_objects=["SM_JoinB"],
+    check=lambda r: len(bpy.data.objects["SM_JoinA"].data.materials) == 2 and len(bpy.data.objects["SM_JoinA"].vertex_groups) == 2)
 
 # Topology
 run("clean shells", "kit_clean_and_strip_shells", obj_name="SM_torus")
@@ -94,10 +100,16 @@ run("gleam shader_sweep", "kit_add_gleam_effect", obj_name="SM_crystal_shard", m
 run("gleam starburst_mesh", "kit_add_gleam_effect", obj_name="SM_crystal_shard", mode="starburst_mesh")
 for macro, tt, target in [("triplanar_pbr", "SHADER", "MAT_Tri"), ("edge_cavity_wear", "SHADER", "MAT_Wear"),
                           ("subd_micro_displacement", "SHADER", "MAT_Disp"),
-                          ("gn_surface_scatter", "GEOMETRY", "SM_arch"),
-                          ("gn_curve_profile_sweep", "GEOMETRY", "SM_fang"),
+                          ("gn_surface_scatter", "GEOMETRY", "GN_Arch_Scatter"),
+                          ("gn_curve_profile_sweep", "GEOMETRY", "GN_Fang_Sweep"),
                           ("comp_cinematic_glare_grade", "COMPOSITOR", "Scene")]:
-    run(f"node macro {macro}", "kit_node_graph_build", tree_type=tt, target_name=target, macro=macro)
+    extra = {"attach_object": "SM_arch"} if macro == "gn_surface_scatter" else ({"attach_object": "SM_fang"} if macro == "gn_curve_profile_sweep" else {})
+    run(f"node macro {macro}", "kit_node_graph_build", tree_type=tt, target_name=target, macro=macro, **extra,
+        check=lambda r, m=macro: r.get("nodes_created", 0) >= 3 and (not extra or r.get("attached_object") == extra["attach_object"]))
+
+run("bake maps procedural", "kit_bake_maps", lp_obj_name="SM_UV_auto_seams", maps=["DIFFUSE"],
+    texture_size=128, samples=4, asset_name="SmokeBake",
+    check=lambda r: r.get("pass") is True and len(r.get("maps", [])) == 1 and r["maps"][0]["bytes"] > 0)
 
 def _comp_ok(_r):
     sc = bpy.context.scene
@@ -133,6 +145,20 @@ for at in ["mesh", "topology", "uv", "visual_match", "anim", "naming", "all"]:
         check=lambda r: "results" in r and r["results"])
 run("audit rig", "kit_audit_run_isolated", audit_type="rig", target_objects=["SK_Arm"],
     armature_name="ARM_ENVELOPE_KDTREE")
+
+# Export SHIP gate + actual GLB export
+session_store.mirror_state_to_blend({"last_qa_verdict": "NO-SHIP"})
+exp_blocked = H["kit_export_asset"](objects=["SM_UV_auto_seams"], asset_name="SmokeExp", fmt="GLB", require_ship=True)
+ok_blk = bool(exp_blocked.get("error")) and not exp_blocked.get("export_ok")
+results.append(("export blocked without SHIP", ok_blk, exp_blocked if not ok_blk else ""))
+print(("PASS " if ok_blk else "FAIL ") + "export blocked without SHIP")
+
+run("audit all SHIP", "kit_audit_run_isolated", audit_type="all", target_objects=["SM_UV_auto_seams"],
+    asset_name="SmokeExp", check=lambda r: r.get("verdict") == "SHIP")
+exp_out = os.path.join(tempfile.mkdtemp(), "SmokeExp.glb")
+run("export GLB after SHIP", "kit_export_asset", objects=["SM_UV_auto_seams"], asset_name="SmokeExp",
+    fmt="GLB", output_path=exp_out, require_ship=True,
+    check=lambda r: r.get("export_ok") is True and r.get("bytes", 0) > 0)
 
 # Checkpoint (needs a saved file path)
 tmp_blend = os.path.join(tempfile.mkdtemp(), "smoke.blend")

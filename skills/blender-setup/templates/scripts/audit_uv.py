@@ -1,14 +1,20 @@
-# audit_uv.py - UV coverage and texel density per selected mesh. Prints JSON.
+# audit_uv.py - context-free UV coverage and texel density per mesh. Prints JSON.
 import bpy, bmesh, json, math
 
-TEXTURE_PX = 512          # texture size this object will use
+TEXTURE_PX = 1024         # texture size this object will use
 TARGET_DENSITY = 256      # px per meter from config.md
 TOLERANCE = 0.20          # +-20 percent
+TARGETS = []              # Explicit list of object names, "SELECTED", or [] = all visible meshes
+
+if TARGETS == "SELECTED":
+    objs = [o for o in bpy.context.selected_objects if o.type == "MESH"]
+elif isinstance(TARGETS, (list, tuple)) and len(TARGETS) > 0:
+    objs = [bpy.data.objects[n] for n in TARGETS if n in bpy.data.objects and bpy.data.objects[n].type == "MESH"]
+else:
+    objs = [o for o in bpy.context.scene.objects if o.type == "MESH" and o.visible_get()]
 
 out = []
-for obj in bpy.context.selected_objects:
-    if obj.type != "MESH":
-        continue
+for obj in objs:
     bm = bmesh.new()
     bm.from_mesh(obj.data)
     uv = bm.loops.layers.uv.active

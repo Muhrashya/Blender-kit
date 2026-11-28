@@ -189,10 +189,27 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     agent_role = params.get("agent_role", "orchestrator")
 
     # The auditor is read-only at all times, not only while leases are active.
-    if agent_role == "auditor":
+    if cmd_type == "kit_session_manage":
+        act = params.get("action", "init")
+        eff_caller = params.get("caller_role")
+        if eff_caller is None:
+            eff_caller = "orchestrator" if act in ("acquire_lease", "release_lease") else agent_role
+        if eff_caller == "auditor":
+            if act == "get_state":
+                return None
+            return {
+                "status": "error",
+                "code": "LEASE_VIOLATION",
+                "message": f"Role 'auditor' is READ_ONLY and cannot execute kit_session_manage action '{act}'.",
+            }
+        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints") and eff_caller != "orchestrator":
+            return {
+                "status": "error",
+                "code": "LEASE_VIOLATION",
+                "message": f"Role '{eff_caller}' cannot execute kit_session_manage action '{act}'; orchestrator only.",
+            }
+    elif agent_role == "auditor":
         if cmd_type in ("kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
-            return None
-        if cmd_type == "kit_session_manage" and params.get("action", "get_state") == "get_state":
             return None
         return {
             "status": "error",
@@ -214,6 +231,9 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if agent_role == "orchestrator":
         return None
 
+    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+        return None
+
     lease_info = _DATABLOCK_LEASES.get(agent_role)
     if not lease_info:
         return {
@@ -224,11 +244,11 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     prefixes: List[str] = lease_info.get("prefixes", [])
     candidates: List[str] = []
-    for key in ("name", "obj_name", "target_name", "material_name", "armature_name"):
+    for key in ("name", "obj_name", "target_name", "material_name", "armature_name", "lp_obj_name", "attach_object"):
         val = params.get(key)
         if isinstance(val, str) and val:
             candidates.append(val)
-    for list_key in ("join_objects", "bind_meshes"):
+    for list_key in ("join_objects", "bind_meshes", "assign_materials", "objects"):
         val_list = params.get(list_key)
         if isinstance(val_list, list):
             for item in val_list:
@@ -236,6 +256,13 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     candidates.append(item)
                 elif isinstance(item, dict) and item.get("mesh_name"):
                     candidates.append(str(item["mesh_name"]))
+
+    if not candidates:
+        return {
+            "status": "error",
+            "code": "LEASE_VIOLATION",
+            "message": f"Role '{agent_role}' command '{cmd_type}' requires an explicit leased datablock target.",
+        }
 
     for target in candidates:
         if not any(target.startswith(pfx) for pfx in prefixes):
@@ -371,7 +398,18 @@ def kit_session_manage(
         }
 
     elif action == "acquire_lease":
-        prefixes = list(lease_prefixes or [])
+        prefixes = [p for p in (lease_prefixes or []) if isinstance(p, str) and p]
+        for other_role, info in _DATABLOCK_LEASES.items():
+            if other_role == agent_role:
+                continue
+            for existing_pfx in info.get("prefixes", []):
+                for new_pfx in prefixes:
+                    if new_pfx.startswith(existing_pfx) or existing_pfx.startswith(new_pfx):
+                        return {
+                            "error": f"Lease conflict: prefix '{new_pfx}' for '{agent_role}' overlaps '{existing_pfx}' held by '{other_role}'.",
+                            "code": "LEASE_CONFLICT",
+                            "active_leases": list(_DATABLOCK_LEASES.keys()),
+                        }
         _DATABLOCK_LEASES[agent_role] = {
             "prefixes": prefixes,
             "acquired_at": time.time(),

@@ -19,9 +19,21 @@ except ImportError:
     Vector = None
 
 try:
-    from .session_store import resolve_session_dir
+    from .session_store import resolve_session_dir, mirror_state_to_blend
 except ImportError:
-    from session_store import resolve_session_dir
+    from session_store import resolve_session_dir, mirror_state_to_blend
+
+
+def _iter_action_fcurves_audit(act):
+    if hasattr(act, "fcurves"):
+        for fc in act.fcurves:
+            yield fc
+        return
+    for layer in getattr(act, "layers", []):
+        for strip in getattr(layer, "strips", []):
+            for cb in getattr(strip, "channelbags", []):
+                for fc in getattr(cb, "fcurves", []):
+                    yield fc
 
 
 def _resolve_target_meshes(target_objects: Optional[List[str]] = None) -> List[Any]:
@@ -157,20 +169,21 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
 
         bleed_faces = 0
         uv_layer = mesh.uv_layers.active
-        img = None
-        if mesh.materials:
-            mat = mesh.materials[0]
-            if mat and mat.use_nodes:
+        slot_images: Dict[int, Any] = {}
+        for slot_idx, mat in enumerate(mesh.materials):
+            if mat and mat.use_nodes and mat.node_tree:
                 for n in mat.node_tree.nodes:
-                    if n.type == "TEX_IMAGE" and n.image:
-                        img = n.image
+                    if n.type == "TEX_IMAGE" and n.image and n.image.size[0] > 0 and n.image.size[1] > 0:
+                        slot_images[slot_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:])
                         break
 
-        if uv_layer and img and img.size[0] > 0 and img.size[1] > 0:
-            W, H = img.size
-            px = img.pixels[:]
+        if uv_layer and slot_images:
             uv_data = uv_layer.data
             for poly in mesh.polygons:
+                img_entry = slot_images.get(poly.material_index) or slot_images.get(0)
+                if not img_entry:
+                    continue
+                W, H, px = img_entry
                 cols = []
                 for li in poly.loop_indices:
                     uv = uv_data[li].uv
@@ -271,24 +284,26 @@ def _audit_anim_isolated(loop_suffix: str = "_loop", root_bone: Optional[str] = 
     actions_out = []
     for a in getattr(bpy.data, "actions", []):
         f0, f1 = a.frame_range
+        fcurves = list(_iter_action_fcurves_audit(a))
         row: Dict[str, Any] = {
             "action": a.name,
             "frame_start": f0,
             "frame_end": f1,
             "frames": int(f1 - f0) + 1,
             "duration_s": round((f1 - f0) / max(1, fps), 3),
+            "fcurves": len(fcurves),
         }
-        if a.name.endswith(loop_suffix) and hasattr(a, "fcurves"):
+        if a.name.endswith(loop_suffix):
             bad = []
-            for fc in a.fcurves:
+            for fc in fcurves:
                 d = abs(fc.evaluate(f0) - fc.evaluate(f1))
                 if d > 1e-3:
                     bad.append({"channel": f"{fc.data_path}[{fc.array_index}]", "diff": round(d, 4)})
             row["loop_open_channels"] = bad[:20]
-            row["loop_closed"] = not bad
-        if root_bone and hasattr(a, "fcurves"):
+            row["loop_closed"] = (len(fcurves) > 0) and (not bad)
+        if root_bone:
             p = f'pose.bones["{root_bone}"].location'
-            row["root_location_drift_xyz"] = [round(fc.evaluate(f1) - fc.evaluate(f0), 4) for fc in a.fcurves if fc.data_path == p]
+            row["root_location_drift_xyz"] = [round(fc.evaluate(f1) - fc.evaluate(f0), 4) for fc in fcurves if fc.data_path == p]
         actions_out.append(row)
     return {
         "audit": "anim",
@@ -385,6 +400,14 @@ def kit_audit_run_isolated(
         audit_file = asset_dir / "audit" / f"audit_{atype}.json"
         audit_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         payload["report_path"] = str(audit_file)
+        if atype == "all":
+            verdict = "SHIP" if overall_pass else "NO-SHIP"
+            payload["verdict"] = verdict
+            mirror_state_to_blend({
+                "last_qa_asset": asset_name,
+                "last_qa_verdict": verdict,
+                "last_qa_target_mode": target_mode,
+            })
     except Exception:
         pass
 

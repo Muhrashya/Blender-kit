@@ -13,12 +13,13 @@ Objects to export (names) | formats (from engine.md preferred) | clips (animated
 ## Steps
 1. GATE: read state.md; any STALE or FAIL stage -> stop, route to it.
 2. PROFILE: read engine.md. List every UNVERIFIED or [RECALLED] row that this export depends on; show it to the user in the report.
-3. CHECKPOINT (`checkpoint.py`, STAGE = "pre-export").
+3. CHECKPOINT (`workflow_checkpoint(asset_name=..., tag="pre-export")` or `checkpoint.py`).
 4. PREPARE a clean selection per `references/exporters.md` section 1 (deliverables only; no references, cameras, lights, simulation objects, helper bones).
 5. TRIANGULATE only if engine.md says so (export copy or exporter option; never the working mesh).
-6. OPTIONS: read the engine.md Export call; introspect the exporter properties for THIS Blender version (exporters.md section 2); `export_asset.py` drops unsupported keys and reports them.
-7. RUN `docs/blender/scripts/export_asset.py` (FORMAT, OBJECTS, OUT_PATH, OPTIONS). Require `EXPORT_OK=True` and a non-empty file.
-8. VERIFY in Blender: re-import into a temporary scene or inspect the file size and object list (exporters.md section 3).
+6. OPTIONS & NATIVE EXPORT (`export_asset` / `kit_export_asset` in `docs/blender/scripts/blender_kit_ops.py`):
+   - Call MCP tool `export_asset(objects=[...], asset_name=..., fmt="GLB"|"FBX"|"USD"|"ALEMBIC", options=..., require_ship=True)` (or `docs/blender/scripts/export_asset.py` in script mode).
+   - `export_asset` verifies `last_qa_verdict == "SHIP"`, introspects supported exporter RNA properties for THIS Blender version, drops unsupported keys and reports them, and requires `export_ok=True` with `bytes > 0`.
+7. VERIFY in Blender: re-import into a temporary scene or inspect the file size and object list (exporters.md section 3).
 9. REPORT: file paths, bytes, options used, options dropped, engine.md rows relied on that are UNVERIFIED/[RECALLED], and the engine import test steps from engine.md.
 10. LOG: assets.md row (Status SHIP, date), state.md.
 

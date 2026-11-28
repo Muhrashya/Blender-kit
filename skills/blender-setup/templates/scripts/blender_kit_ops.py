@@ -193,10 +193,27 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     agent_role = params.get("agent_role", "orchestrator")
 
     # The auditor is read-only at all times, not only while leases are active.
-    if agent_role == "auditor":
+    if cmd_type == "kit_session_manage":
+        act = params.get("action", "init")
+        eff_caller = params.get("caller_role")
+        if eff_caller is None:
+            eff_caller = "orchestrator" if act in ("acquire_lease", "release_lease") else agent_role
+        if eff_caller == "auditor":
+            if act == "get_state":
+                return None
+            return {
+                "status": "error",
+                "code": "LEASE_VIOLATION",
+                "message": f"Role 'auditor' is READ_ONLY and cannot execute kit_session_manage action '{act}'.",
+            }
+        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints") and eff_caller != "orchestrator":
+            return {
+                "status": "error",
+                "code": "LEASE_VIOLATION",
+                "message": f"Role '{eff_caller}' cannot execute kit_session_manage action '{act}'; orchestrator only.",
+            }
+    elif agent_role == "auditor":
         if cmd_type in ("kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
-            return None
-        if cmd_type == "kit_session_manage" and params.get("action", "get_state") == "get_state":
             return None
         return {
             "status": "error",
@@ -218,6 +235,9 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if agent_role == "orchestrator":
         return None
 
+    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+        return None
+
     lease_info = _DATABLOCK_LEASES.get(agent_role)
     if not lease_info:
         return {
@@ -228,11 +248,11 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     prefixes: List[str] = lease_info.get("prefixes", [])
     candidates: List[str] = []
-    for key in ("name", "obj_name", "target_name", "material_name", "armature_name"):
+    for key in ("name", "obj_name", "target_name", "material_name", "armature_name", "lp_obj_name", "attach_object"):
         val = params.get(key)
         if isinstance(val, str) and val:
             candidates.append(val)
-    for list_key in ("join_objects", "bind_meshes"):
+    for list_key in ("join_objects", "bind_meshes", "assign_materials", "objects"):
         val_list = params.get(list_key)
         if isinstance(val_list, list):
             for item in val_list:
@@ -240,6 +260,13 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     candidates.append(item)
                 elif isinstance(item, dict) and item.get("mesh_name"):
                     candidates.append(str(item["mesh_name"]))
+
+    if not candidates:
+        return {
+            "status": "error",
+            "code": "LEASE_VIOLATION",
+            "message": f"Role '{agent_role}' command '{cmd_type}' requires an explicit leased datablock target.",
+        }
 
     for target in candidates:
         if not any(target.startswith(pfx) for pfx in prefixes):
@@ -375,7 +402,18 @@ def kit_session_manage(
         }
 
     elif action == "acquire_lease":
-        prefixes = list(lease_prefixes or [])
+        prefixes = [p for p in (lease_prefixes or []) if isinstance(p, str) and p]
+        for other_role, info in _DATABLOCK_LEASES.items():
+            if other_role == agent_role:
+                continue
+            for existing_pfx in info.get("prefixes", []):
+                for new_pfx in prefixes:
+                    if new_pfx.startswith(existing_pfx) or existing_pfx.startswith(new_pfx):
+                        return {
+                            "error": f"Lease conflict: prefix '{new_pfx}' for '{agent_role}' overlaps '{existing_pfx}' held by '{other_role}'.",
+                            "code": "LEASE_CONFLICT",
+                            "active_leases": list(_DATABLOCK_LEASES.keys()),
+                        }
         _DATABLOCK_LEASES[agent_role] = {
             "prefixes": prefixes,
             "acquired_at": time.time(),
@@ -1035,17 +1073,49 @@ def kit_transform_and_assemble(
     bm = bmesh.new()
     bm.from_mesh(mesh)
 
-    # 1. Join additional mesh objects in pure BMesh
+    # 1. Join additional mesh objects in pure BMesh while preserving material slots & vertex groups
     if join_objects:
         inv_target = obj.matrix_world.inverted()
+        dst_mats = list(mesh.materials)
+        dst_deform = bm.verts.layers.deform.verify()
         for src_name in join_objects:
             src_obj = bpy.data.objects.get(src_name)
             if not src_obj or src_obj.type != 'MESH' or src_obj == obj:
                 continue
+
+            # Map source material indices into destination mesh.materials
+            mat_remap: Dict[int, int] = {}
+            for s_idx, smat in enumerate(src_obj.data.materials):
+                if smat is None:
+                    mat_remap[s_idx] = 0
+                elif smat in dst_mats:
+                    mat_remap[s_idx] = dst_mats.index(smat)
+                else:
+                    mesh.materials.append(smat)
+                    dst_mats.append(smat)
+                    mat_remap[s_idx] = len(dst_mats) - 1
+
+            # Map source vertex group indices into destination obj.vertex_groups
+            vg_remap: Dict[int, int] = {}
+            for svg in src_obj.vertex_groups:
+                dvg = obj.vertex_groups.get(svg.name) or obj.vertex_groups.new(name=svg.name)
+                vg_remap[svg.index] = dvg.index
+
             rel_mat = inv_target @ src_obj.matrix_world
             temp_bm = bmesh.new()
             temp_bm.from_mesh(src_obj.data)
             bmesh.ops.transform(temp_bm, matrix=rel_mat, verts=temp_bm.verts)
+            for f in temp_bm.faces:
+                f.material_index = mat_remap.get(f.material_index, 0)
+            if vg_remap:
+                src_deform = temp_bm.verts.layers.deform.active
+                if src_deform is not None:
+                    for v in temp_bm.verts:
+                        remapped = {vg_remap[k]: w for k, w in v[src_deform].items() if k in vg_remap}
+                        v[src_deform].clear()
+                        for k, w in remapped.items():
+                            v[src_deform][k] = w
+
             temp_mesh = bpy.data.meshes.new("_tmp_join")
             temp_bm.to_mesh(temp_mesh)
             temp_bm.free()
@@ -1078,14 +1148,15 @@ def kit_transform_and_assemble(
         xs = [v.co.x for v in bm.verts]
         ys = [v.co.y for v in bm.verts]
         zs = [v.co.z for v in bm.verts]
+        local_to_parent = obj.matrix_basis.to_3x3()
         if set_origin == "BOTTOM_CENTER":
             pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), min(zs)))
             bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += pivot
+            obj.location += local_to_parent @ pivot
         elif set_origin == "GEOMETRY_CENTER":
             pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.5 * (min(zs) + max(zs))))
             bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += pivot
+            obj.location += local_to_parent @ pivot
         elif set_origin == "WORLD_ORIGIN":
             bmesh.ops.translate(bm, vec=obj.location, verts=bm.verts)
             obj.location = Vector((0.0, 0.0, 0.0))
@@ -1121,6 +1192,8 @@ Snapshots un-triangulated source quad control cages into .kit_cage_<obj_name> be
 game_realtime optimization so cages can be non-destructively restored or re-compiled.
 """
 import math
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
@@ -1462,12 +1535,95 @@ def kit_compile_target(
 
     return {"error": f"Unknown target_mode '{target_mode}'"}
 
+
+def kit_export_asset(
+    objects: List[str],
+    asset_name: str = "Asset",
+    fmt: str = "GLB",
+    output_path: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
+    require_ship: bool = True,
+) -> Dict[str, Any]:
+    if require_ship:
+        state = restore_state_from_blend()
+        if state.get("last_qa_verdict") != "SHIP":
+            return {
+                "error": "Export blocked: QA verdict is not SHIP. Run audit_run_isolated(audit_type='all') first.",
+                "last_qa_verdict": state.get("last_qa_verdict"),
+                "export_ok": False,
+            }
+
+    if not objects:
+        return {"error": "No object names provided for export", "export_ok": False}
+
+    missing = [n for n in objects if n not in bpy.data.objects]
+    if missing:
+        return {"error": f"Objects not found: {missing}", "export_ok": False}
+
+    fmt_u = fmt.upper()
+    op_map = {
+        "GLB": (getattr(bpy.ops.export_scene, "gltf", None), ".glb", {"export_format": "GLB", "export_yup": True, "export_apply": True}),
+        "GLTF": (getattr(bpy.ops.export_scene, "gltf", None), ".gltf", {"export_format": "GLTF_SEPARATE", "export_yup": True, "export_apply": True}),
+        "FBX": (getattr(bpy.ops.export_scene, "fbx", None), ".fbx", {"apply_scale_options": "FBX_SCALE_ALL", "add_leaf_bones": False}),
+        "USD": (getattr(bpy.ops.wm, "usd_export", None), ".usd", {"selected_objects_only": True}),
+        "ALEMBIC": (getattr(bpy.ops.wm, "alembic_export", None), ".abc", {"selected": True}),
+    }
+    if fmt_u not in op_map:
+        return {"error": f"Unsupported export format '{fmt}'. Valid: {sorted(op_map.keys())}", "export_ok": False}
+
+    op, ext, default_opts = op_map[fmt_u]
+    if op is None:
+        return {"error": f"Exporter operator for '{fmt_u}' is unavailable in this Blender build", "export_ok": False}
+
+    if output_path:
+        out_file = Path(bpy.path.abspath(output_path))
+    else:
+        out_file = Path.cwd() / "blender-out" / asset_name / "export" / f"{asset_name}{ext}"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    props = {p.identifier for p in op.get_rna_type().properties}
+    merged_opts = dict(default_opts)
+    merged_opts.update(options or {})
+    merged_opts["filepath"] = str(out_file)
+    if "use_selection" in props:
+        merged_opts["use_selection"] = True
+    elif "selected_objects_only" in props:
+        merged_opts["selected_objects_only"] = True
+    elif "selected" in props:
+        merged_opts["selected"] = True
+
+    kept = {k: v for k, v in merged_opts.items() if k in props}
+    dropped = sorted(set(merged_opts.keys()) - set(kept.keys()))
+
+    objs = [bpy.data.objects[n] for n in objects]
+    with atomic_context_guard(objs[0], mode="OBJECT", extra_selected=objs[1:]):
+        op_res = op(**kept)
+
+    ok = out_file.exists() and out_file.stat().st_size > 0
+    size_bytes = out_file.stat().st_size if ok else 0
+    if ok:
+        mirror_state_to_blend({"last_export_path": str(out_file), "last_export_format": fmt_u, "last_export_bytes": size_bytes})
+
+    return {
+        "format": fmt_u,
+        "operator_result": list(op_res),
+        "file": str(out_file),
+        "exists_nonempty": ok,
+        "bytes": size_bytes,
+        "options_used": {k: (list(v) if isinstance(v, set) else v) for k, v in kept.items()},
+        "options_dropped_unsupported": dropped,
+        "blender_version": bpy.app.version_string,
+        "export_ok": ok,
+    }
+
 # --- node_graphs.py ---
 """
 Declarative Shader, Geometry Nodes & Compositor DAG Builder, Context-Guarded UV Unwrap,
 Material Presets, and Gleam/Shimmer VFX Handlers for blender-kit v3.0.
 """
 import math
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -1667,6 +1823,18 @@ def kit_material_preset(
     _resolve_socket(bsdf.inputs, "base_color").default_value = (*cfg["col"][:3], 1.0)
     _resolve_socket(bsdf.inputs, "roughness").default_value = float(cfg["rough"])
     _resolve_socket(bsdf.inputs, "metallic").default_value = float(cfg["metal"])
+    if preset == "stylized_pbr" and tuple(base_color[:3]) != tuple(secondary_color[:3]):
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 6.0
+        noise.inputs["Detail"].default_value = 4.0
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position = 0.25
+        ramp.color_ramp.elements[0].color = (*base_color[:3], 1.0)
+        ramp.color_ramp.elements[1].position = 0.78
+        ramp.color_ramp.elements[1].color = (*secondary_color[:3], 1.0)
+        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+        nt.links.new(ramp.outputs["Color"], _resolve_socket(bsdf.inputs, "base_color"))
+
     if cfg.get("emit", 0.0) > 0.0:
         em_col = _resolve_socket(bsdf.inputs, "emission")
         if em_col:
@@ -1681,12 +1849,145 @@ def kit_material_preset(
         else:
             obj.data.materials[0] = mat
 
+    baked_info = None
+    if bake_to_texture and obj is not None:
+        baked_info = kit_bake_maps(
+            lp_obj_name=obj.name,
+            maps=["DIFFUSE", "ROUGHNESS"],
+            texture_size=int(texture_size),
+            asset_name=obj.name,
+        )
+
     return {
         "object": obj.name if obj else None,
         "material": mat.name,
         "preset": preset,
-        "bake_to_texture": bake_to_texture,
+        "bake_to_texture": bool(bake_to_texture),
         "texture_size": texture_size,
+        "baked": baked_info,
+    }
+
+
+def kit_bake_maps(
+    lp_obj_name: str,
+    hp_obj_name: Optional[str] = None,
+    maps: Optional[List[str]] = None,
+    texture_size: int = 1024,
+    cage_extrusion: float = 0.02,
+    max_ray_distance: float = 0.0,
+    margin: int = 8,
+    samples: int = 16,
+    asset_name: Optional[str] = None,
+    output_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    lp_obj = bpy.data.objects.get(lp_obj_name)
+    if not lp_obj or lp_obj.type != 'MESH':
+        return {"error": f"Low-poly mesh '{lp_obj_name}' not found"}
+    hp_obj = bpy.data.objects.get(hp_obj_name) if hp_obj_name else None
+    if hp_obj_name and (not hp_obj or hp_obj.type != 'MESH'):
+        return {"error": f"High-poly mesh '{hp_obj_name}' not found"}
+
+    if not lp_obj.data.uv_layers:
+        kit_uv_unwrap(lp_obj.name, method="auto_seams", texture_size=int(texture_size))
+
+    if not lp_obj.data.materials:
+        mat = bpy.data.materials.new(name=f"MAT_{lp_obj.name}_Bake")
+        mat.use_nodes = True
+        lp_obj.data.materials.append(mat)
+    else:
+        mat = lp_obj.data.materials[0]
+        mat.use_nodes = True
+
+    nt = mat.node_tree
+    req_maps = [m.upper() for m in (maps or (["NORMAL", "AO"] if hp_obj else ["DIFFUSE", "ROUGHNESS"]))]
+    asset = asset_name or lp_obj.name
+    if output_dir:
+        tex_dir = Path(output_dir)
+    else:
+        tex_dir = Path(resolve_session_dir(asset)) / "textures"
+    tex_dir.mkdir(parents=True, exist_ok=True)
+
+    sc = bpy.context.scene
+    prev_engine = sc.render.engine
+    prev_samples = getattr(sc.cycles, "samples", 64) if hasattr(sc, "cycles") else 64
+    prev_device = getattr(sc.cycles, "device", "CPU") if hasattr(sc, "cycles") else "CPU"
+    prev_s2a = sc.render.bake.use_selected_to_active
+    prev_cage = sc.render.bake.cage_extrusion
+    prev_ray = sc.render.bake.max_ray_distance
+    prev_margin = sc.render.bake.margin
+
+    baked_files: List[Dict[str, Any]] = []
+    try:
+        sc.render.engine = 'CYCLES'
+        if hasattr(sc, "cycles"):
+            sc.cycles.device = 'CPU'
+            sc.cycles.samples = max(1, int(samples))
+        b = sc.render.bake
+        b.use_selected_to_active = bool(hp_obj is not None)
+        b.cage_extrusion = float(cage_extrusion)
+        b.max_ray_distance = float(max_ray_distance)
+        b.margin = int(margin)
+        if hasattr(b, "normal_space"):
+            b.normal_space = 'TANGENT'
+
+        extra_sel = [hp_obj] if hp_obj is not None else None
+        with atomic_context_guard(lp_obj, mode="OBJECT", extra_selected=extra_sel):
+            for map_type in req_maps:
+                slot_label = {"DIFFUSE": "BaseColor", "NORMAL": "Normal", "AO": "AO", "ROUGHNESS": "Roughness", "EMIT": "Emission"}.get(map_type, map_type.title())
+                img_name = f"T_{asset}_{slot_label}"
+                img = bpy.data.images.get(img_name)
+                if img is not None:
+                    bpy.data.images.remove(img)
+                img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False)
+                is_color = map_type in ("DIFFUSE", "EMIT")
+                img.colorspace_settings.name = 'sRGB' if is_color else 'Non-Color'
+
+                tex_node = nt.nodes.new("ShaderNodeTexImage")
+                tex_node.name = f"_KIT_BAKE_{slot_label}"
+                tex_node.image = img
+                for n in nt.nodes:
+                    n.select = False
+                tex_node.select = True
+                nt.nodes.active = tex_node
+
+                bake_kwargs: Dict[str, Any] = {"type": map_type, "use_clear": True}
+                if map_type == "DIFFUSE":
+                    bake_kwargs["pass_filter"] = {'COLOR'}
+                bpy.ops.object.bake(**bake_kwargs)
+
+                out_file = tex_dir / f"{img_name}.png"
+                img.filepath_raw = str(out_file)
+                img.file_format = 'PNG'
+                img.save()
+                try:
+                    img.pack()
+                except Exception:
+                    pass
+                nt.nodes.remove(tex_node)
+
+                baked_files.append({
+                    "map": map_type,
+                    "image": img.name,
+                    "color_space": img.colorspace_settings.name,
+                    "path": str(out_file),
+                    "bytes": out_file.stat().st_size if out_file.exists() else 0,
+                })
+    finally:
+        sc.render.engine = prev_engine
+        if hasattr(sc, "cycles"):
+            sc.cycles.samples = prev_samples
+            sc.cycles.device = prev_device
+        sc.render.bake.use_selected_to_active = prev_s2a
+        sc.render.bake.cage_extrusion = prev_cage
+        sc.render.bake.max_ray_distance = prev_ray
+        sc.render.bake.margin = prev_margin
+
+    return {
+        "lp_object": lp_obj.name,
+        "hp_object": hp_obj.name if hp_obj else None,
+        "texture_size": int(texture_size),
+        "maps": baked_files,
+        "pass": bool(baked_files) and all(f["bytes"] > 0 for f in baked_files),
     }
 
 
@@ -1845,14 +2146,40 @@ def _expand_macro_preset(macro: str) -> Tuple[List[Dict[str, Any]], List[Dict[st
                 {"from_node": "disp", "from_socket": "Displacement", "to_node": "out", "to_socket": "Displacement"},
             ],
         )
-    elif macro in ("gn_surface_scatter", "gn_curve_profile_sweep"):
+    elif macro == "gn_surface_scatter":
         return (
             [
                 {"id": "in", "type": "NodeGroupInput"},
+                {"id": "dist", "type": "GeometryNodeDistributePointsOnFaces", "inputs": {"Density": 12.0}},
+                {"id": "ico", "type": "GeometryNodeMeshIcoSphere", "inputs": {"Radius": 0.12, "Subdivisions": 2}},
+                {"id": "inst", "type": "GeometryNodeInstanceOnPoints"},
+                {"id": "join", "type": "GeometryNodeJoinGeometry"},
                 {"id": "out", "type": "NodeGroupOutput"},
             ],
             [
-                {"from_node": "in", "from_socket": "Geometry", "to_node": "out", "to_socket": "Geometry"},
+                {"from_node": "in", "from_socket": "Geometry", "to_node": "dist", "to_socket": "Mesh"},
+                {"from_node": "dist", "from_socket": "Points", "to_node": "inst", "to_socket": "Points"},
+                {"from_node": "dist", "from_socket": "Rotation", "to_node": "inst", "to_socket": "Rotation"},
+                {"from_node": "ico", "from_socket": "Mesh", "to_node": "inst", "to_socket": "Instance"},
+                {"from_node": "in", "from_socket": "Geometry", "to_node": "join", "to_socket": "Geometry"},
+                {"from_node": "inst", "from_socket": "Instances", "to_node": "join", "to_socket": "Geometry"},
+                {"from_node": "join", "from_socket": "Geometry", "to_node": "out", "to_socket": "Geometry"},
+            ],
+        )
+    elif macro == "gn_curve_profile_sweep":
+        return (
+            [
+                {"id": "in", "type": "NodeGroupInput"},
+                {"id": "prof", "type": "GeometryNodeCurvePrimitiveCircle", "inputs": {"Resolution": 12, "Radius": 0.08}},
+                {"id": "c2m", "type": "GeometryNodeCurveToMesh", "inputs": {"Fill Caps": True}},
+                {"id": "smooth", "type": "GeometryNodeSetShadeSmooth", "inputs": {"Shade Smooth": True}},
+                {"id": "out", "type": "NodeGroupOutput"},
+            ],
+            [
+                {"from_node": "in", "from_socket": "Geometry", "to_node": "c2m", "to_socket": "Curve"},
+                {"from_node": "prof", "from_socket": "Curve", "to_node": "c2m", "to_socket": "Profile Curve"},
+                {"from_node": "c2m", "from_socket": "Mesh", "to_node": "smooth", "to_socket": "Geometry"},
+                {"from_node": "smooth", "from_socket": "Geometry", "to_node": "out", "to_socket": "Geometry"},
             ],
         )
     elif macro == "comp_cinematic_glare_grade":
@@ -1878,6 +2205,7 @@ def kit_node_graph_build(
     interface_sockets: Optional[List[Dict[str, Any]]] = None,
     macro: Optional[str] = None,
     clear_existing: bool = True,
+    attach_object: Optional[str] = None,
 ) -> Dict[str, Any]:
     ttype = tree_type.upper()
     if macro:
@@ -1889,6 +2217,7 @@ def kit_node_graph_build(
     links = links or []
 
     # 1. Resolve or create target NodeTree
+    attached_to = None
     if ttype == "SHADER":
         mat = bpy.data.materials.get(target_name) or bpy.data.materials.new(name=target_name)
         mat.use_nodes = True
@@ -1906,10 +2235,12 @@ def kit_node_graph_build(
                     in_out=isock.get("in_out", "INPUT").upper(),
                     socket_type=isock.get("socket_type", "NodeSocketFloat"),
                 )
-        obj = bpy.data.objects.get(target_name)
-        if obj and obj.type == 'MESH':
+        bind_name = attach_object or target_name
+        obj = bpy.data.objects.get(bind_name)
+        if obj and obj.type in ('MESH', 'CURVE'):
             mod = obj.modifiers.get("KIT_GEONODES") or obj.modifiers.new(name="KIT_GEONODES", type="NODES")
             mod.node_group = nt
+            attached_to = obj.name
     elif ttype == "COMPOSITOR":
         scene = bpy.data.scenes.get(target_name) or bpy.context.scene
         if hasattr(scene, "compositing_node_group"):
@@ -1982,6 +2313,7 @@ def kit_node_graph_build(
     return {
         "tree_type": ttype,
         "target_name": target_name,
+        "attached_object": attached_to,
         "macro": macro,
         "nodes_created": len(created_nodes),
         "links_created": len(links),
@@ -2161,6 +2493,18 @@ def kit_rig_build_armature(
     }
 
 
+def _iter_action_fcurves(act):
+    if hasattr(act, "fcurves"):
+        for fc in act.fcurves:
+            yield fc
+        return
+    for layer in getattr(act, "layers", []):
+        for strip in getattr(layer, "strips", []):
+            for cb in getattr(strip, "channelbags", []):
+                for fc in getattr(cb, "fcurves", []):
+                    yield fc
+
+
 def kit_pro_motion(
     armature_name: str,
     clip_name: str = "idle_loop",
@@ -2182,7 +2526,7 @@ def kit_pro_motion(
     if not arm.animation_data:
         arm.animation_data_create()
 
-    act_name = f"AN_{arm.name}_{clip_name}"
+    act_name = clip_name if clip_name.startswith("AN_") else f"AN_{arm.name}_{clip_name}"
     act = bpy.data.actions.get(act_name) or bpy.data.actions.new(name=act_name)
     act.use_fake_user = True
     arm.animation_data.action = act
@@ -2222,19 +2566,23 @@ def kit_pro_motion(
                 pb.rotation_euler = (ang_x, 0.0, ang_z)
                 pb.keyframe_insert(data_path="rotation_euler", frame=f)
 
-    for fc in getattr(act, "fcurves", []):
+    fcurves = list(_iter_action_fcurves(act))
+    for fc in fcurves:
         for kp in fc.keyframe_points:
             kp.interpolation = 'BEZIER'
             kp.handle_left_type = 'AUTO_CLAMPED'
             kp.handle_right_type = 'AUTO_CLAMPED'
+
+    loop_closed = all(abs(fc.evaluate(frame_start) - fc.evaluate(frame_end)) <= 1e-3 for fc in fcurves) if fcurves else False
 
     return {
         "armature": arm.name,
         "action": act.name,
         "motion_type": motion_type,
         "bones_keyed": len(pbones),
+        "fcurves": len(fcurves),
         "frames": [frame_start, frame_end],
-        "loop_closed": True,
+        "loop_closed": loop_closed,
     }
 
 
@@ -2260,6 +2608,18 @@ except ImportError:
     bpy = None
     bmesh = None
     Vector = None
+
+
+def _iter_action_fcurves_audit(act):
+    if hasattr(act, "fcurves"):
+        for fc in act.fcurves:
+            yield fc
+        return
+    for layer in getattr(act, "layers", []):
+        for strip in getattr(layer, "strips", []):
+            for cb in getattr(strip, "channelbags", []):
+                for fc in getattr(cb, "fcurves", []):
+                    yield fc
 
 
 def _resolve_target_meshes(target_objects: Optional[List[str]] = None) -> List[Any]:
@@ -2395,20 +2755,21 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
 
         bleed_faces = 0
         uv_layer = mesh.uv_layers.active
-        img = None
-        if mesh.materials:
-            mat = mesh.materials[0]
-            if mat and mat.use_nodes:
+        slot_images: Dict[int, Any] = {}
+        for slot_idx, mat in enumerate(mesh.materials):
+            if mat and mat.use_nodes and mat.node_tree:
                 for n in mat.node_tree.nodes:
-                    if n.type == "TEX_IMAGE" and n.image:
-                        img = n.image
+                    if n.type == "TEX_IMAGE" and n.image and n.image.size[0] > 0 and n.image.size[1] > 0:
+                        slot_images[slot_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:])
                         break
 
-        if uv_layer and img and img.size[0] > 0 and img.size[1] > 0:
-            W, H = img.size
-            px = img.pixels[:]
+        if uv_layer and slot_images:
             uv_data = uv_layer.data
             for poly in mesh.polygons:
+                img_entry = slot_images.get(poly.material_index) or slot_images.get(0)
+                if not img_entry:
+                    continue
+                W, H, px = img_entry
                 cols = []
                 for li in poly.loop_indices:
                     uv = uv_data[li].uv
@@ -2509,24 +2870,26 @@ def _audit_anim_isolated(loop_suffix: str = "_loop", root_bone: Optional[str] = 
     actions_out = []
     for a in getattr(bpy.data, "actions", []):
         f0, f1 = a.frame_range
+        fcurves = list(_iter_action_fcurves_audit(a))
         row: Dict[str, Any] = {
             "action": a.name,
             "frame_start": f0,
             "frame_end": f1,
             "frames": int(f1 - f0) + 1,
             "duration_s": round((f1 - f0) / max(1, fps), 3),
+            "fcurves": len(fcurves),
         }
-        if a.name.endswith(loop_suffix) and hasattr(a, "fcurves"):
+        if a.name.endswith(loop_suffix):
             bad = []
-            for fc in a.fcurves:
+            for fc in fcurves:
                 d = abs(fc.evaluate(f0) - fc.evaluate(f1))
                 if d > 1e-3:
                     bad.append({"channel": f"{fc.data_path}[{fc.array_index}]", "diff": round(d, 4)})
             row["loop_open_channels"] = bad[:20]
-            row["loop_closed"] = not bad
-        if root_bone and hasattr(a, "fcurves"):
+            row["loop_closed"] = (len(fcurves) > 0) and (not bad)
+        if root_bone:
             p = f'pose.bones["{root_bone}"].location'
-            row["root_location_drift_xyz"] = [round(fc.evaluate(f1) - fc.evaluate(f0), 4) for fc in a.fcurves if fc.data_path == p]
+            row["root_location_drift_xyz"] = [round(fc.evaluate(f1) - fc.evaluate(f0), 4) for fc in fcurves if fc.data_path == p]
         actions_out.append(row)
     return {
         "audit": "anim",
@@ -2623,6 +2986,14 @@ def kit_audit_run_isolated(
         audit_file = asset_dir / "audit" / f"audit_{atype}.json"
         audit_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         payload["report_path"] = str(audit_file)
+        if atype == "all":
+            verdict = "SHIP" if overall_pass else "NO-SHIP"
+            payload["verdict"] = verdict
+            mirror_state_to_blend({
+                "last_qa_asset": asset_name,
+                "last_qa_verdict": verdict,
+                "last_qa_target_mode": target_mode,
+            })
     except Exception:
         pass
 
@@ -2641,11 +3012,13 @@ NATIVE_HANDLER_MAP = {
     "kit_node_graph_build": kit_node_graph_build,
     "kit_uv_unwrap": kit_uv_unwrap,
     "kit_material_preset": kit_material_preset,
+    "kit_bake_maps": kit_bake_maps,
     "kit_add_gleam_effect": kit_add_gleam_effect,
     "kit_rig_build_armature": kit_rig_build_armature,
     "kit_pro_motion": kit_pro_motion,
     "kit_clean_and_strip_shells": kit_clean_and_strip_shells,
     "kit_optimize_quads_to_tris": kit_optimize_quads_to_tris,
     "kit_audit_run_isolated": kit_audit_run_isolated,
+    "kit_export_asset": kit_export_asset,
 }
 

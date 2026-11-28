@@ -29,10 +29,12 @@ try:
         kit_optimize_quads_to_tris,
         topo_optimize_quads_to_tris,
         kit_compile_target,
+        kit_export_asset,
     )
     from .node_graphs import (
         kit_uv_unwrap,
         kit_material_preset,
+        kit_bake_maps,
         kit_add_gleam_effect,
         surface_add_gleam_effect,
         kit_node_graph_build,
@@ -69,10 +71,12 @@ except ImportError:
         kit_optimize_quads_to_tris,
         topo_optimize_quads_to_tris,
         kit_compile_target,
+        kit_export_asset,
     )
     from node_graphs import (
         kit_uv_unwrap,
         kit_material_preset,
+        kit_bake_maps,
         kit_add_gleam_effect,
         surface_add_gleam_effect,
         kit_node_graph_build,
@@ -97,10 +101,12 @@ NATIVE_HANDLER_MAP = {
     "kit_node_graph_build": kit_node_graph_build,
     "kit_uv_unwrap": kit_uv_unwrap,
     "kit_material_preset": kit_material_preset,
+    "kit_bake_maps": kit_bake_maps,
     "kit_add_gleam_effect": kit_add_gleam_effect,
     "kit_rig_build_armature": kit_rig_build_armature,
     "kit_pro_motion": kit_pro_motion,
     "kit_clean_and_strip_shells": kit_clean_and_strip_shells,
     "kit_optimize_quads_to_tris": kit_optimize_quads_to_tris,
     "kit_audit_run_isolated": kit_audit_run_isolated,
+    "kit_export_asset": kit_export_asset,
 }

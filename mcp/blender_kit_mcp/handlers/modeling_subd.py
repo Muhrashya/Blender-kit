@@ -614,17 +614,49 @@ def kit_transform_and_assemble(
     bm = bmesh.new()
     bm.from_mesh(mesh)
 
-    # 1. Join additional mesh objects in pure BMesh
+    # 1. Join additional mesh objects in pure BMesh while preserving material slots & vertex groups
     if join_objects:
         inv_target = obj.matrix_world.inverted()
+        dst_mats = list(mesh.materials)
+        dst_deform = bm.verts.layers.deform.verify()
         for src_name in join_objects:
             src_obj = bpy.data.objects.get(src_name)
             if not src_obj or src_obj.type != 'MESH' or src_obj == obj:
                 continue
+
+            # Map source material indices into destination mesh.materials
+            mat_remap: Dict[int, int] = {}
+            for s_idx, smat in enumerate(src_obj.data.materials):
+                if smat is None:
+                    mat_remap[s_idx] = 0
+                elif smat in dst_mats:
+                    mat_remap[s_idx] = dst_mats.index(smat)
+                else:
+                    mesh.materials.append(smat)
+                    dst_mats.append(smat)
+                    mat_remap[s_idx] = len(dst_mats) - 1
+
+            # Map source vertex group indices into destination obj.vertex_groups
+            vg_remap: Dict[int, int] = {}
+            for svg in src_obj.vertex_groups:
+                dvg = obj.vertex_groups.get(svg.name) or obj.vertex_groups.new(name=svg.name)
+                vg_remap[svg.index] = dvg.index
+
             rel_mat = inv_target @ src_obj.matrix_world
             temp_bm = bmesh.new()
             temp_bm.from_mesh(src_obj.data)
             bmesh.ops.transform(temp_bm, matrix=rel_mat, verts=temp_bm.verts)
+            for f in temp_bm.faces:
+                f.material_index = mat_remap.get(f.material_index, 0)
+            if vg_remap:
+                src_deform = temp_bm.verts.layers.deform.active
+                if src_deform is not None:
+                    for v in temp_bm.verts:
+                        remapped = {vg_remap[k]: w for k, w in v[src_deform].items() if k in vg_remap}
+                        v[src_deform].clear()
+                        for k, w in remapped.items():
+                            v[src_deform][k] = w
+
             temp_mesh = bpy.data.meshes.new("_tmp_join")
             temp_bm.to_mesh(temp_mesh)
             temp_bm.free()
@@ -657,14 +689,15 @@ def kit_transform_and_assemble(
         xs = [v.co.x for v in bm.verts]
         ys = [v.co.y for v in bm.verts]
         zs = [v.co.z for v in bm.verts]
+        local_to_parent = obj.matrix_basis.to_3x3()
         if set_origin == "BOTTOM_CENTER":
             pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), min(zs)))
             bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += pivot
+            obj.location += local_to_parent @ pivot
         elif set_origin == "GEOMETRY_CENTER":
             pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.5 * (min(zs) + max(zs))))
             bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += pivot
+            obj.location += local_to_parent @ pivot
         elif set_origin == "WORLD_ORIGIN":
             bmesh.ops.translate(bm, vec=obj.location, verts=bm.verts)
             obj.location = Vector((0.0, 0.0, 0.0))

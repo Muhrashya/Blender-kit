@@ -21,7 +21,7 @@ Role | texture size (config.md) | UV mode (`auto_seams` | `conformal` | `smart_p
      - `method="cube_project"`, `"cylinder_project"`, `"sphere_project"`, or `"smart_project"` for architectural, tubular, spherical, or mechanical parts.
    - Set `scale_to_target_density=True` with `texture_size` and `target_density_px_per_m` from `config.md` to normalize texel density automatically.
 4. TEXEL DENSITY AUDIT: run `audit_run_isolated(audit_type="uv", target_objects=[...], texture_px=..., target_density=...)` (or `docs/blender/scripts/audit_uv.py`). Keep all islands within `+-20%` tolerance and `out_of_bounds_uvs == 0`.
-5. BAKE (baked styles, `dual_cage` high-to-low, or procedural-to-texture): follow `references/bake.md` (cage, ray distance, margin, naming `T_<Asset>_Normal`, `T_<Asset>_BaseColor`, `T_<Asset>_Roughness`, `T_<Asset>_AO`). Verify by `look` screenshot: LP with baked map vs HP/reference.
+5. BAKE (baked styles, `dual_cage` high-to-low, or procedural-to-texture): call MCP tool `bake_maps` (script mode: `kit_bake_maps` in `docs/blender/scripts/blender_kit_ops.py`, e.g., `lp_obj_name`, optional `hp_obj_name`, `maps=["NORMAL", "AO", "DIFFUSE", "ROUGHNESS"]`, `cage_extrusion`, `margin`), or follow `references/bake.md`. Verify by `look` screenshot: LP with baked map vs HP/reference.
 6. SAVE working textures to `<session_dir>/assets/<asset>/textures/` (or `blender-out/<asset>/textures/` on SHIP); pack images (`img.pack()`); names per config.md.
 7. AUDIT: run `audit_run_isolated(audit_type="uv")` and `audit_run_isolated(audit_type="visual_match")` (`bleed_ratio <= 0.05`).
 

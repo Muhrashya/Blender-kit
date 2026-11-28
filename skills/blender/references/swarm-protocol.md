@@ -7,7 +7,7 @@ When `swarm_mode` is `swarm` (or `auto` on multi-part assets), `/blender` coordi
 
 | Role Display Name | `agent_role` Token | Leased Datablock Prefixes | Allowed Native MCP Tools |
 |---|---|---|---|
-| Orchestrator | `"orchestrator"` | All datablocks (Phase 2 assembly & barriers) | `session_manage`, `workflow_checkpoint`, `mesh_transform_and_assemble`, `mesh_compile_target`, `uv_unwrap_and_pack` |
+| Orchestrator | `"orchestrator"` | All datablocks (Phase 2 assembly & barriers) | `session_manage`, `workflow_checkpoint`, `mesh_transform_and_assemble`, `mesh_compile_target`, `uv_unwrap_and_pack`, `bake_maps`, `export_asset` |
 | Modeler / Artist (`1..N`) | `"modeler"` | `SM_<Asset>_<Part_k>*`, `GN_<Asset>_<Part_k>*` | `mesh_create_primitive`, `mesh_bmesh_edit`, `mesh_subd_and_loops`, `mesh_modifier`, `curve_create_tube` |
 | Material / Texture Maker | `"material_maker"` | `MAT_<Asset>_*`, `T_<Asset>_*` | `node_graph_build`, `material_apply_preset`, `surface_add_gleam_effect` |
 | Rigger / Animator | `"rigger_animator"` | `ARM_<Asset>*`, `AN_<Asset>_*` | `rig_build_armature` (`bind_meshes=[]` in Phase 1), `anim_pro_motion` (`set_scene_range=False`) |

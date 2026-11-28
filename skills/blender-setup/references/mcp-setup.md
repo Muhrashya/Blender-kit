@@ -23,10 +23,10 @@ Contents: 1 overview | 2 step-by-step setup | 3 agent registration | 4 structure
 | Cursor | `.cursor/mcp.json`: `{"mcpServers":{"blender":{"command":"uvx","args":["blender-mcp"]}}}` | Add `"blender-kit":{"command":"uv","args":["run","--directory","./mcp/blender_kit_mcp","blender-kit-mcp"]}` |
 | Antigravity | MCP settings: `uvx blender-mcp` | Add `uv run --directory <path>/mcp/blender_kit_mcp blender-kit-mcp` (or call `docs/blender/scripts/blender_kit_ops.py` directly) |
 
-## 4. Structured tools in `blender-kit-mcp` (`blender_kit_ops.py`)
-- `workflow_checkpoint(asset_name, tag)` — saves non-destructive `.blend` checkpoints before edits.
-- `mesh_create_part(name, shape, location, rotation_deg, size, segments, bevel_width, parent_name, bone_name)` — creates clean low-poly/stylized parts (`box`, `cylinder`, `cone`, `fang`, `spike`, `crystal_shard`, `starburst_glint`, `sphere`).
-- `mesh_clean_and_strip_shells(obj_name, weld_dist, strip_inner_shells)` — welds open seams, raycasts to strip hidden inner AI duplicate shells, and clears corrupted custom split normals.
-- `topo_optimize_quads_to_tris(obj_name, planar_angle_deg, preserve_joint_quads, joint_radius)` — keeps quad rings at joints, dissolves coplanar loops, and beauty-triangulates static facets.
-- `surface_add_gleam_effect(obj_name, mode, gleam_color, strength, frame_start, frame_end)` — creates animated `shader_sweep` gleams or 3D `starburst_mesh` glints.
-- `anim_pro_motion(armature_name, clip_name, motion_type, frame_start, frame_end, amplitude_deg, phase_step_rad)` — generates phase-offset `overlapping_wave` and `floating_idle` animations.
+## 4. Structured tools in `blender-kit-mcp` (20 native handlers in `blender_kit_ops.py`)
+- **Session & Swarm:** `session_manage`, `workflow_checkpoint` — OS App-Data Session Vault, rolling backups, 5-role datablock leases (`verify_lease`).
+- **Modeling, SubD & Modifiers:** `mesh_create_primitive` (`mesh_create_part`), `mesh_bmesh_edit`, `mesh_subd_and_loops`, `mesh_modifier`, `curve_create_tube`, `mesh_transform_and_assemble`.
+- **Dual-Target Topology & Cleanup:** `mesh_clean_and_strip_shells`, `topo_optimize_quads_to_tris`, `mesh_compile_target` (`game_realtime`, `film_cinematic`, `dual_cage`).
+- **UV, Baking, Materials & Node Graphs:** `uv_unwrap_and_pack` (7 UV modes + texel scaling), `bake_maps` (Cycles HP→LP & procedural baking), `material_apply_preset`, `surface_add_gleam_effect`, `node_graph_build` (`SHADER`, `GEOMETRY`, `COMPOSITOR` + 6 real macros).
+- **Rigging & Motion:** `rig_build_armature` (EditBones, IK/constraints, `ENVELOPE_KDTREE`/`AUTO_HEAT`/`RIGID_BONE`), `anim_pro_motion` (Blender 3/4/5 layered-action safe).
+- **Isolated QA & Export:** `audit_run_isolated` (`mesh`, `topology`, `uv`, `visual_match`, `rig`, `anim`, `naming`, `all`), `export_asset` (RNA-introspected FBX/GLB/USD/Alembic with SHIP gate).

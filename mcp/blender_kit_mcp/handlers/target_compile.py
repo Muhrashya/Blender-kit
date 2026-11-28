@@ -5,6 +5,8 @@ Snapshots un-triangulated source quad control cages into .kit_cage_<obj_name> be
 game_realtime optimization so cages can be non-destructively restored or re-compiled.
 """
 import math
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
@@ -15,6 +17,11 @@ except ImportError:
     bpy = None
     bmesh = None
     Vector = None
+
+try:
+    from .session_store import atomic_context_guard, restore_state_from_blend, mirror_state_to_blend
+except ImportError:
+    from session_store import atomic_context_guard, restore_state_from_blend, mirror_state_to_blend
 
 
 def kit_clean_and_strip_shells(
@@ -345,3 +352,84 @@ def kit_compile_target(
         }
 
     return {"error": f"Unknown target_mode '{target_mode}'"}
+
+
+def kit_export_asset(
+    objects: List[str],
+    asset_name: str = "Asset",
+    fmt: str = "GLB",
+    output_path: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
+    require_ship: bool = True,
+) -> Dict[str, Any]:
+    if require_ship:
+        state = restore_state_from_blend()
+        if state.get("last_qa_verdict") != "SHIP":
+            return {
+                "error": "Export blocked: QA verdict is not SHIP. Run audit_run_isolated(audit_type='all') first.",
+                "last_qa_verdict": state.get("last_qa_verdict"),
+                "export_ok": False,
+            }
+
+    if not objects:
+        return {"error": "No object names provided for export", "export_ok": False}
+
+    missing = [n for n in objects if n not in bpy.data.objects]
+    if missing:
+        return {"error": f"Objects not found: {missing}", "export_ok": False}
+
+    fmt_u = fmt.upper()
+    op_map = {
+        "GLB": (getattr(bpy.ops.export_scene, "gltf", None), ".glb", {"export_format": "GLB", "export_yup": True, "export_apply": True}),
+        "GLTF": (getattr(bpy.ops.export_scene, "gltf", None), ".gltf", {"export_format": "GLTF_SEPARATE", "export_yup": True, "export_apply": True}),
+        "FBX": (getattr(bpy.ops.export_scene, "fbx", None), ".fbx", {"apply_scale_options": "FBX_SCALE_ALL", "add_leaf_bones": False}),
+        "USD": (getattr(bpy.ops.wm, "usd_export", None), ".usd", {"selected_objects_only": True}),
+        "ALEMBIC": (getattr(bpy.ops.wm, "alembic_export", None), ".abc", {"selected": True}),
+    }
+    if fmt_u not in op_map:
+        return {"error": f"Unsupported export format '{fmt}'. Valid: {sorted(op_map.keys())}", "export_ok": False}
+
+    op, ext, default_opts = op_map[fmt_u]
+    if op is None:
+        return {"error": f"Exporter operator for '{fmt_u}' is unavailable in this Blender build", "export_ok": False}
+
+    if output_path:
+        out_file = Path(bpy.path.abspath(output_path))
+    else:
+        out_file = Path.cwd() / "blender-out" / asset_name / "export" / f"{asset_name}{ext}"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    props = {p.identifier for p in op.get_rna_type().properties}
+    merged_opts = dict(default_opts)
+    merged_opts.update(options or {})
+    merged_opts["filepath"] = str(out_file)
+    if "use_selection" in props:
+        merged_opts["use_selection"] = True
+    elif "selected_objects_only" in props:
+        merged_opts["selected_objects_only"] = True
+    elif "selected" in props:
+        merged_opts["selected"] = True
+
+    kept = {k: v for k, v in merged_opts.items() if k in props}
+    dropped = sorted(set(merged_opts.keys()) - set(kept.keys()))
+
+    objs = [bpy.data.objects[n] for n in objects]
+    with atomic_context_guard(objs[0], mode="OBJECT", extra_selected=objs[1:]):
+        op_res = op(**kept)
+
+    ok = out_file.exists() and out_file.stat().st_size > 0
+    size_bytes = out_file.stat().st_size if ok else 0
+    if ok:
+        mirror_state_to_blend({"last_export_path": str(out_file), "last_export_format": fmt_u, "last_export_bytes": size_bytes})
+
+    return {
+        "format": fmt_u,
+        "operator_result": list(op_res),
+        "file": str(out_file),
+        "exists_nonempty": ok,
+        "bytes": size_bytes,
+        "options_used": {k: (list(v) if isinstance(v, set) else v) for k, v in kept.items()},
+        "options_dropped_unsupported": dropped,
+        "blender_version": bpy.app.version_string,
+        "export_ok": ok,
+    }

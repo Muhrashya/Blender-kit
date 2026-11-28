@@ -1,6 +1,6 @@
 """
-Blender-Kit v3.0 Native Creation, SubD, Node-Graph, Rigging & Multi-Agent Swarm MCP Server.
-Exposes all 18 context-free native handlers over JSON-RPC to Blender's main-thread server:
+Blender-Kit v3.0 Native Creation, SubD, Node-Graph, Bake, Rigging, Export & Multi-Agent Swarm MCP Server.
+Exposes all 20 context-free native handlers over JSON-RPC to Blender's main-thread server:
 1.  session_manage             -> kit_session_manage
 2.  workflow_checkpoint        -> kit_checkpoint
 3.  mesh_create_primitive      -> kit_create_primitive
@@ -13,19 +13,24 @@ Exposes all 18 context-free native handlers over JSON-RPC to Blender's main-thre
 10. node_graph_build           -> kit_node_graph_build
 11. uv_unwrap_and_pack         -> kit_uv_unwrap
 12. material_apply_preset      -> kit_material_preset
-13. surface_add_gleam_effect   -> kit_add_gleam_effect
-14. rig_build_armature         -> kit_rig_build_armature
-15. anim_pro_motion            -> kit_pro_motion
-16. mesh_clean_and_strip_shells-> kit_clean_and_strip_shells
-17. topo_optimize_quads_to_tris-> kit_optimize_quads_to_tris
-18. audit_run_isolated         -> kit_audit_run_isolated
+13. bake_maps                  -> kit_bake_maps
+14. surface_add_gleam_effect   -> kit_add_gleam_effect
+15. rig_build_armature         -> kit_rig_build_armature
+16. anim_pro_motion            -> kit_pro_motion
+17. mesh_clean_and_strip_shells-> kit_clean_and_strip_shells
+18. topo_optimize_quads_to_tris-> kit_optimize_quads_to_tris
+19. audit_run_isolated         -> kit_audit_run_isolated
+20. export_asset               -> kit_export_asset
 """
 import json
 import os
 import socket
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("blender-kit-mcp")
 
@@ -75,22 +80,23 @@ def session_manage(
     agent_role: str = "orchestrator",
     lease_prefixes: Optional[List[str]] = None,
     keep_last: int = 5,
+    caller_role: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Manage the OS App-Data Session Vault and 5-role swarm datablock leases.
     Actions: 'init', 'acquire_lease', 'release_lease', 'reset_leases', 'prune_checkpoints', 'get_state'.
     """
-    return _call_native(
-        "kit_session_manage",
-        {
-            "action": action,
-            "asset_name": asset_name,
-            "target_mode": target_mode,
-            "agent_role": agent_role,
-            "lease_prefixes": lease_prefixes,
-            "keep_last": keep_last,
-        },
-    )
+    payload: Dict[str, Any] = {
+        "action": action,
+        "asset_name": asset_name,
+        "target_mode": target_mode,
+        "agent_role": agent_role,
+        "lease_prefixes": lease_prefixes,
+        "keep_last": keep_last,
+    }
+    if caller_role is not None:
+        payload["caller_role"] = caller_role
+    return _call_native("kit_session_manage", payload)
 
 
 @mcp.tool()
@@ -385,12 +391,14 @@ def node_graph_build(
     interface_sockets: Optional[List[Dict[str, Any]]] = None,
     macro: Optional[str] = None,
     clear_existing: bool = True,
+    attach_object: Optional[str] = None,
     agent_role: str = "orchestrator",
 ) -> Dict[str, Any]:
     """
     Declaratively build Shader, Geometry Nodes, or Compositor node graphs with version-safe socket aliases
     or built-in macros ('triplanar_pbr', 'edge_cavity_wear', 'subd_micro_displacement',
     'gn_surface_scatter', 'gn_curve_profile_sweep', 'comp_cinematic_glare_grade').
+    Pass attach_object to bind a GN_* Geometry Nodes group onto a mesh/curve object.
     """
     return _call_native(
         "kit_node_graph_build",
@@ -402,6 +410,7 @@ def node_graph_build(
             "interface_sockets": interface_sockets,
             "macro": macro,
             "clear_existing": clear_existing,
+            "attach_object": attach_object,
             "agent_role": agent_role,
         },
     )
@@ -632,6 +641,70 @@ def audit_run_isolated(
             "asset_name": asset_name,
             "texture_px": texture_px,
             "target_density": target_density,
+            "agent_role": agent_role,
+        },
+    )
+
+
+@mcp.tool()
+def bake_maps(
+    lp_obj_name: str,
+    hp_obj_name: Optional[str] = None,
+    maps: Optional[List[str]] = None,
+    texture_size: int = 1024,
+    cage_extrusion: float = 0.02,
+    max_ray_distance: float = 0.0,
+    margin: int = 8,
+    samples: int = 16,
+    asset_name: Optional[str] = None,
+    output_dir: Optional[str] = None,
+    agent_role: str = "orchestrator",
+) -> Dict[str, Any]:
+    """
+    Bake Cycles PBR maps ('NORMAL', 'AO', 'DIFFUSE', 'ROUGHNESS', 'EMIT') either high-to-low
+    (hp_obj_name -> lp_obj_name) or procedural-to-texture into the OS Session Vault, packing images.
+    """
+    return _call_native(
+        "kit_bake_maps",
+        {
+            "lp_obj_name": lp_obj_name,
+            "hp_obj_name": hp_obj_name,
+            "maps": maps,
+            "texture_size": texture_size,
+            "cage_extrusion": cage_extrusion,
+            "max_ray_distance": max_ray_distance,
+            "margin": margin,
+            "samples": samples,
+            "asset_name": asset_name,
+            "output_dir": output_dir,
+            "agent_role": agent_role,
+        },
+    )
+
+
+@mcp.tool()
+def export_asset(
+    objects: List[str],
+    asset_name: str = "Asset",
+    fmt: str = "GLB",
+    output_path: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
+    require_ship: bool = True,
+    agent_role: str = "orchestrator",
+) -> Dict[str, Any]:
+    """
+    Export verified deliverables ('GLB', 'GLTF', 'FBX', 'USD', 'ALEMBIC') inside atomic_context_guard
+    with version-safe RNA option filtering and QA SHIP verdict enforcement.
+    """
+    return _call_native(
+        "kit_export_asset",
+        {
+            "objects": objects,
+            "asset_name": asset_name,
+            "fmt": fmt,
+            "output_path": output_path,
+            "options": options,
+            "require_ship": require_ship,
             "agent_role": agent_role,
         },
     )

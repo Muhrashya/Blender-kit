@@ -5,3 +5,7 @@ blender-out/
 __pycache__/
 .DS_Store
 .agents/
+.venv/
+.archify/
+uv.lock
+*.egg-info/

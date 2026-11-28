@@ -1,11 +1,12 @@
 """
 Unit & Integration Test Suite for blender-kit v3.0 handlers, session vault,
-5-role swarm datablock leases, socket alias resolution, and addon signature filtering.
-Runs under standard `python -m unittest discover -s tests -v` (with mock fixtures)
-or inside headless Blender (`blender -b --factory-startup --python tests/test_v3_handlers.py`).
+5-role swarm datablock leases (including escalation/conflict protection),
+FastMCP-to-handler parameter parity, skill reference validation, and addon registration.
+Runs under `python -m unittest discover -s tests -v`.
 """
+import ast
 import os
-import shutil
+import re
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ MCP_DIR = ROOT / "mcp" / "blender_kit_mcp"
 if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
 
-from handlers import NATIVE_HANDLER_MAP, session_store, node_graphs  # noqa: E402
+from handlers import NATIVE_HANDLER_MAP, session_store, node_graphs, rigging_anim  # noqa: E402
 import addon  # noqa: E402
 import native_handlers  # noqa: E402
 
@@ -27,6 +28,38 @@ class MockSocket:
         self.default_value = None
 
 
+class MockFCurve:
+    def __init__(self, start_val: float, end_val: float):
+        self.start_val = start_val
+        self.end_val = end_val
+        self.data_path = 'pose.bones["root"].location'
+        self.array_index = 0
+
+    def evaluate(self, frame: float) -> float:
+        return self.start_val if frame <= 1 else self.end_val
+
+
+class MockChannelbag:
+    def __init__(self, fcurves):
+        self.fcurves = fcurves
+
+
+class MockStrip:
+    def __init__(self, channelbags):
+        self.channelbags = channelbags
+
+
+class MockLayer:
+    def __init__(self, strips):
+        self.strips = strips
+
+
+class MockSlottedAction5:
+    """Simulates a Blender 5.x Action without direct .fcurves (layers -> strips -> channelbags)."""
+    def __init__(self, fcurves):
+        self.layers = [MockLayer([MockStrip([MockChannelbag(fcurves)])])]
+
+
 class TestV3HandlersAndSwarmLeases(unittest.TestCase):
     def setUp(self):
         session_store.kit_session_manage(action="reset_leases")
@@ -34,8 +67,8 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
     def tearDown(self):
         session_store.kit_session_manage(action="reset_leases")
 
-    def test_all_18_handlers_and_legacy_aliases_registered(self):
-        expected_18 = {
+    def test_all_20_handlers_and_legacy_aliases_registered(self):
+        expected_20 = {
             "kit_session_manage",
             "kit_checkpoint",
             "kit_create_primitive",
@@ -48,14 +81,16 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
             "kit_node_graph_build",
             "kit_uv_unwrap",
             "kit_material_preset",
+            "kit_bake_maps",
             "kit_add_gleam_effect",
             "kit_rig_build_armature",
             "kit_pro_motion",
             "kit_clean_and_strip_shells",
             "kit_optimize_quads_to_tris",
             "kit_audit_run_isolated",
+            "kit_export_asset",
         }
-        self.assertEqual(set(NATIVE_HANDLER_MAP.keys()), expected_18)
+        self.assertEqual(set(NATIVE_HANDLER_MAP.keys()), expected_20)
         for alias in (
             "ensure_checkpoint",
             "mesh_create_part",
@@ -80,10 +115,8 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
                 self.assertTrue(Path(res["config_dir"], "config.md").is_file())
                 self.assertTrue(Path(res["config_dir"], "engine.md").is_file())
                 self.assertTrue(Path(res["config_dir"], "style.md").is_file())
-                # Verify zero files written to the clean working directory
                 self.assertEqual(os.listdir(clean_workdir), [])
 
-                # Create 7 checkpoints with keep_last=3 and verify rolling pruning
                 for i in range(7):
                     session_store.kit_checkpoint(
                         asset_name="CyberKatana", tag=f"step_{i}", keep_last=3, agent_role="orchestrator"
@@ -97,30 +130,64 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
                 else:
                     os.environ["LOCALAPPDATA"] = old_env
 
-    def test_five_role_swarm_datablock_leases_enforcement(self):
-        # Single-agent / empty leases: all calls allowed
+    def test_five_role_swarm_leases_escalation_and_conflict_guards(self):
+        # Auditor is read-only even when no leases are active
+        self.assertIsNotNone(
+            session_store.verify_lease({"type": "kit_bmesh_edit", "params": {"obj_name": "SM_Any", "agent_role": "auditor"}})
+        )
+        self.assertIsNotNone(
+            session_store.verify_lease({"type": "kit_session_manage", "params": {"action": "reset_leases", "agent_role": "auditor"}})
+        )
         self.assertIsNone(
-            session_store.verify_lease({"type": "kit_bmesh_edit", "params": {"obj_name": "SM_Any"}})
+            session_store.verify_lease({"type": "kit_session_manage", "params": {"action": "get_state", "agent_role": "auditor"}})
         )
 
         # Acquire Phase 1 leases for modeler, material_maker, rigger_animator
-        session_store.kit_session_manage(
+        res_m = session_store.kit_session_manage(
             action="acquire_lease",
             agent_role="modeler",
             lease_prefixes=["SM_CyberKatana_Blade", "GN_CyberKatana_Blade"],
         )
+        self.assertNotIn("error", res_m)
+
+        # Overlapping prefix by another role must be rejected
+        conflict = session_store.kit_session_manage(
+            action="acquire_lease",
+            agent_role="material_maker",
+            lease_prefixes=["SM_CyberKatana_Blade_Tip"],
+        )
+        self.assertEqual(conflict.get("code"), "LEASE_CONFLICT")
+
         session_store.kit_session_manage(
             action="acquire_lease",
             agent_role="material_maker",
             lease_prefixes=["MAT_CyberKatana_", "T_CyberKatana_"],
         )
-        session_store.kit_session_manage(
-            action="acquire_lease",
-            agent_role="rigger_animator",
-            lease_prefixes=["ARM_CyberKatana", "AN_CyberKatana_"],
-        )
 
-        # Modeler allowed on SM_CyberKatana_Blade, rejected on MAT_CyberKatana_Steel
+        # Non-orchestrator cannot reset leases or acquire leases for itself
+        esc_reset = session_store.verify_lease({
+            "type": "kit_session_manage",
+            "params": {"action": "reset_leases", "agent_role": "modeler"},
+        })
+        self.assertIsNotNone(esc_reset)
+        self.assertEqual(esc_reset["code"], "LEASE_VIOLATION")
+
+        esc_acq = session_store.verify_lease({
+            "type": "kit_session_manage",
+            "params": {"action": "acquire_lease", "agent_role": "modeler", "caller_role": "modeler", "lease_prefixes": ["MAT_"]},
+        })
+        self.assertIsNotNone(esc_acq)
+        self.assertEqual(esc_acq["code"], "LEASE_VIOLATION")
+
+        # Empty-candidate write command blocked under active lease
+        empty_write = session_store.verify_lease({
+            "type": "kit_bmesh_edit",
+            "params": {"agent_role": "modeler"},
+        })
+        self.assertIsNotNone(empty_write)
+        self.assertEqual(empty_write["code"], "LEASE_VIOLATION")
+
+        # Modeler allowed on leased prefix, rejected on foreign prefix
         self.assertIsNone(
             session_store.verify_lease({
                 "type": "kit_subd_and_loops",
@@ -131,48 +198,64 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
             "type": "kit_material_preset",
             "params": {"material_name": "MAT_CyberKatana_Steel", "agent_role": "modeler"},
         })
-        self.assertIsNotNone(err_mod)
         self.assertEqual(err_mod["code"], "LEASE_VIOLATION")
 
-        # Auditor allowed on kit_audit_run_isolated, rejected on write tools
-        self.assertIsNone(
-            session_store.verify_lease({
-                "type": "kit_audit_run_isolated",
-                "params": {"target_objects": ["SM_CyberKatana_Blade"], "agent_role": "auditor"},
-            })
-        )
-        err_aud = session_store.verify_lease({
-            "type": "kit_bmesh_edit",
-            "params": {"obj_name": "SM_CyberKatana_Blade", "agent_role": "auditor"},
-        })
-        self.assertIsNotNone(err_aud)
-        self.assertEqual(err_aud["code"], "LEASE_VIOLATION")
-
-        # Raw execute_code rejected while Phase 1 leases are active
+        # Raw execute_code rejected while leases are active
         err_exec = session_store.verify_lease({"type": "execute_code", "params": {"code": "print(1)"}})
-        self.assertIsNotNone(err_exec)
         self.assertEqual(err_exec["code"], "LEASE_VIOLATION")
 
-    def test_socket_alias_resolution_and_macro_expansion(self):
-        sockets_v4 = {"Base Color": MockSocket("Base Color"), "Emission Color": MockSocket("Emission Color"), "Specular IOR Level": MockSocket("Specular IOR Level")}
+    def test_socket_aliases_real_geonodes_macros_and_blender5_actions(self):
+        sockets_v4 = {
+            "Base Color": MockSocket("Base Color"),
+            "Emission Color": MockSocket("Emission Color"),
+            "Specular IOR Level": MockSocket("Specular IOR Level"),
+        }
         self.assertEqual(node_graphs._resolve_socket(sockets_v4, "emission").name, "Emission Color")
         self.assertEqual(node_graphs._resolve_socket(sockets_v4, "specular").name, "Specular IOR Level")
 
-        for macro_name in (
-            "triplanar_pbr",
-            "edge_cavity_wear",
-            "subd_micro_displacement",
-            "gn_surface_scatter",
-            "gn_curve_profile_sweep",
-            "comp_cinematic_glare_grade",
+        # Verify every macro builds real non-passthrough node graphs
+        for macro_name, min_nodes in (
+            ("triplanar_pbr", 5),
+            ("edge_cavity_wear", 4),
+            ("subd_micro_displacement", 4),
+            ("gn_surface_scatter", 5),
+            ("gn_curve_profile_sweep", 5),
+            ("comp_cinematic_glare_grade", 3),
         ):
             m_nodes, m_links = node_graphs._expand_macro_preset(macro_name)
-            self.assertTrue(len(m_nodes) >= 2, f"Macro {macro_name} failed to expand nodes")
-            self.assertTrue(len(m_links) >= 1, f"Macro {macro_name} failed to expand links")
+            self.assertGreaterEqual(len(m_nodes), min_nodes, f"Macro {macro_name} too sparse: {m_nodes}")
+            self.assertGreaterEqual(len(m_links), 2, f"Macro {macro_name} missing links")
+
+        # Verify Blender 5.x slotted Action fcurve iteration
+        act5 = MockSlottedAction5([MockFCurve(0.0, 0.0), MockFCurve(0.0, 0.5)])
+        fcs = list(rigging_anim._iter_action_fcurves(act5))
+        self.assertEqual(len(fcs), 2)
+
+    def test_fastmcp_tool_to_handler_parameter_parity(self):
+        srv_tree = ast.parse((MCP_DIR / "__init__.py").read_text(encoding="utf-8"))
+        tools = {}
+        for node in ast.walk(srv_tree):
+            if isinstance(node, ast.FunctionDef) and any(
+                isinstance(d, ast.Call) and getattr(d.func, "attr", "") == "tool" for d in node.decorator_list
+            ):
+                params = {a.arg for a in node.args.args}
+                kit = None
+                for c in ast.walk(node):
+                    if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_call_native":
+                        kit = c.args[0].value
+                tools[node.name] = (params, kit)
+
+        self.assertEqual(len(tools), 20, "Expected all 20 FastMCP tools registered")
+        for tname, (tparams, kit_name) in tools.items():
+            self.assertIn(kit_name, NATIVE_HANDLER_MAP, f"FastMCP tool {tname} targets unknown handler {kit_name}")
+            import inspect
+            h_params = set(inspect.signature(NATIVE_HANDLER_MAP[kit_name]).parameters.keys())
+            missing = h_params - tparams
+            self.assertEqual(missing, set(), f"Tool '{tname}' missing handler params: {missing}")
 
     def test_addon_handler_registration_list(self):
         keys = addon.install_native_handlers_on_running_server()
-        self.assertEqual(len(keys), 18)
+        self.assertEqual(len(keys), 20)
 
 
 if __name__ == "__main__":
