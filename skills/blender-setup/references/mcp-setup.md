@@ -1,32 +1,39 @@
-# Blender MCP & Bundled Blender-Kit MCP Setup
+# Standalone Blender-Kit v4.0 MCP & Add-on Setup
 
-Contents: 1 overview | 2 step-by-step setup | 3 agent registration | 4 structured tools in blender-kit-mcp
+Contents: 1 overview | 2 1-click install | 3 agent registration | 4 31 unified MCP tools
 
 ## 1. Overview
-`blender-kit` works with two complementary MCP layers talking to the Blender addon bridge on port `9876`:
-1. **Core Blender MCP (`blender-mcp`)**: provides `look` (multi-angle, wireframe, and animation frame-strip vision), `generate_3d` (Meshy/Tripo/Hyper3D/Hunyuan3D Image-to-3D), `get_scene_info`, and `execute_blender_code`.
-2. **Bundled `blender-kit-mcp` (`mcp/blender_kit_mcp/`)**: provides structured creation & surgical editing tools inside Blender so the agent can create and edit models without writing fragile raw scripts from scratch.
+`blender-kit-mcp` v4.0 is a **single standalone Blender add-on + FastMCP server** (port `9876`) with:
+- **Skill Gateway (`skill_gateway`, `skill_list`, `skill_read`)**: classifies prompts via `intents.md`, serves `SKILL.md` rules directly from MCP, and gates Blender mutations (`Balanced`, `Strict`, or `Off` mode).
+- **Standalone Multi-Client TCP Server & 3D Viewport `N`-Panel**: runs directly inside Blender 4.x/5.x (and can also attach onto an already-running `mcp-for-blender` server).
+- **Tokenized 5-Role Multi-Agent Swarm**: `lease_token` / `orchestrator_token` anti-spoofing, structured `PartSpec` + `Landmark Graph` board, and live lease monitor in Blender's sidebar.
+- **Native Vision (`look`) & Scene Introspection (`get_scene_info`, `get_object_info`)**: multi-angle and animation frame-strip verification renders into the OS App-Data Session Vault.
+- **Optional Meshy AI & Tripo AI Extensions**: disabled by default; opt-in from Blender's sidebar (`Blender-Kit > Optional AI Extensions`) with automatic post-import shell cleanup and QA audits.
 
-## 2. Step-by-step setup
+## 2. 1-Click Add-on Install
 | Step | Action |
 |---|---|
-| 1 | Install `uv` (Python tool runner) |
-| 2 | In Blender: Edit > Preferences > Add-ons > Install, choose the BlenderMCP `addon.py`, enable it |
-| 3 | Blender 3D view: press `N`, open the MCP for Blender tab, click Start / Connect (port `9876`) |
-| 4 | Register `blender` and/or `blender-kit-mcp` in your agent (table below) |
-| 5 | Restart the agent. Test: run `scene_info.py` |
+| 1 | Install `uv` (Python tool runner) and Blender 4.x or 5.x |
+| 2 | Run `uv run --directory ./mcp/blender_kit_mcp blender-kit-mcp install-addon` (or `npm run build:addon` to generate `dist/blender-kit-addon.zip` and install via `Edit > Preferences > Add-ons > Install from Disk`) |
+| 3 | Enable `Interface: Blender-Kit v4.0 Standalone MCP, Swarm & AI Extensions` |
+| 4 | In Blender 3D View: press `N`, open the **Blender-Kit** tab, click **Start Blender-Kit MCP Server** (port `9876`) |
+| 5 | Register `blender-kit` in your AI client (table below) and restart the client |
 
-## 3. Agent registration
-| Agent | Core Bridge (`blender`) | Bundled Structured Tools (`blender-kit-mcp`) |
-|---|---|---|
-| Claude Code | `claude mcp add blender -- uvx blender-mcp` | `claude mcp add blender-kit -- uv run --directory ./mcp/blender_kit_mcp blender-kit-mcp` |
-| Cursor | `.cursor/mcp.json`: `{"mcpServers":{"blender":{"command":"uvx","args":["blender-mcp"]}}}` | Add `"blender-kit":{"command":"uv","args":["run","--directory","./mcp/blender_kit_mcp","blender-kit-mcp"]}` |
-| Antigravity | MCP settings: `uvx blender-mcp` | Add `uv run --directory <path>/mcp/blender_kit_mcp blender-kit-mcp` (or call `docs/blender/scripts/blender_kit_ops.py` directly) |
+## 3. Agent Registration (Single Standalone Server)
+| Agent | Command / Config |
+|---|---|
+| Claude Code | `claude mcp add blender-kit -- uv run --directory ./mcp/blender_kit_mcp blender-kit-mcp` |
+| Cursor / Claude Desktop | `{"mcpServers":{"blender-kit":{"command":"uv","args":["run","--directory","./mcp/blender_kit_mcp","blender-kit-mcp"]}}}` |
+| Windows (`mcp.windows.json`) | `{"mcpServers":{"blender-kit":{"command":"cmd","args":["/c","uv","run","--directory","./mcp/blender_kit_mcp","blender-kit-mcp"]}}}` |
+| Codex (`mcp.codex.toml`) | `[mcp_servers.blender-kit]` with `command = "uv"` and `args = ["run", "--directory", "./mcp/blender_kit_mcp", "blender-kit-mcp"]` |
 
-## 4. Structured tools in `blender-kit-mcp` (20 native handlers in `blender_kit_ops.py`)
-- **Session & Swarm:** `session_manage`, `workflow_checkpoint` — OS App-Data Session Vault, rolling backups, 5-role datablock leases (`verify_lease`).
-- **Modeling, SubD & Modifiers:** `mesh_create_primitive` (`mesh_create_part`), `mesh_bmesh_edit`, `mesh_subd_and_loops`, `mesh_modifier`, `curve_create_tube`, `mesh_transform_and_assemble`.
-- **Dual-Target Topology & Cleanup:** `mesh_clean_and_strip_shells`, `topo_optimize_quads_to_tris`, `mesh_compile_target` (`game_realtime`, `film_cinematic`, `dual_cage`).
-- **UV, Baking, Materials & Node Graphs:** `uv_unwrap_and_pack` (7 UV modes + texel scaling), `bake_maps` (Cycles HP→LP & procedural baking), `material_apply_preset`, `surface_add_gleam_effect`, `node_graph_build` (`SHADER`, `GEOMETRY`, `COMPOSITOR` + 6 real macros).
-- **Rigging & Motion:** `rig_build_armature` (EditBones, IK/constraints, `ENVELOPE_KDTREE`/`AUTO_HEAT`/`RIGID_BONE`), `anim_pro_motion` (Blender 3/4/5 layered-action safe).
-- **Isolated QA & Export:** `audit_run_isolated` (`mesh`, `topology`, `uv`, `visual_match`, `rig`, `anim`, `naming`, `all`), `export_asset` (RNA-introspected FBX/GLB/USD/Alembic with SHIP gate).
+## 4. All 31 Unified MCP Tools (`blender-kit-mcp` v4.0)
+- **Skill Gateway (3):** `skill_gateway`, `skill_list`, `skill_read`
+- **Session & Swarm Board (2):** `session_manage` (leases, tokens, `PartSpec`, `Landmark Graph`), `workflow_checkpoint`
+- **Vision & Introspection (4):** `get_scene_info`, `get_object_info`, `look`, `execute_code`
+- **Modeling, SubD & Modifiers (6):** `mesh_create_primitive`, `mesh_bmesh_edit`, `mesh_subd_and_loops`, `mesh_modifier`, `curve_create_tube`, `mesh_transform_and_assemble`
+- **Dual-Target Topology & Cleanup (3):** `mesh_clean_and_strip_shells`, `topo_optimize_quads_to_tris`, `mesh_compile_target`
+- **UV, Baking, Materials & Node Graphs (5):** `uv_unwrap_and_pack`, `bake_maps`, `material_apply_preset`, `surface_add_gleam_effect`, `node_graph_build`
+- **Rigging & Motion (2):** `rig_build_armature`, `anim_pro_motion`
+- **Isolated QA & Export (2):** `audit_run_isolated`, `export_asset`
+- **Optional AI Extensions (4, OFF by default):** `ai_extension_status`, `generate_3d_start`, `generate_3d_status`, `generate_3d_import`

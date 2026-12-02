@@ -1,7 +1,7 @@
 """
-Unified Handler Registry for blender-kit v3.0.
-Exports NATIVE_HANDLER_MAP (all 18 kit_* RPC command handlers) and backward-compatible
-aliases for both live MCP Mode and offline Script Mode.
+Unified Handler Registry for blender-kit v4.0.
+Exports NATIVE_HANDLER_MAP (all 28 kit_* RPC command handlers: 20 creation/rig/audit/export
++ 4 vision/introspection + 4 optional Meshy/Tripo AI extensions) and legacy aliases.
 """
 try:
     from .session_store import (
@@ -45,6 +45,18 @@ try:
         anim_pro_motion,
     )
     from .audits import kit_audit_run_isolated
+    from .vision_inspect import (
+        kit_get_scene_info,
+        kit_get_object_info,
+        kit_look,
+        kit_execute_code,
+    )
+    from .ai_extensions import (
+        kit_ai_status,
+        kit_generate_3d_start,
+        kit_generate_3d_status,
+        kit_generate_3d_import,
+    )
 except ImportError:
     from session_store import (
         resolve_session_dir,
@@ -87,6 +99,18 @@ except ImportError:
         anim_pro_motion,
     )
     from audits import kit_audit_run_isolated
+    from vision_inspect import (
+        kit_get_scene_info,
+        kit_get_object_info,
+        kit_look,
+        kit_execute_code,
+    )
+    from ai_extensions import (
+        kit_ai_status,
+        kit_generate_3d_start,
+        kit_generate_3d_status,
+        kit_generate_3d_import,
+    )
 
 NATIVE_HANDLER_MAP = {
     "kit_session_manage": kit_session_manage,
@@ -109,4 +133,12 @@ NATIVE_HANDLER_MAP = {
     "kit_optimize_quads_to_tris": kit_optimize_quads_to_tris,
     "kit_audit_run_isolated": kit_audit_run_isolated,
     "kit_export_asset": kit_export_asset,
+    "kit_get_scene_info": kit_get_scene_info,
+    "kit_get_object_info": kit_get_object_info,
+    "kit_look": kit_look,
+    "kit_execute_code": kit_execute_code,
+    "kit_ai_status": kit_ai_status,
+    "kit_generate_3d_start": kit_generate_3d_start,
+    "kit_generate_3d_status": kit_generate_3d_status,
+    "kit_generate_3d_import": kit_generate_3d_import,
 }

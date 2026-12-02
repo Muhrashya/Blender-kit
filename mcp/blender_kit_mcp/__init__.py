@@ -32,16 +32,40 @@ try:
 except ImportError:
     from mcp.server.fastmcp import FastMCP
 
-mcp = FastMCP("blender-kit-mcp")
+try:
+    from . import skill_gateway as _skill_gateway
+except ImportError:
+    import skill_gateway as _skill_gateway
+
+_SERVER_INSTRUCTIONS = (
+    "Blender-Kit v4.0 Skill Gateway is active. For ANY Blender 3D task (even without typing /blender): "
+    "1) Call skill_gateway(prompt=<user request>) BEFORE any mutating Blender tool to classify intent, "
+    "load the exact SKILL.md rules & Q1..Qn decision checklist, and acquire a stage_token. "
+    "2) Follow the loaded skill's Hard rules, inspect visually with look(), and run audit_run_isolated() "
+    "before export_asset(). 3) Never enable Meshy/Tripo extensions unless the user explicitly asks."
+)
+
+mcp = FastMCP("blender-kit-mcp", instructions=_SERVER_INSTRUCTIONS)
 
 BLENDER_HOST = os.environ.get("BLENDER_HOST", "127.0.0.1")
 BLENDER_PORT = int(os.environ.get("BLENDER_PORT", "9876"))
 ADDON_PATH = Path(__file__).resolve().parent / "addon.py"
 
 
+def _sync_gateway_mode_from_blender() -> None:
+    """Sync Skill Gateway mode (strict | balanced | off) from Blender's N-panel if reachable."""
+    try:
+        info = _send_blender_command("get_addon_info", {})
+        res = info.get("result") if isinstance(info, dict) else None
+        if isinstance(res, dict) and res.get("gateway_mode") in ("strict", "balanced", "off"):
+            _skill_gateway.set_gateway_mode(res["gateway_mode"])
+    except Exception:
+        pass
+
+
 def _send_blender_command(cmd_type: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     payload = json.dumps({"type": cmd_type, "params": params or {}}).encode("utf-8")
-    with socket.create_connection((BLENDER_HOST, BLENDER_PORT), timeout=60.0) as sock:
+    with socket.create_connection((BLENDER_HOST, BLENDER_PORT), timeout=90.0) as sock:
         sock.sendall(payload)
         chunks: List[bytes] = []
         while True:
@@ -56,9 +80,22 @@ def _send_blender_command(cmd_type: str, params: Optional[Dict[str, Any]] = None
     return {"status": "error", "message": "Empty response from Blender"}
 
 
-def _call_native(cmd_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
-    """Send a pure structured JSON command to Blender's native handler."""
-    resp = _send_blender_command(cmd_type, params)
+def _call_native(
+    cmd_type: str,
+    params: Dict[str, Any],
+    tool_name: Optional[str] = None,
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Enforce the Skill Gateway (synced with Blender N-panel), then send structured JSON to Blender."""
+    tname = tool_name or cmd_type
+    if tname not in _skill_gateway._ALWAYS_ALLOWED_TOOLS:
+        _sync_gateway_mode_from_blender()
+    gate = _skill_gateway.check_tool_allowed(tname, stage_token=stage_token)
+    if not gate.get("allowed", True):
+        return {"status": "error", "code": gate.get("code", "SKILL_GATE_REQUIRED"), "message": gate.get("message", "Blocked by Skill Gateway")}
+
+    clean_params = {k: v for k, v in params.items() if v is not None or k in ("obj_name", "material_name")}
+    resp = _send_blender_command(cmd_type, clean_params)
     if resp.get("status") == "error" and "Unknown command type" in str(resp.get("message", "")):
         boot_code = (
             f"import importlib.util, sys\n"
@@ -68,8 +105,55 @@ def _call_native(cmd_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
             f"mod.install_native_handlers_on_running_server()\n"
         )
         _send_blender_command("execute_code", {"code": boot_code})
-        resp = _send_blender_command(cmd_type, params)
-    return resp.get("result", resp)
+        resp = _send_blender_command(cmd_type, clean_params)
+    out = resp.get("result", resp)
+    if gate.get("gateway_notice") and isinstance(out, dict):
+        out.setdefault("gateway_notice", gate["gateway_notice"])
+    return out
+
+
+@mcp.tool()
+def skill_gateway(
+    prompt: str = "",
+    skill_name: Optional[str] = None,
+    action: str = "enter",
+    target_mode: str = "game_realtime",
+    swarm_mode: str = "auto",
+    gateway_mode: Optional[str] = None,
+    result: str = "PASS",
+    notes: str = "",
+) -> Dict[str, Any]:
+    """
+    Skill Gateway entry point: call BEFORE mutating Blender to classify user intent via intents.md,
+    load the matching SKILL.md rules & Q1..Qn checklist, and acquire a stage_token.
+    Actions: 'enter' (default), 'complete', 'status', 'set_mode'.
+    """
+    act = (action or "enter").lower()
+    if act == "status":
+        return _skill_gateway.get_gateway_status()
+    if act == "set_mode":
+        return _skill_gateway.set_gateway_mode(gateway_mode or "balanced")
+    if act == "complete":
+        return _skill_gateway.complete_stage(result=result, notes=notes)
+    return _skill_gateway.enter_stage(
+        prompt=prompt,
+        skill_name=skill_name,
+        target_mode=target_mode,
+        swarm_mode=swarm_mode,
+        gateway_mode=gateway_mode,
+    )
+
+
+@mcp.tool()
+def skill_list() -> Dict[str, Any]:
+    """List all 21 installed Blender-Kit skills, descriptions, and recommended MCP tools."""
+    return _skill_gateway.list_skills()
+
+
+@mcp.tool()
+def skill_read(skill_name: str, reference_file: Optional[str] = None) -> Dict[str, Any]:
+    """Read a Blender-Kit SKILL.md or one of its references/ or variants/ Markdown files."""
+    return _skill_gateway.read_skill(skill_name=skill_name, reference_file=reference_file)
 
 
 @mcp.tool()
@@ -80,11 +164,17 @@ def session_manage(
     agent_role: str = "orchestrator",
     lease_prefixes: Optional[List[str]] = None,
     keep_last: int = 5,
+    enforce_tokens: Optional[bool] = None,
+    part_spec: Optional[List[Dict[str, Any]]] = None,
+    landmark_graph: Optional[Dict[str, List[float]]] = None,
     caller_role: Optional[str] = None,
+    lease_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Manage the OS App-Data Session Vault and 5-role swarm datablock leases.
-    Actions: 'init', 'acquire_lease', 'release_lease', 'reset_leases', 'prune_checkpoints', 'get_state'.
+    Manage the OS App-Data Session Vault, 5-role swarm datablock leases (with opaque lease_tokens),
+    and structured Swarm Board state (PartSpec & Landmark Graph).
+    Actions: 'init', 'acquire_lease', 'release_lease', 'reset_leases', 'prune_checkpoints',
+    'set_part_spec', 'set_landmark_graph', 'get_swarm_board', 'get_state'.
     """
     payload: Dict[str, Any] = {
         "action": action,
@@ -93,10 +183,15 @@ def session_manage(
         "agent_role": agent_role,
         "lease_prefixes": lease_prefixes,
         "keep_last": keep_last,
+        "enforce_tokens": enforce_tokens,
+        "part_spec": part_spec,
+        "landmark_graph": landmark_graph,
     }
     if caller_role is not None:
         payload["caller_role"] = caller_role
-    return _call_native("kit_session_manage", payload)
+    if lease_token is not None:
+        payload["lease_token"] = lease_token
+    return _call_native("kit_session_manage", payload, tool_name="session_manage")
 
 
 @mcp.tool()
@@ -707,6 +802,140 @@ def export_asset(
             "require_ship": require_ship,
             "agent_role": agent_role,
         },
+    )
+
+
+@mcp.tool()
+def get_scene_info() -> Dict[str, Any]:
+    """Inspect the live Blender scene: version, units, objects, tris, materials, actions, and active swarm leases."""
+    return _call_native("kit_get_scene_info", {}, tool_name="get_scene_info")
+
+
+@mcp.tool()
+def get_object_info(obj_name: str) -> Dict[str, Any]:
+    """Inspect detailed bounding box, topology counts, modifiers, materials, and vertex groups of one object."""
+    return _call_native("kit_get_object_info", {"obj_name": obj_name}, tool_name="get_object_info")
+
+
+@mcp.tool()
+def look(
+    mode: str = "angles",
+    target: Optional[List[str]] = None,
+    views: Optional[List[str]] = None,
+    shading: str = "material",
+    frame_count: int = 4,
+    resolution: int = 384,
+    asset_name: str = "Scene",
+) -> Dict[str, Any]:
+    """
+    Capture multi-angle ('front', 'right', 'back', 'left', 'top', 'three_quarter') or animation
+    frame-strip ('frames') verification renders into the OS App-Data Session Vault.
+    """
+    return _call_native(
+        "kit_look",
+        {
+            "mode": mode,
+            "target": target,
+            "views": views,
+            "shading": shading,
+            "frame_count": frame_count,
+            "resolution": resolution,
+            "asset_name": asset_name,
+        },
+        tool_name="look",
+    )
+
+
+@mcp.tool()
+def execute_code(
+    code: str,
+    agent_role: str = "orchestrator",
+    lease_token: Optional[str] = None,
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Lease-gated Python escape hatch inside Blender (blocked automatically while Phase 1 swarm leases are active)."""
+    return _call_native(
+        "kit_execute_code",
+        {"code": code, "agent_role": agent_role, "lease_token": lease_token},
+        tool_name="execute_code",
+        stage_token=stage_token,
+    )
+
+
+@mcp.tool()
+def ai_extension_status() -> Dict[str, Any]:
+    """Check whether optional Meshy AI and Tripo AI extensions are enabled and configured (both OFF by default)."""
+    return _call_native("kit_ai_status", {}, tool_name="ai_extension_status")
+
+
+@mcp.tool()
+def generate_3d_start(
+    provider: str = "meshy",
+    prompt: str = "",
+    image_path: Optional[str] = None,
+    model: Optional[str] = None,
+    pose: Optional[str] = None,
+    target_polycount: Optional[int] = None,
+    agent_role: str = "orchestrator",
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Start an optional Meshy AI or Tripo AI text-to-3D or image-to-3D generation job (requires explicit opt-in + API key)."""
+    return _call_native(
+        "kit_generate_3d_start",
+        {
+            "provider": provider,
+            "prompt": prompt,
+            "image_path": image_path,
+            "model": model,
+            "pose": pose,
+            "target_polycount": target_polycount,
+            "agent_role": agent_role,
+        },
+        tool_name="generate_3d_start",
+        stage_token=stage_token,
+    )
+
+
+@mcp.tool()
+def generate_3d_status(provider: str = "meshy", task_id: str = "") -> Dict[str, Any]:
+    """Poll status, progress, and GLB download URL of a running Meshy AI or Tripo AI generation task."""
+    return _call_native(
+        "kit_generate_3d_status",
+        {"provider": provider, "task_id": task_id},
+        tool_name="generate_3d_status",
+    )
+
+
+@mcp.tool()
+def generate_3d_import(
+    provider: str = "meshy",
+    task_id: str = "",
+    model_url: Optional[str] = None,
+    asset_name: str = "AI_Asset",
+    auto_clean: bool = True,
+    target_mode: str = "game_realtime",
+    tri_budget: int = 4000,
+    agent_role: str = "orchestrator",
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Import a completed Meshy/Tripo GLB into COL_<asset_name> and automatically run
+    mesh_clean_and_strip_shells + audit_run_isolated so AI meshes enter the Blender-Kit QA pipeline.
+    """
+    return _call_native(
+        "kit_generate_3d_import",
+        {
+            "provider": provider,
+            "task_id": task_id,
+            "model_url": model_url,
+            "asset_name": asset_name,
+            "auto_clean": auto_clean,
+            "target_mode": target_mode,
+            "tri_budget": tri_budget,
+            "agent_role": agent_role,
+        },
+        tool_name="generate_3d_import",
+        stage_token=stage_token,
     )
 
 

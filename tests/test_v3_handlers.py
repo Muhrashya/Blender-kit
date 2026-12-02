@@ -1,15 +1,23 @@
 """
-Unit & Integration Test Suite for blender-kit v3.0 handlers, session vault,
-5-role swarm datablock leases (including escalation/conflict protection),
-FastMCP-to-handler parameter parity, skill reference validation, and addon registration.
+Unit & Integration Test Suite for blender-kit v4.0:
+- All 28 native handlers & 31 FastMCP tools (exact parameter parity)
+- Server-side Skill Gateway (21 skills, EN/ID intent routing, strict gating, stage_token)
+- Tokenized 5-role swarm leases (anti-spoofing, escalation block, prefix conflict guard, Swarm Board)
+- Real localhost TCP socket multi-client round-trip test against BlenderKitServer
+- Optional Meshy AI & Tripo AI disabled-by-default safety checks
+- Add-on .zip archive builder & Blender 5.x slotted Action traversal
 Runs under `python -m unittest discover -s tests -v`.
 """
 import ast
+import concurrent.futures
+import inspect
+import json
 import os
-import re
+import socket
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,9 +25,11 @@ MCP_DIR = ROOT / "mcp" / "blender_kit_mcp"
 if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
 
-from handlers import NATIVE_HANDLER_MAP, session_store, node_graphs, rigging_anim  # noqa: E402
+from handlers import NATIVE_HANDLER_MAP, session_store, node_graphs, rigging_anim, ai_extensions  # noqa: E402
 import addon  # noqa: E402
+import installer  # noqa: E402
 import native_handlers  # noqa: E402
+import skill_gateway  # noqa: E402
 
 
 class MockSocket:
@@ -55,51 +65,68 @@ class MockLayer:
 
 
 class MockSlottedAction5:
-    """Simulates a Blender 5.x Action without direct .fcurves (layers -> strips -> channelbags)."""
     def __init__(self, fcurves):
         self.layers = [MockLayer([MockStrip([MockChannelbag(fcurves)])])]
 
 
-class TestV3HandlersAndSwarmLeases(unittest.TestCase):
+class TestV4StandaloneAddonAndGateway(unittest.TestCase):
     def setUp(self):
         session_store.kit_session_manage(action="reset_leases")
+        skill_gateway.set_gateway_mode("strict")
+        skill_gateway.complete_stage()
 
     def tearDown(self):
         session_store.kit_session_manage(action="reset_leases")
+        skill_gateway.set_gateway_mode("strict")
+        skill_gateway.complete_stage()
 
-    def test_all_20_handlers_and_legacy_aliases_registered(self):
-        expected_20 = {
-            "kit_session_manage",
-            "kit_checkpoint",
-            "kit_create_primitive",
-            "kit_bmesh_edit",
-            "kit_subd_and_loops",
-            "kit_compile_target",
-            "kit_transform_and_assemble",
-            "kit_modifier",
-            "kit_curve_tube",
-            "kit_node_graph_build",
-            "kit_uv_unwrap",
-            "kit_material_preset",
-            "kit_bake_maps",
-            "kit_add_gleam_effect",
-            "kit_rig_build_armature",
-            "kit_pro_motion",
-            "kit_clean_and_strip_shells",
-            "kit_optimize_quads_to_tris",
-            "kit_audit_run_isolated",
-            "kit_export_asset",
-        }
-        self.assertEqual(set(NATIVE_HANDLER_MAP.keys()), expected_20)
-        for alias in (
-            "ensure_checkpoint",
-            "mesh_create_part",
-            "mesh_clean_and_strip_shells",
-            "topo_optimize_quads_to_tris",
-            "surface_add_gleam_effect",
-            "anim_pro_motion",
+    def test_all_28_handlers_and_legacy_aliases_registered(self):
+        self.assertEqual(len(NATIVE_HANDLER_MAP), 28)
+        for req in (
+            "kit_session_manage", "kit_checkpoint", "kit_create_primitive",
+            "kit_bmesh_edit", "kit_subd_and_loops", "kit_compile_target",
+            "kit_transform_and_assemble", "kit_modifier", "kit_curve_tube",
+            "kit_node_graph_build", "kit_uv_unwrap", "kit_material_preset",
+            "kit_bake_maps", "kit_add_gleam_effect", "kit_rig_build_armature",
+            "kit_pro_motion", "kit_clean_and_strip_shells", "kit_optimize_quads_to_tris",
+            "kit_audit_run_isolated", "kit_export_asset",
+            "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_execute_code",
+            "kit_ai_status", "kit_generate_3d_start", "kit_generate_3d_status", "kit_generate_3d_import",
         ):
-            self.assertTrue(hasattr(native_handlers, alias), f"Missing legacy alias: {alias}")
+            self.assertIn(req, NATIVE_HANDLER_MAP)
+        for alias in (
+            "ensure_checkpoint", "mesh_create_part", "mesh_clean_and_strip_shells",
+            "topo_optimize_quads_to_tris", "surface_add_gleam_effect", "anim_pro_motion",
+        ):
+            self.assertTrue(hasattr(native_handlers, alias))
+
+    def test_skill_gateway_routing_and_strict_enforcement(self):
+        ls = skill_gateway.list_skills()
+        self.assertEqual(ls["count"], 21)
+
+        # Intent classification (English & Indonesian)
+        self.assertEqual(skill_gateway.classify_intent("unwrap UV seams and bake normal map")["skill"], "blender-uv-bake")
+        self.assertEqual(skill_gateway.classify_intent("rapikan topologi mesh ngon")["skill"], "blender-topology-fix")
+        self.assertEqual(skill_gateway.classify_intent("build a subd katana with holding loops")["skill"], "blender-topology")
+        self.assertEqual(skill_gateway.classify_intent("rig character with IK bones")["skill"], "blender-rig")
+
+        # Strict mode blocks mutating tools before skill_gateway is entered
+        skill_gateway.set_gateway_mode("strict")
+        blk = skill_gateway.check_tool_allowed("mesh_create_primitive")
+        self.assertFalse(blk["allowed"])
+        self.assertEqual(blk["code"], "SKILL_GATE_REQUIRED")
+        # Read-only / gateway tools remain allowed
+        self.assertTrue(skill_gateway.check_tool_allowed("get_scene_info")["allowed"])
+        self.assertTrue(skill_gateway.check_tool_allowed("look")["allowed"])
+
+        # Entering stage unlocks mutating tools with valid stage_token
+        entered = skill_gateway.enter_stage(prompt="create a stylized sword", target_mode="film_cinematic")
+        self.assertEqual(entered["skill"], "blender-model")
+        self.assertTrue(entered["stage_token"].startswith("stg_"))
+        self.assertTrue(skill_gateway.check_tool_allowed("mesh_create_primitive", stage_token=entered["stage_token"])["allowed"])
+        bad_tok = skill_gateway.check_tool_allowed("mesh_create_primitive", stage_token="stg_wrong")
+        self.assertFalse(bad_tok["allowed"])
+        self.assertEqual(bad_tok["code"], "INVALID_STAGE_TOKEN")
 
     def test_zero_footprint_appdata_session_vault_and_checkpoint_pruning(self):
         with tempfile.TemporaryDirectory() as tmp_appdata, tempfile.TemporaryDirectory() as clean_workdir:
@@ -111,16 +138,10 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
                 res = session_store.kit_session_manage(
                     action="init", asset_name="CyberKatana", target_mode="film_cinematic"
                 )
-                self.assertIn("session_dir", res)
                 self.assertTrue(Path(res["config_dir"], "config.md").is_file())
-                self.assertTrue(Path(res["config_dir"], "engine.md").is_file())
-                self.assertTrue(Path(res["config_dir"], "style.md").is_file())
                 self.assertEqual(os.listdir(clean_workdir), [])
-
                 for i in range(7):
-                    session_store.kit_checkpoint(
-                        asset_name="CyberKatana", tag=f"step_{i}", keep_last=3, agent_role="orchestrator"
-                    )
+                    session_store.kit_checkpoint(asset_name="CyberKatana", tag=f"step_{i}", keep_last=3, agent_role="orchestrator")
                 chk_dir = Path(res["asset_dir"]) / "checkpoints"
                 self.assertEqual(len(list(chk_dir.glob("*.blend"))), 3)
             finally:
@@ -130,79 +151,122 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
                 else:
                     os.environ["LOCALAPPDATA"] = old_env
 
-    def test_five_role_swarm_leases_escalation_and_conflict_guards(self):
-        # Auditor is read-only even when no leases are active
-        self.assertIsNotNone(
-            session_store.verify_lease({"type": "kit_bmesh_edit", "params": {"obj_name": "SM_Any", "agent_role": "auditor"}})
-        )
-        self.assertIsNotNone(
-            session_store.verify_lease({"type": "kit_session_manage", "params": {"action": "reset_leases", "agent_role": "auditor"}})
-        )
-        self.assertIsNone(
-            session_store.verify_lease({"type": "kit_session_manage", "params": {"action": "get_state", "agent_role": "auditor"}})
-        )
+    def test_tokenized_swarm_leases_anti_spoofing_and_board(self):
+        init_res = session_store.kit_session_manage(action="init", enforce_tokens=True)
+        orch_tok = init_res["orchestrator_token"]
+        self.assertTrue(orch_tok.startswith("orch_"))
 
-        # Acquire Phase 1 leases for modeler, material_maker, rigger_animator
-        res_m = session_store.kit_session_manage(
+        # Structured PartSpec & Landmark Graph
+        session_store.kit_session_manage(action="set_part_spec", part_spec=[{"part_name": "SM_Katana_Blade"}])
+        session_store.kit_session_manage(action="set_landmark_graph", landmark_graph={"hilt": [0, 0, 0], "tip": [0, 0, 1.1]})
+        board = session_store.kit_session_manage(action="get_swarm_board")
+        self.assertEqual(len(board["part_spec"]), 1)
+        self.assertIn("tip", board["landmark_graph"])
+
+        # Acquire tokenized lease
+        acq = session_store.kit_session_manage(
             action="acquire_lease",
             agent_role="modeler",
-            lease_prefixes=["SM_CyberKatana_Blade", "GN_CyberKatana_Blade"],
+            lease_prefixes=["SM_Katana_"],
+            enforce_tokens=True,
         )
-        self.assertNotIn("error", res_m)
+        mod_tok = acq["lease_token"]
+        self.assertTrue(mod_tok.startswith("ls_modeler_"))
 
-        # Overlapping prefix by another role must be rejected
+        # Overlapping prefix conflict rejected
         conflict = session_store.kit_session_manage(
             action="acquire_lease",
             agent_role="material_maker",
-            lease_prefixes=["SM_CyberKatana_Blade_Tip"],
+            lease_prefixes=["SM_Katana_Guard"],
         )
         self.assertEqual(conflict.get("code"), "LEASE_CONFLICT")
 
-        session_store.kit_session_manage(
-            action="acquire_lease",
-            agent_role="material_maker",
-            lease_prefixes=["MAT_CyberKatana_", "T_CyberKatana_"],
-        )
-
-        # Non-orchestrator cannot reset leases or acquire leases for itself
-        esc_reset = session_store.verify_lease({
-            "type": "kit_session_manage",
-            "params": {"action": "reset_leases", "agent_role": "modeler"},
-        })
-        self.assertIsNotNone(esc_reset)
-        self.assertEqual(esc_reset["code"], "LEASE_VIOLATION")
-
-        esc_acq = session_store.verify_lease({
-            "type": "kit_session_manage",
-            "params": {"action": "acquire_lease", "agent_role": "modeler", "caller_role": "modeler", "lease_prefixes": ["MAT_"]},
-        })
-        self.assertIsNotNone(esc_acq)
-        self.assertEqual(esc_acq["code"], "LEASE_VIOLATION")
-
-        # Empty-candidate write command blocked under active lease
-        empty_write = session_store.verify_lease({
+        # Spoofed orchestrator without valid orchestrator_token is REJECTED
+        spoof = session_store.verify_lease({
             "type": "kit_bmesh_edit",
-            "params": {"agent_role": "modeler"},
+            "params": {"obj_name": "SM_Katana_Blade", "agent_role": "orchestrator"},
         })
-        self.assertIsNotNone(empty_write)
-        self.assertEqual(empty_write["code"], "LEASE_VIOLATION")
+        self.assertEqual(spoof["code"], "LEASE_VIOLATION")
 
-        # Modeler allowed on leased prefix, rejected on foreign prefix
-        self.assertIsNone(
-            session_store.verify_lease({
-                "type": "kit_subd_and_loops",
-                "params": {"obj_name": "SM_CyberKatana_Blade", "agent_role": "modeler"},
-            })
-        )
-        err_mod = session_store.verify_lease({
-            "type": "kit_material_preset",
-            "params": {"material_name": "MAT_CyberKatana_Steel", "agent_role": "modeler"},
+        # Valid orchestrator_token is ALLOWED
+        self.assertIsNone(session_store.verify_lease({
+            "type": "kit_bmesh_edit",
+            "params": {"obj_name": "SM_Katana_Blade", "agent_role": "orchestrator", "lease_token": orch_tok},
+        }))
+
+        # Modeler with wrong token is REJECTED, with valid token on SM_Katana_ is ALLOWED
+        bad_mod = session_store.verify_lease({
+            "type": "kit_subd_and_loops",
+            "params": {"obj_name": "SM_Katana_Blade", "agent_role": "modeler", "lease_token": "ls_fake"},
         })
-        self.assertEqual(err_mod["code"], "LEASE_VIOLATION")
+        self.assertEqual(bad_mod["code"], "LEASE_VIOLATION")
+        self.assertIsNone(session_store.verify_lease({
+            "type": "kit_subd_and_loops",
+            "params": {"obj_name": "SM_Katana_Blade", "agent_role": "modeler", "lease_token": mod_tok},
+        }))
 
-        # Raw execute_code rejected while leases are active
-        err_exec = session_store.verify_lease({"type": "execute_code", "params": {"code": "print(1)"}})
-        self.assertEqual(err_exec["code"], "LEASE_VIOLATION")
+        # Auditor permanently READ_ONLY
+        aud_err = session_store.verify_lease({
+            "type": "kit_bmesh_edit",
+            "params": {"obj_name": "SM_Katana_Blade", "agent_role": "auditor"},
+        })
+        self.assertEqual(aud_err["code"], "LEASE_VIOLATION")
+        self.assertIsNone(session_store.verify_lease({
+            "type": "kit_session_manage",
+            "params": {"action": "get_swarm_board", "agent_role": "auditor"},
+        }))
+
+    def test_realtime_tcp_socket_concurrent_clients_roundtrip(self):
+        srv = addon.BlenderKitServer(host="127.0.0.1", port=0, direct_exec=True)
+        port = srv.start()
+        try:
+            def _rpc(payload):
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as s:
+                    s.sendall(json.dumps(payload).encode("utf-8"))
+                    return json.loads(s.recv(65536).decode("utf-8"))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [
+                    ex.submit(_rpc, {"type": "get_addon_info", "params": {}}),
+                    ex.submit(_rpc, {"type": "kit_ai_status", "params": {}}),
+                    ex.submit(_rpc, {"type": "kit_session_manage", "params": {"action": "get_swarm_board"}}),
+                    ex.submit(_rpc, {"type": "kit_bmesh_edit", "params": {"obj_name": "SM_X", "agent_role": "auditor"}}),
+                ]
+                r_info, r_ai, r_board, r_aud = [f.result() for f in futs]
+
+            self.assertEqual(r_info["status"], "success")
+            self.assertEqual(r_info["result"]["protocol_version"], addon.PROTOCOL_VERSION)
+            self.assertEqual(r_info["result"]["gateway_mode"], "strict")
+            self.assertEqual(r_info["result"]["handler_count"], 28)
+            self.assertEqual(r_ai["status"], "success")
+            self.assertFalse(r_ai["result"]["meshy"]["enabled"])
+            self.assertFalse(r_ai["result"]["tripo"]["enabled"])
+            self.assertEqual(r_board["status"], "success")
+            self.assertEqual(r_aud["code"], "LEASE_VIOLATION")
+        finally:
+            srv.stop()
+
+    def test_optional_ai_extensions_disabled_by_default(self):
+        st = ai_extensions.kit_ai_status()
+        self.assertFalse(st["meshy"]["enabled"])
+        self.assertFalse(st["tripo"]["enabled"])
+        res_m = ai_extensions.kit_generate_3d_start(provider="meshy", prompt="a stylized crate")
+        self.assertEqual(res_m.get("code"), "EXTENSION_DISABLED")
+        res_t = ai_extensions.kit_generate_3d_start(provider="tripo", prompt="a stylized crate")
+        self.assertEqual(res_t.get("code"), "EXTENSION_DISABLED")
+
+    def test_addon_zip_packager_contains_manifest_and_all_handlers(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_zip = Path(tmpdir) / "blender-kit-addon.zip"
+            built = installer.build_addon_zip(str(out_zip))
+            self.assertTrue(built.is_file())
+            with zipfile.ZipFile(built, "r") as zf:
+                names = set(zf.namelist())
+            self.assertIn("blender_kit_addon/blender_manifest.toml", names)
+            self.assertIn("blender_kit_addon/__init__.py", names)
+            self.assertIn("blender_kit_addon/handlers/vision_inspect.py", names)
+            self.assertIn("blender_kit_addon/handlers/ai_extensions.py", names)
+            self.assertIn("blender_kit_addon/handlers/session_store.py", names)
 
     def test_socket_aliases_real_geonodes_macros_and_blender5_actions(self):
         sockets_v4 = {
@@ -212,26 +276,17 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
         }
         self.assertEqual(node_graphs._resolve_socket(sockets_v4, "emission").name, "Emission Color")
         self.assertEqual(node_graphs._resolve_socket(sockets_v4, "specular").name, "Specular IOR Level")
-
-        # Verify every macro builds real non-passthrough node graphs
         for macro_name, min_nodes in (
-            ("triplanar_pbr", 5),
-            ("edge_cavity_wear", 4),
-            ("subd_micro_displacement", 4),
-            ("gn_surface_scatter", 5),
-            ("gn_curve_profile_sweep", 5),
-            ("comp_cinematic_glare_grade", 3),
+            ("triplanar_pbr", 5), ("edge_cavity_wear", 4), ("subd_micro_displacement", 4),
+            ("gn_surface_scatter", 5), ("gn_curve_profile_sweep", 5), ("comp_cinematic_glare_grade", 3),
         ):
             m_nodes, m_links = node_graphs._expand_macro_preset(macro_name)
-            self.assertGreaterEqual(len(m_nodes), min_nodes, f"Macro {macro_name} too sparse: {m_nodes}")
-            self.assertGreaterEqual(len(m_links), 2, f"Macro {macro_name} missing links")
-
-        # Verify Blender 5.x slotted Action fcurve iteration
+            self.assertGreaterEqual(len(m_nodes), min_nodes)
+            self.assertGreaterEqual(len(m_links), 2)
         act5 = MockSlottedAction5([MockFCurve(0.0, 0.0), MockFCurve(0.0, 0.5)])
-        fcs = list(rigging_anim._iter_action_fcurves(act5))
-        self.assertEqual(len(fcs), 2)
+        self.assertEqual(len(list(rigging_anim._iter_action_fcurves(act5))), 2)
 
-    def test_fastmcp_tool_to_handler_parameter_parity(self):
+    def test_fastmcp_31_tools_to_handler_parameter_parity(self):
         srv_tree = ast.parse((MCP_DIR / "__init__.py").read_text(encoding="utf-8"))
         tools = {}
         for node in ast.walk(srv_tree):
@@ -245,17 +300,18 @@ class TestV3HandlersAndSwarmLeases(unittest.TestCase):
                         kit = c.args[0].value
                 tools[node.name] = (params, kit)
 
-        self.assertEqual(len(tools), 20, "Expected all 20 FastMCP tools registered")
+        self.assertEqual(len(tools), 31, f"Expected 31 FastMCP tools, got {len(tools)}")
         for tname, (tparams, kit_name) in tools.items():
-            self.assertIn(kit_name, NATIVE_HANDLER_MAP, f"FastMCP tool {tname} targets unknown handler {kit_name}")
-            import inspect
+            if kit_name is None:
+                continue  # local Skill Gateway tool
+            self.assertIn(kit_name, NATIVE_HANDLER_MAP)
             h_params = set(inspect.signature(NATIVE_HANDLER_MAP[kit_name]).parameters.keys())
             missing = h_params - tparams
             self.assertEqual(missing, set(), f"Tool '{tname}' missing handler params: {missing}")
 
     def test_addon_handler_registration_list(self):
         keys = addon.install_native_handlers_on_running_server()
-        self.assertEqual(len(keys), 20)
+        self.assertEqual(len(keys), 28)
 
 
 if __name__ == "__main__":

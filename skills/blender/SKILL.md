@@ -5,8 +5,9 @@ description: Use for ANY Blender or 3D asset request (game_realtime or film_cine
 # /blender - router & multi-agent swarm orchestrator
 
 ## Requires
-- Session Vault initialized via `session_manage(action="init")` (seeds `docs/blender/config.md`, `docs/blender/ground-rules.md`, `docs/blender/assets.md` into OS App-Data when absent in the workspace, keeping the working directory clean).
-- Blender MCP connected (`blender` / `blender-kit-mcp` + `docs/blender/scripts/blender_kit_ops.py`), or SCRIPT MODE (ground-rules.md section 7).
+- Works in **both modes**:
+  1. **MCP Mode (Automatic Gateway, no `/blender` needed):** `blender-kit-mcp` v4.0 enforces `skill_gateway(prompt=...)` automatically before Blender mutations and initializes the OS App-Data Session Vault (`session_manage(action="init")`).
+  2. **No-MCP / Offline Script Mode (`/blender ...`):** works standalone without any MCP server by reading `skills/*/SKILL.md` directly and emitting self-contained stage scripts using `docs/blender/scripts/blender_kit_ops.py` (ground-rules.md section 7).
 
 ## Inputs
 `/blender <mode> "<what>" [target=game_realtime|film_cinematic|dual_cage] [swarm=auto|single|swarm] [ref=<file>] [role=<budget row>] [tris=<n>] [style=<name>] [engine=<name>] [platform=pc|mobile]`

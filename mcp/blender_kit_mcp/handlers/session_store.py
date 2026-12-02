@@ -21,6 +21,12 @@ except ImportError:
 
 LEASE_TTL_SECONDS = 300.0
 _DATABLOCK_LEASES: Dict[str, Dict[str, Any]] = {}
+_SWARM_BOARD: Dict[str, Any] = {
+    "orchestrator_token": None,
+    "enforce_tokens": False,
+    "part_spec": [],
+    "landmark_graph": {},
+}
 _SESSION_TEXT_NAME = ".blender_kit_session"
 
 
@@ -195,21 +201,32 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if eff_caller is None:
             eff_caller = "orchestrator" if act in ("acquire_lease", "release_lease") else agent_role
         if eff_caller == "auditor":
-            if act == "get_state":
+            if act in ("get_state", "get_swarm_board"):
                 return None
             return {
                 "status": "error",
                 "code": "LEASE_VIOLATION",
                 "message": f"Role 'auditor' is READ_ONLY and cannot execute kit_session_manage action '{act}'.",
             }
-        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints") and eff_caller != "orchestrator":
+        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints", "set_part_spec", "set_landmark_graph") and eff_caller != "orchestrator":
             return {
                 "status": "error",
                 "code": "LEASE_VIOLATION",
                 "message": f"Role '{eff_caller}' cannot execute kit_session_manage action '{act}'; orchestrator only.",
             }
+        # Anti-spoofing token check for orchestrator lease mutations
+        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints"):
+            orch_tok = _SWARM_BOARD.get("orchestrator_token")
+            given_tok = params.get("lease_token")
+            if orch_tok and (given_tok is not None or _SWARM_BOARD.get("enforce_tokens")):
+                if given_tok != orch_tok:
+                    return {
+                        "status": "error",
+                        "code": "LEASE_VIOLATION",
+                        "message": "Invalid or missing orchestrator lease_token for lease mutation.",
+                    }
     elif agent_role == "auditor":
-        if cmd_type in ("kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+        if cmd_type in ("kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
             return None
         return {
             "status": "error",
@@ -221,7 +238,7 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not _DATABLOCK_LEASES:
         return None
 
-    if cmd_type == "execute_code":
+    if cmd_type in ("execute_code", "kit_execute_code"):
         return {
             "status": "error",
             "code": "LEASE_VIOLATION",
@@ -229,9 +246,18 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         }
 
     if agent_role == "orchestrator":
+        orch_tok = _SWARM_BOARD.get("orchestrator_token")
+        given_tok = params.get("lease_token")
+        if orch_tok and (given_tok is not None or _SWARM_BOARD.get("enforce_tokens")):
+            if given_tok != orch_tok:
+                return {
+                    "status": "error",
+                    "code": "LEASE_VIOLATION",
+                    "message": "Role 'orchestrator' call rejected: invalid or missing orchestrator_token.",
+                }
         return None
 
-    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
         return None
 
     lease_info = _DATABLOCK_LEASES.get(agent_role)
@@ -241,6 +267,16 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "code": "LEASE_VIOLATION",
             "message": f"Role '{agent_role}' holds no active datablock lease.",
         }
+
+    expected_tok = lease_info.get("token")
+    given_tok = params.get("lease_token")
+    if expected_tok and (given_tok is not None or _SWARM_BOARD.get("enforce_tokens")):
+        if given_tok != expected_tok:
+            return {
+                "status": "error",
+                "code": "LEASE_VIOLATION",
+                "message": f"Role '{agent_role}' lease_token mismatch or missing.",
+            }
 
     prefixes: List[str] = lease_info.get("prefixes", [])
     candidates: List[str] = []
@@ -375,6 +411,9 @@ def kit_session_manage(
     agent_role: str = "orchestrator",
     lease_prefixes: Optional[List[str]] = None,
     keep_last: int = 5,
+    enforce_tokens: Optional[bool] = None,
+    part_spec: Optional[List[Dict[str, Any]]] = None,
+    landmark_graph: Optional[Dict[str, List[float]]] = None,
 ) -> Dict[str, Any]:
     _prune_expired_leases()
     session_root = Path(resolve_session_dir(None, target_mode=target_mode))
@@ -382,6 +421,10 @@ def kit_session_manage(
     cfg_dir = session_root / "config"
 
     if action == "init":
+        if not _SWARM_BOARD.get("orchestrator_token"):
+            _SWARM_BOARD["orchestrator_token"] = f"orch_{uuid.uuid4().hex[:16]}"
+        if enforce_tokens is not None:
+            _SWARM_BOARD["enforce_tokens"] = bool(enforce_tokens)
         state = mirror_state_to_blend({
             "session_dir": str(session_root),
             "asset_dir": str(asset_dir),
@@ -394,6 +437,8 @@ def kit_session_manage(
             "asset_dir": str(asset_dir),
             "config_dir": str(cfg_dir),
             "target_mode": target_mode,
+            "orchestrator_token": _SWARM_BOARD["orchestrator_token"],
+            "enforce_tokens": _SWARM_BOARD["enforce_tokens"],
             "state": state,
         }
 
@@ -410,12 +455,24 @@ def kit_session_manage(
                             "code": "LEASE_CONFLICT",
                             "active_leases": list(_DATABLOCK_LEASES.keys()),
                         }
+        if not _SWARM_BOARD.get("orchestrator_token"):
+            _SWARM_BOARD["orchestrator_token"] = f"orch_{uuid.uuid4().hex[:16]}"
+        if enforce_tokens is not None:
+            _SWARM_BOARD["enforce_tokens"] = bool(enforce_tokens)
+        lease_token = f"ls_{agent_role}_{uuid.uuid4().hex[:12]}"
         _DATABLOCK_LEASES[agent_role] = {
             "prefixes": prefixes,
             "acquired_at": time.time(),
             "ttl": LEASE_TTL_SECONDS,
+            "token": lease_token,
         }
-        return {"action": "acquire_lease", "agent_role": agent_role, "prefixes": prefixes, "active_leases": list(_DATABLOCK_LEASES.keys())}
+        return {
+            "action": "acquire_lease",
+            "agent_role": agent_role,
+            "prefixes": prefixes,
+            "lease_token": lease_token,
+            "active_leases": list(_DATABLOCK_LEASES.keys()),
+        }
 
     elif action == "release_lease":
         _DATABLOCK_LEASES.pop(agent_role, None)
@@ -423,7 +480,27 @@ def kit_session_manage(
 
     elif action == "reset_leases":
         _DATABLOCK_LEASES.clear()
+        _SWARM_BOARD["enforce_tokens"] = False
         return {"action": "reset_leases", "active_leases": []}
+
+    elif action == "set_part_spec":
+        _SWARM_BOARD["part_spec"] = list(part_spec or [])
+        mirror_state_to_blend({"part_spec": _SWARM_BOARD["part_spec"]})
+        return {"action": "set_part_spec", "parts": len(_SWARM_BOARD["part_spec"])}
+
+    elif action == "set_landmark_graph":
+        _SWARM_BOARD["landmark_graph"] = dict(landmark_graph or {})
+        mirror_state_to_blend({"landmark_graph": _SWARM_BOARD["landmark_graph"]})
+        return {"action": "set_landmark_graph", "landmarks": len(_SWARM_BOARD["landmark_graph"])}
+
+    elif action == "get_swarm_board":
+        return {
+            "action": "get_swarm_board",
+            "enforce_tokens": _SWARM_BOARD["enforce_tokens"],
+            "active_leases": {k: v["prefixes"] for k, v in _DATABLOCK_LEASES.items()},
+            "part_spec": _SWARM_BOARD["part_spec"],
+            "landmark_graph": _SWARM_BOARD["landmark_graph"],
+        }
 
     elif action == "prune_checkpoints":
         chk_dir = asset_dir / "checkpoints"

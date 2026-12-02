@@ -1,13 +1,11 @@
-# blender-kit (v3.0)
+# blender-kit (v4.0)
 
-Universal agent skills and bundled **Context-Free Native Creation, SubD, Node-Graph, Rigging & Multi-Agent Swarm MCP** for Blender 3D pipelines (`game_realtime`, `film_cinematic` Catmull-Clark SubD, and `dual_cage` high-to-low baking):
-- Interactive `Q1..Qn` Matt Pocock-style decision interviews
-- **20 Context-Free Native MCP Tools** (`mcp/blender_kit_mcp/`, MCP SDK v1 & v2 compatible) executing directly on `bpy.data` / `bmesh` without mutating global viewport selection or generating fragile raw Python scripts
-- **Universal Quad Control Cage & Dual-Target Compiler** (`mesh_subd_and_loops` + `mesh_compile_target`) supporting holding loops, edge creases, Catmull-Clark `SUBSURF`, and smart quads-to-triangles game compilation
-- **7-Mode UV Unwrap, Cycles Map Baking & SHIP-Gated Export** (`uv_unwrap_and_pack` + `bake_maps` + `export_asset`) with automatic texel density scaling, high-to-low baking, and Blender-version RNA option introspection
-- **Declarative Shader, Geometry Nodes & Compositor Graph Builder** (`node_graph_build`) with version-safe Blender 4.x/5.x socket aliases, `attach_object` binding, and 6 real macro presets
-- **Declarative Armature, IK, Constraint & Analytical Weight Builder** (`rig_build_armature` + `anim_pro_motion`, Blender 3/4/5 slotted-action safe)
-- **5-Role Multi-Agent Swarm Architecture** (`Orchestrator`, `Modeler`, `Material Maker`, `Rigger/Animator`, and permanently read-only `Isolated Auditor`) with server-side Datablock Leases (`_DATABLOCK_LEASES`), privilege-escalation guards, and overlap rejection
+Standalone **Blender MCP Add-on, Skill Gateway, Multi-Agent Swarm & Optional AI Extensions** for Blender 4.x / 5.x (`game_realtime`, `film_cinematic` Catmull-Clark SubD, and `dual_cage` high-to-low baking):
+- **Single Standalone Blender Add-on (`mcp/blender_kit_mcp/addon.py` + `dist/blender-kit-addon.zip`)**: multi-client TCP server (`127.0.0.1:9876`) with a thread-safe `bpy.app.timers` main-thread FIFO queue and a **3D Viewport `N`-Panel ("Blender-Kit v4.0")** — no separate `blender-mcp` server required (and auto-attaches if one is already running)
+- **Server-Side Skill Gateway (`skill_gateway`, `skill_list`, `skill_read`)**: exposes all 21 skills directly over MCP, classifies prompts via `intents.md`, issues `stage_token`s, and gates Blender mutations (`Balanced`, `Strict`, or `Off` mode)
+- **31 Unified FastMCP Tools / 28 Native Blender Handlers** (`mcp/blender_kit_mcp/`, MCP SDK v1 & v2 compatible): includes native Vision (`look`), Scene Introspection (`get_scene_info`, `get_object_info`), Cycles Baking (`bake_maps`), SHIP-Gated Export (`export_asset`), and pure-BMesh SubD/Modeling/Node/Rig tools
+- **Tokenized 5-Role Multi-Agent Swarm (`Orchestrator`, `Modeler`, `Material Maker`, `Rigger/Animator`, `Isolated Auditor`)**: opaque `lease_token` / `orchestrator_token` anti-spoofing, prefix-conflict rejection, structured `PartSpec` + `Landmark Graph` board, and live lease monitor in Blender's sidebar
+- **Optional Meshy AI & Tripo AI Extensions (`ai_extension_status`, `generate_3d_*`)**: **disabled by default**; opt-in from Blender's sidebar with your own API key, automatically routing imported `.glb` meshes through `mesh_clean_and_strip_shells` + `audit_run_isolated`
 - **Zero-Footprint OS App-Data Session Vault** (`session_manage`) keyed to `.blend` scene UUID and mirrored into `bpy.data.texts[".blender_kit_session"]` so your working folder stays 100% clean
 
 Contains **21 specialized skills** and **9 universal object archetypes** coordinated through a single router command: `/blender`.
@@ -52,29 +50,34 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 | Claude Code plugin | `/plugin marketplace add Muhrashya/blender-kit` |
 | ChatGPT / Web LLM | Run `npm run bundle:chatgpt`, then use `dist/chatgpt-instructions.md` and `dist/chatgpt-knowledge.md` |
 
-### 3. Register MCP Servers in Your Agent
+### 3. Install the Standalone Blender Add-on & Register One MCP Server
 
-- **Claude Code**:
-  ```bash
-  claude mcp add blender -- uvx blender-mcp
-  claude mcp add blender-kit -- uv run --directory ./mcp/blender_kit_mcp blender-kit-mcp
-  ```
+1. **Install the Add-on into Blender (1-click CLI or `.zip`):**
+   ```bash
+   # Auto-install into detected Blender 4.x / 5.x user addon folders:
+   uv run --directory ./mcp/blender_kit_mcp blender-kit-mcp install-addon
+   # Or build dist/blender-kit-addon.zip for Edit > Preferences > Add-ons > Install from Disk:
+   npm run build:addon
+   ```
+   Enable **Interface: Blender-Kit v4.0 Standalone MCP, Swarm & AI Extensions**, press `N` in Blender's 3D Viewport → **Blender-Kit** tab → click **Start Blender-Kit MCP Server**.
 
-- **Cursor** (`.cursor/mcp.json`) / **Claude Desktop** (`claude_desktop_config.json`):
-  ```json
-  {
-    "mcpServers": {
-      "blender": {
-        "command": "uvx",
-        "args": ["blender-mcp"]
-      },
-      "blender-kit": {
-        "command": "uv",
-        "args": ["run", "--directory", "./mcp/blender_kit_mcp", "blender-kit-mcp"]
-      }
-    }
-  }
-  ```
+2. **Register the Single `blender-kit` MCP Server in Your AI Client:**
+   - **Claude Code:**
+     ```bash
+     claude mcp add blender-kit -- uv run --directory ./mcp/blender_kit_mcp blender-kit-mcp
+     ```
+   - **Cursor** (`.cursor/mcp.json`) / **Claude Desktop** (`claude_desktop_config.json`):
+     ```json
+     {
+       "mcpServers": {
+         "blender-kit": {
+           "command": "uv",
+           "args": ["run", "--directory", "./mcp/blender_kit_mcp", "blender-kit-mcp"]
+         }
+       }
+     }
+     ```
+   - **Optional AI Extensions (Meshy AI / Tripo AI):** both are **OFF by default**. To use them, toggle **Enable Meshy AI** or **Enable Tripo AI** inside Blender's **Blender-Kit** sidebar and paste your API key.
 
 ---
 
@@ -102,6 +105,9 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 | 18 | `topo_optimize_quads_to_tris` | `kit_optimize_quads_to_tris` | `topo_optimize_quads_to_tris` | Preserves 3-ring quad loops around joints, dissolves coplanar loops, and beauty-triangulates static facets. |
 | 19 | `audit_run_isolated` | `kit_audit_run_isolated` | `kit_audit_run_isolated` | Runs read-only context-free `mesh`, `topology`, `uv`, `visual_match` (multi-material), `rig`, `anim` (Blender 5.x safe), `naming`, and `all` audits, recording `SHIP`/`NO-SHIP` verdicts to the Session Vault. |
 | 20 | `export_asset` | `kit_export_asset` | `kit_export_asset` | Exports verified deliverables (`GLB`, `GLTF`, `FBX`, `USD`, `ALEMBIC`) inside `atomic_context_guard` with version-safe RNA option filtering and `last_qa_verdict == "SHIP"` enforcement. |
+| 21–23 | `skill_gateway`, `skill_list`, `skill_read` | *(local MCP gateway)* | `skills/*/SKILL.md` | Classifies prompts via `intents.md`, serves `SKILL.md` rules directly from MCP, issues `stage_token`s, and gates Blender mutations (`Balanced` / `Strict` / `Off`). |
+| 24–27 | `get_scene_info`, `get_object_info`, `look`, `execute_code` | `kit_get_scene_info`, `kit_get_object_info`, `kit_look`, `kit_execute_code` | `kit_*` | Standalone scene/object introspection, multi-angle & animation frame-strip PNG renders (`look`), and lease-gated Python escape hatch. |
+| 28–31 | `ai_extension_status`, `generate_3d_start`, `generate_3d_status`, `generate_3d_import` | `kit_ai_status`, `kit_generate_3d_*` | `kit_*` | Optional Meshy AI & Tripo AI text/image-to-3D generation (OFF by default) with automatic post-import shell cleanup and QA audit. |
 
 ---
 
@@ -110,10 +116,12 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 ```bash
 npm run sync             # Bundle mcp/blender_kit_mcp/handlers/*.py -> blender_kit_ops.py
 npm run validate         # Lint all 21 skill definition files and cross-references (0 warnings, 0 errors)
-npm run test             # Run unit, 20-tool FastMCP parity, lease escalation & Blender 5.x action tests
+npm run test             # Run unit, 31-tool parity, Skill Gateway, tokenized swarm & TCP socket tests
 npm run check            # Run sync + validate + python compileall + unit tests
+npm run build:addon      # Build 1-click installable dist/blender-kit-addon.zip
+npm run install:addon    # Auto-install blender_kit_addon into detected Blender 4.x/5.x folders
 npm run bundle:chatgpt   # Build bundled documentation files for ChatGPT
-# Headless live Blender verification (tested 105/105 PASS on Blender 4.4.1 & 5.3.0):
+# Headless live Blender verification (tested 113/113 PASS on Blender 4.4.1 & 5.3.0):
 blender --background --factory-startup --python tests/blender_smoke.py
 ```
 

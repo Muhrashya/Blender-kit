@@ -25,6 +25,12 @@ except ImportError:
 
 LEASE_TTL_SECONDS = 300.0
 _DATABLOCK_LEASES: Dict[str, Dict[str, Any]] = {}
+_SWARM_BOARD: Dict[str, Any] = {
+    "orchestrator_token": None,
+    "enforce_tokens": False,
+    "part_spec": [],
+    "landmark_graph": {},
+}
 _SESSION_TEXT_NAME = ".blender_kit_session"
 
 
@@ -199,21 +205,32 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if eff_caller is None:
             eff_caller = "orchestrator" if act in ("acquire_lease", "release_lease") else agent_role
         if eff_caller == "auditor":
-            if act == "get_state":
+            if act in ("get_state", "get_swarm_board"):
                 return None
             return {
                 "status": "error",
                 "code": "LEASE_VIOLATION",
                 "message": f"Role 'auditor' is READ_ONLY and cannot execute kit_session_manage action '{act}'.",
             }
-        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints") and eff_caller != "orchestrator":
+        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints", "set_part_spec", "set_landmark_graph") and eff_caller != "orchestrator":
             return {
                 "status": "error",
                 "code": "LEASE_VIOLATION",
                 "message": f"Role '{eff_caller}' cannot execute kit_session_manage action '{act}'; orchestrator only.",
             }
+        # Anti-spoofing token check for orchestrator lease mutations
+        if act in ("acquire_lease", "release_lease", "reset_leases", "prune_checkpoints"):
+            orch_tok = _SWARM_BOARD.get("orchestrator_token")
+            given_tok = params.get("lease_token")
+            if orch_tok and (given_tok is not None or _SWARM_BOARD.get("enforce_tokens")):
+                if given_tok != orch_tok:
+                    return {
+                        "status": "error",
+                        "code": "LEASE_VIOLATION",
+                        "message": "Invalid or missing orchestrator lease_token for lease mutation.",
+                    }
     elif agent_role == "auditor":
-        if cmd_type in ("kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+        if cmd_type in ("kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
             return None
         return {
             "status": "error",
@@ -225,7 +242,7 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not _DATABLOCK_LEASES:
         return None
 
-    if cmd_type == "execute_code":
+    if cmd_type in ("execute_code", "kit_execute_code"):
         return {
             "status": "error",
             "code": "LEASE_VIOLATION",
@@ -233,9 +250,18 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         }
 
     if agent_role == "orchestrator":
+        orch_tok = _SWARM_BOARD.get("orchestrator_token")
+        given_tok = params.get("lease_token")
+        if orch_tok and (given_tok is not None or _SWARM_BOARD.get("enforce_tokens")):
+            if given_tok != orch_tok:
+                return {
+                    "status": "error",
+                    "code": "LEASE_VIOLATION",
+                    "message": "Role 'orchestrator' call rejected: invalid or missing orchestrator_token.",
+                }
         return None
 
-    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
         return None
 
     lease_info = _DATABLOCK_LEASES.get(agent_role)
@@ -245,6 +271,16 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             "code": "LEASE_VIOLATION",
             "message": f"Role '{agent_role}' holds no active datablock lease.",
         }
+
+    expected_tok = lease_info.get("token")
+    given_tok = params.get("lease_token")
+    if expected_tok and (given_tok is not None or _SWARM_BOARD.get("enforce_tokens")):
+        if given_tok != expected_tok:
+            return {
+                "status": "error",
+                "code": "LEASE_VIOLATION",
+                "message": f"Role '{agent_role}' lease_token mismatch or missing.",
+            }
 
     prefixes: List[str] = lease_info.get("prefixes", [])
     candidates: List[str] = []
@@ -379,6 +415,9 @@ def kit_session_manage(
     agent_role: str = "orchestrator",
     lease_prefixes: Optional[List[str]] = None,
     keep_last: int = 5,
+    enforce_tokens: Optional[bool] = None,
+    part_spec: Optional[List[Dict[str, Any]]] = None,
+    landmark_graph: Optional[Dict[str, List[float]]] = None,
 ) -> Dict[str, Any]:
     _prune_expired_leases()
     session_root = Path(resolve_session_dir(None, target_mode=target_mode))
@@ -386,6 +425,10 @@ def kit_session_manage(
     cfg_dir = session_root / "config"
 
     if action == "init":
+        if not _SWARM_BOARD.get("orchestrator_token"):
+            _SWARM_BOARD["orchestrator_token"] = f"orch_{uuid.uuid4().hex[:16]}"
+        if enforce_tokens is not None:
+            _SWARM_BOARD["enforce_tokens"] = bool(enforce_tokens)
         state = mirror_state_to_blend({
             "session_dir": str(session_root),
             "asset_dir": str(asset_dir),
@@ -398,6 +441,8 @@ def kit_session_manage(
             "asset_dir": str(asset_dir),
             "config_dir": str(cfg_dir),
             "target_mode": target_mode,
+            "orchestrator_token": _SWARM_BOARD["orchestrator_token"],
+            "enforce_tokens": _SWARM_BOARD["enforce_tokens"],
             "state": state,
         }
 
@@ -414,12 +459,24 @@ def kit_session_manage(
                             "code": "LEASE_CONFLICT",
                             "active_leases": list(_DATABLOCK_LEASES.keys()),
                         }
+        if not _SWARM_BOARD.get("orchestrator_token"):
+            _SWARM_BOARD["orchestrator_token"] = f"orch_{uuid.uuid4().hex[:16]}"
+        if enforce_tokens is not None:
+            _SWARM_BOARD["enforce_tokens"] = bool(enforce_tokens)
+        lease_token = f"ls_{agent_role}_{uuid.uuid4().hex[:12]}"
         _DATABLOCK_LEASES[agent_role] = {
             "prefixes": prefixes,
             "acquired_at": time.time(),
             "ttl": LEASE_TTL_SECONDS,
+            "token": lease_token,
         }
-        return {"action": "acquire_lease", "agent_role": agent_role, "prefixes": prefixes, "active_leases": list(_DATABLOCK_LEASES.keys())}
+        return {
+            "action": "acquire_lease",
+            "agent_role": agent_role,
+            "prefixes": prefixes,
+            "lease_token": lease_token,
+            "active_leases": list(_DATABLOCK_LEASES.keys()),
+        }
 
     elif action == "release_lease":
         _DATABLOCK_LEASES.pop(agent_role, None)
@@ -427,7 +484,27 @@ def kit_session_manage(
 
     elif action == "reset_leases":
         _DATABLOCK_LEASES.clear()
+        _SWARM_BOARD["enforce_tokens"] = False
         return {"action": "reset_leases", "active_leases": []}
+
+    elif action == "set_part_spec":
+        _SWARM_BOARD["part_spec"] = list(part_spec or [])
+        mirror_state_to_blend({"part_spec": _SWARM_BOARD["part_spec"]})
+        return {"action": "set_part_spec", "parts": len(_SWARM_BOARD["part_spec"])}
+
+    elif action == "set_landmark_graph":
+        _SWARM_BOARD["landmark_graph"] = dict(landmark_graph or {})
+        mirror_state_to_blend({"landmark_graph": _SWARM_BOARD["landmark_graph"]})
+        return {"action": "set_landmark_graph", "landmarks": len(_SWARM_BOARD["landmark_graph"])}
+
+    elif action == "get_swarm_board":
+        return {
+            "action": "get_swarm_board",
+            "enforce_tokens": _SWARM_BOARD["enforce_tokens"],
+            "active_leases": {k: v["prefixes"] for k, v in _DATABLOCK_LEASES.items()},
+            "part_spec": _SWARM_BOARD["part_spec"],
+            "landmark_graph": _SWARM_BOARD["landmark_graph"],
+        }
 
     elif action == "prune_checkpoints":
         chk_dir = asset_dir / "checkpoints"
@@ -2999,6 +3076,598 @@ def kit_audit_run_isolated(
 
     return payload
 
+# --- vision_inspect.py ---
+"""
+Standalone Scene Introspection, Multi-Angle & Frame-Strip Vision (`kit_look`),
+and Lease-Gated Code Execution for blender-kit v4.0.
+Works across Blender 4.x and 5.x in both GUI and --background headless sessions.
+"""
+import contextlib
+import io
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    import bpy
+    from mathutils import Vector
+except ImportError:
+    bpy = None
+    Vector = None
+
+
+def _eval_tri_count(obj) -> int:
+    try:
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev = obj.evaluated_get(dg)
+        me = ev.to_mesh()
+        me.calc_loop_triangles()
+        n = len(me.loop_triangles)
+        ev.to_mesh_clear()
+        return n
+    except Exception:
+        return sum(max(0, len(p.vertices) - 2) for p in obj.data.polygons) if obj.type == "MESH" else 0
+
+
+def kit_get_scene_info() -> Dict[str, Any]:
+    sc = bpy.context.scene
+    engines = [i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
+    objs_out = []
+    for o in bpy.data.objects:
+        row: Dict[str, Any] = {
+            "name": o.name,
+            "type": o.type,
+            "parent": o.parent.name if o.parent else None,
+            "location": [round(v, 4) for v in o.location],
+            "dims_m": [round(v, 4) for v in o.dimensions],
+            "scale": [round(v, 4) for v in o.scale],
+            "modifiers": [m.type for m in o.modifiers],
+        }
+        if o.type == "MESH":
+            row["tris_evaluated"] = _eval_tri_count(o)
+            row["materials"] = [s.material.name if s.material else None for s in o.material_slots]
+            row["uv_layers"] = [u.name for u in o.data.uv_layers]
+        elif o.type == "ARMATURE":
+            row["bones"] = len(o.data.bones)
+        objs_out.append(row)
+
+    return {
+        "blender_version": bpy.app.version_string,
+        "file_path": bpy.data.filepath or "UNSAVED",
+        "file_dirty": bpy.data.is_dirty,
+        "scene": sc.name,
+        "unit_system": sc.unit_settings.system,
+        "unit_scale": sc.unit_settings.scale_length,
+        "fps": sc.render.fps,
+        "frame_range": [sc.frame_start, sc.frame_end],
+        "render_engine": sc.render.engine,
+        "render_engine_choices": engines,
+        "collections": [c.name for c in bpy.data.collections],
+        "objects": objs_out,
+        "actions": [{"name": a.name, "frame_range": list(a.frame_range)} for a in bpy.data.actions],
+        "images": [i.name for i in bpy.data.images],
+        "active_leases": {k: v["prefixes"] for k, v in _DATABLOCK_LEASES.items()},
+        "enforce_tokens": bool(_SWARM_BOARD.get("enforce_tokens")),
+    }
+
+
+def kit_get_object_info(obj_name: str) -> Dict[str, Any]:
+    obj = bpy.data.objects.get(obj_name)
+    if not obj:
+        return {"error": f"Object '{obj_name}' not found"}
+
+    bbox = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    xs, ys, zs = [v.x for v in bbox], [v.y for v in bbox], [v.z for v in bbox]
+    info: Dict[str, Any] = {
+        "name": obj.name,
+        "type": obj.type,
+        "parent": obj.parent.name if obj.parent else None,
+        "collections": [c.name for c in obj.users_collection],
+        "location": [round(v, 4) for v in obj.location],
+        "rotation_deg": [round(math.degrees(v), 2) for v in obj.rotation_euler],
+        "scale": [round(v, 4) for v in obj.scale],
+        "dimensions_m": [round(v, 4) for v in obj.dimensions],
+        "bbox_min": [round(min(xs), 4), round(min(ys), 4), round(min(zs), 4)],
+        "bbox_max": [round(max(xs), 4), round(max(ys), 4), round(max(zs), 4)],
+        "modifiers": [{"name": m.name, "type": m.type, "show_viewport": m.show_viewport} for m in obj.modifiers],
+        "vertex_groups": [g.name for g in obj.vertex_groups],
+    }
+    if obj.type == "MESH":
+        me = obj.data
+        info.update({
+            "verts": len(me.vertices),
+            "edges": len(me.edges),
+            "faces": len(me.polygons),
+            "quads": sum(1 for p in me.polygons if len(p.vertices) == 4),
+            "tris_faces": sum(1 for p in me.polygons if len(p.vertices) == 3),
+            "ngons": sum(1 for p in me.polygons if len(p.vertices) > 4),
+            "tris_evaluated": _eval_tri_count(obj),
+            "uv_layers": [u.name for u in me.uv_layers],
+            "materials": [s.material.name if s.material else None for s in obj.material_slots],
+        })
+    elif obj.type == "ARMATURE":
+        info["bones"] = [
+            {"name": b.name, "parent": b.parent.name if b.parent else None, "use_deform": b.use_deform}
+            for b in obj.data.bones
+        ]
+    return info
+
+
+def _compute_bounds(targets: List[Any]):
+    pts = []
+    for o in targets:
+        for c in o.bound_box:
+            pts.append(o.matrix_world @ Vector(c))
+    if not pts:
+        return Vector((0.0, 0.0, 0.5)), 1.0
+    xs, ys, zs = [p.x for p in pts], [p.y for p in pts], [p.z for p in pts]
+    center = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.5 * (min(zs) + max(zs))))
+    radius = max(0.25, max((p - center).length for p in pts))
+    return center, radius
+
+
+def _pick_render_engine(shading: str) -> str:
+    available = {i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items}
+    if bpy.app.background or shading == "rendered":
+        if "CYCLES" in available:
+            return "CYCLES"
+    for cand in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_WORKBENCH", "CYCLES"):
+        if cand in available:
+            return cand
+    return next(iter(available), "CYCLES")
+
+
+def kit_look(
+    mode: str = "angles",
+    target: Optional[List[str]] = None,
+    views: Optional[List[str]] = None,
+    shading: str = "material",
+    frame_count: int = 4,
+    resolution: int = 384,
+    asset_name: str = "Scene",
+) -> Dict[str, Any]:
+    if target:
+        objs = [bpy.data.objects[n] for n in target if n in bpy.data.objects]
+    else:
+        objs = [o for o in bpy.context.scene.objects if o.type in ("MESH", "ARMATURE") and o.visible_get()]
+
+    center, radius = _compute_bounds(objs)
+    dist = radius * 2.8
+
+    view_dirs = {
+        "front": Vector((0.0, -1.0, 0.15)),
+        "back": Vector((0.0, 1.0, 0.15)),
+        "right": Vector((1.0, 0.0, 0.15)),
+        "left": Vector((-1.0, 0.0, 0.15)),
+        "top": Vector((0.0, -0.1, 1.0)),
+        "three_quarter": Vector((0.75, -0.85, 0.45)),
+    }
+
+    sc = bpy.context.scene
+    screens_dir = Path(resolve_session_dir(asset_name)) / "screens"
+    screens_dir.mkdir(parents=True, exist_ok=True)
+
+    prev_cam = sc.camera
+    prev_engine = sc.render.engine
+    prev_rx = sc.render.resolution_x
+    prev_ry = sc.render.resolution_y
+    prev_pct = sc.render.resolution_percentage
+    prev_fp = sc.render.filepath
+    prev_fmt = sc.render.image_settings.file_format
+    prev_frame = sc.frame_current
+    prev_samples = getattr(sc.cycles, "samples", 32) if hasattr(sc, "cycles") else 32
+    prev_device = getattr(sc.cycles, "device", "CPU") if hasattr(sc, "cycles") else "CPU"
+
+    cam_data = bpy.data.cameras.new("_KIT_LOOK_CAM")
+    cam_data.lens = 50.0
+    cam_obj = bpy.data.objects.new("_KIT_LOOK_CAM", cam_data)
+    sc.collection.objects.link(cam_obj)
+
+    tmp_light = None
+    has_light = any(o.type == "LIGHT" for o in sc.objects)
+    if not has_light:
+        ldata = bpy.data.lights.new("_KIT_LOOK_SUN", type="SUN")
+        ldata.energy = 2.5
+        tmp_light = bpy.data.objects.new("_KIT_LOOK_SUN", ldata)
+        tmp_light.location = center + Vector((dist, -dist, dist * 1.4))
+        tmp_light.rotation_euler = (center - tmp_light.location).to_track_quat("-Z", "Y").to_euler()
+        sc.collection.objects.link(tmp_light)
+
+    captured: List[Dict[str, Any]] = []
+    try:
+        sc.camera = cam_obj
+        engine_use = _pick_render_engine(shading)
+        try:
+            sc.render.engine = engine_use
+        except Exception:
+            if "CYCLES" in {i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items}:
+                sc.render.engine = "CYCLES"
+        if sc.render.engine == "CYCLES" and hasattr(sc, "cycles"):
+            sc.cycles.device = "CPU"
+            sc.cycles.samples = 4 if shading != "rendered" else 16
+        sc.render.resolution_x = max(128, int(resolution))
+        sc.render.resolution_y = max(128, int(resolution))
+        sc.render.resolution_percentage = 100
+        sc.render.image_settings.file_format = "PNG"
+
+        def _aim_and_render(direction: Vector, label: str):
+            d = direction.normalized()
+            cam_obj.location = center + d * dist
+            cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat("-Z", "Y").to_euler()
+            out_path = screens_dir / f"look_{mode}_{label}.png"
+            sc.render.filepath = str(out_path)
+            bpy.ops.render.render(write_still=True)
+            captured.append({
+                "label": label,
+                "path": str(out_path),
+                "bytes": out_path.stat().st_size if out_path.exists() else 0,
+            })
+
+        if mode == "frames":
+            f0, f1 = sc.frame_start, max(sc.frame_start + 1, sc.frame_end)
+            cnt = max(2, int(frame_count))
+            for i in range(cnt):
+                f = int(round(f0 + (f1 - f0) * i / (cnt - 1)))
+                sc.frame_set(f)
+                _aim_and_render(view_dirs["three_quarter"], f"f{f:04d}")
+        else:
+            req_views = views or ["front", "three_quarter"]
+            for vname in req_views:
+                vec = view_dirs.get(vname.lower(), view_dirs["three_quarter"])
+                _aim_and_render(vec, vname.lower())
+    finally:
+        sc.camera = prev_cam
+        sc.render.engine = prev_engine
+        sc.render.resolution_x = prev_rx
+        sc.render.resolution_y = prev_ry
+        sc.render.resolution_percentage = prev_pct
+        sc.render.filepath = prev_fp
+        sc.render.image_settings.file_format = prev_fmt
+        sc.frame_set(prev_frame)
+        if hasattr(sc, "cycles"):
+            sc.cycles.samples = prev_samples
+            sc.cycles.device = prev_device
+        bpy.data.objects.remove(cam_obj, do_unlink=True)
+        bpy.data.cameras.remove(cam_data)
+        if tmp_light is not None:
+            ld = tmp_light.data
+            bpy.data.objects.remove(tmp_light, do_unlink=True)
+            bpy.data.lights.remove(ld)
+
+    return {
+        "mode": mode,
+        "shading": shading,
+        "engine_used": engine_use,
+        "images": captured,
+        "pass": bool(captured) and all(c["bytes"] > 0 for c in captured),
+    }
+
+
+def kit_execute_code(code: str) -> Dict[str, Any]:
+    buf = io.StringIO()
+    ns: Dict[str, Any] = {"bpy": bpy}
+    with contextlib.redirect_stdout(buf):
+        exec(code, ns)  # noqa: S102
+    return {"executed": True, "stdout": buf.getvalue()}
+
+# --- ai_extensions.py ---
+"""
+Optional Meshy AI & Tripo AI 3D Generation Extensions for blender-kit v4.0.
+Both providers are DISABLED by default and require explicit user opt-in + API key
+(via Blender Add-on Sidebar/Preferences or MESHY_API_KEY / TRIPO_API_KEY env vars).
+Uses Python stdlib urllib only (zero third-party dependencies inside Blender).
+Automatically routes imported GLB meshes through Blender-Kit shell cleanup & audits.
+"""
+import base64
+import json
+import mimetypes
+import os
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+try:
+    import bpy
+except ImportError:
+    bpy = None
+
+
+MESHY_API_BASE = "https://api.meshy.ai/openapi"
+MESHY_DEFAULT_MODEL = "latest"
+TRIPO_DEFAULT_MODEL = "v2.5-20250123"
+_USER_AGENT = "blender-kit-mcp/4.0.0"
+
+# Tracks active job endpoints (e.g., text-to-3d vs image-to-3d for Meshy)
+_AI_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _get_provider_config(provider: str) -> Dict[str, Any]:
+    p = (provider or "").strip().lower()
+    sc = getattr(bpy.context, "scene", None) if bpy else None
+    if p == "meshy":
+        env_key = os.environ.get("MESHY_API_KEY", "").strip()
+        sc_enabled = bool(getattr(sc, "kit_meshy_enabled", False)) if sc else False
+        sc_key = str(getattr(sc, "kit_meshy_api_key", "")).strip() if sc else ""
+        sc_model = str(getattr(sc, "kit_meshy_model", MESHY_DEFAULT_MODEL)).strip() if sc else MESHY_DEFAULT_MODEL
+        key = sc_key or env_key
+        enabled = sc_enabled or bool(os.environ.get("BLENDER_KIT_ENABLE_MESHY") == "1")
+        return {
+            "provider": "meshy",
+            "enabled": enabled,
+            "has_api_key": bool(key),
+            "api_key": key,
+            "model": sc_model or MESHY_DEFAULT_MODEL,
+            "base_url": MESHY_API_BASE,
+        }
+    if p == "tripo":
+        env_key = os.environ.get("TRIPO_API_KEY", "").strip()
+        sc_enabled = bool(getattr(sc, "kit_tripo_enabled", False)) if sc else False
+        sc_key = str(getattr(sc, "kit_tripo_api_key", "")).strip() if sc else ""
+        sc_domain = str(getattr(sc, "kit_tripo_domain", "ai")).strip() if sc else "ai"
+        sc_model = str(getattr(sc, "kit_tripo_model", TRIPO_DEFAULT_MODEL)).strip() if sc else TRIPO_DEFAULT_MODEL
+        key = sc_key or env_key
+        enabled = sc_enabled or bool(os.environ.get("BLENDER_KIT_ENABLE_TRIPO") == "1")
+        dom = "com" if sc_domain == "com" else "ai"
+        return {
+            "provider": "tripo",
+            "enabled": enabled,
+            "has_api_key": bool(key),
+            "api_key": key,
+            "domain": dom,
+            "model": sc_model or TRIPO_DEFAULT_MODEL,
+            "base_url": f"https://api.tripo3d.{dom}/v2/openapi",
+        }
+    return {"provider": p, "enabled": False, "has_api_key": False, "api_key": "", "error": f"Unknown provider '{provider}'"}
+
+
+def _http_json(url: str, api_key: str, payload: Optional[Dict[str, Any]] = None, method: Optional[str] = None) -> Dict[str, Any]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": _USER_AGENT,
+        "Content-Type": "application/json",
+    }
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method or ("POST" if data is not None else "GET"))
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")
+        return {"error": f"HTTP {exc.code}: {body[:400]}"}
+    except Exception as exc:
+        return {"error": f"Request failed: {exc}"}
+
+
+def _image_to_data_uri(image_path: str) -> str:
+    if image_path.startswith(("http://", "https://", "data:")):
+        return image_path
+    p = Path(image_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Image file not found: {image_path}")
+    mime, _ = mimetypes.guess_type(str(p))
+    mime = mime or "image/png"
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def kit_ai_status() -> Dict[str, Any]:
+    m = _get_provider_config("meshy")
+    t = _get_provider_config("tripo")
+    return {
+        "meshy": {
+            "enabled": m["enabled"],
+            "has_api_key": m["has_api_key"],
+            "model": m["model"],
+            "ready": bool(m["enabled"] and m["has_api_key"]),
+        },
+        "tripo": {
+            "enabled": t["enabled"],
+            "has_api_key": t["has_api_key"],
+            "domain": t["domain"],
+            "model": t["model"],
+            "ready": bool(t["enabled"] and t["has_api_key"]),
+        },
+    }
+
+
+def kit_generate_3d_start(
+    provider: str = "meshy",
+    prompt: str = "",
+    image_path: Optional[str] = None,
+    model: Optional[str] = None,
+    pose: Optional[str] = None,
+    target_polycount: Optional[int] = None,
+) -> Dict[str, Any]:
+    cfg = _get_provider_config(provider)
+    if cfg.get("error"):
+        return cfg
+    if not cfg["enabled"]:
+        return {
+            "error": (
+                f"Optional extension '{cfg['provider']}' is disabled. "
+                f"Enable it in Blender Sidebar > Blender-Kit > Optional AI Extensions "
+                f"(or set BLENDER_KIT_ENABLE_{cfg['provider'].upper()}=1)."
+            ),
+            "code": "EXTENSION_DISABLED",
+        }
+    if not cfg["has_api_key"]:
+        return {
+            "error": f"API key missing for '{cfg['provider']}'. Set it in Blender-Kit sidebar or {cfg['provider'].upper()}_API_KEY.",
+            "code": "API_KEY_MISSING",
+        }
+
+    p = cfg["provider"]
+    if p == "meshy":
+        if image_path:
+            endpoint = f"{cfg['base_url']}/v1/image-to-3d"
+            payload: Dict[str, Any] = {
+                "image_url": _image_to_data_uri(image_path),
+                "ai_model": model or cfg["model"],
+                "should_remesh": True,
+            }
+            if target_polycount:
+                payload["target_polycount"] = int(target_polycount)
+            kind = "image-to-3d"
+        else:
+            if not prompt.strip():
+                return {"error": "Either prompt or image_path is required."}
+            endpoint = f"{cfg['base_url']}/v2/text-to-3d"
+            payload = {
+                "mode": "preview",
+                "prompt": prompt.strip()[:800],
+                "ai_model": model or cfg["model"],
+            }
+            if pose in ("a-pose", "t-pose"):
+                payload["pose_mode"] = pose
+            if target_polycount:
+                payload["target_polycount"] = int(target_polycount)
+            kind = "text-to-3d"
+
+        resp = _http_json(endpoint, cfg["api_key"], payload=payload, method="POST")
+        if resp.get("error"):
+            return resp
+        task_id = str(resp.get("result") or resp.get("id") or "")
+        _AI_JOBS[task_id] = {"provider": "meshy", "kind": kind, "endpoint": endpoint}
+        return {"provider": "meshy", "kind": kind, "task_id": task_id, "status": "PENDING"}
+
+    elif p == "tripo":
+        endpoint = f"{cfg['base_url']}/task"
+        if image_path:
+            if not image_path.startswith(("http://", "https://")):
+                return {"error": "Tripo image_to_model requires an HTTPS image URL (or use Meshy for local files)."}
+            payload = {
+                "type": "image_to_model",
+                "model_version": model or cfg["model"],
+                "file": {"type": "png", "url": image_path},
+            }
+            kind = "image_to_model"
+        else:
+            if not prompt.strip():
+                return {"error": "Either prompt or image_path is required."}
+            payload = {
+                "type": "text_to_model",
+                "model_version": model or cfg["model"],
+                "prompt": prompt.strip()[:1024],
+            }
+            kind = "text_to_model"
+        resp = _http_json(endpoint, cfg["api_key"], payload=payload, method="POST")
+        if resp.get("error"):
+            return resp
+        data = resp.get("data") or {}
+        task_id = str(data.get("task_id") or "")
+        _AI_JOBS[task_id] = {"provider": "tripo", "kind": kind, "endpoint": endpoint}
+        return {"provider": "tripo", "kind": kind, "task_id": task_id, "status": "PENDING"}
+
+    return {"error": f"Unsupported provider '{provider}'"}
+
+
+def kit_generate_3d_status(provider: str = "meshy", task_id: str = "") -> Dict[str, Any]:
+    if not task_id:
+        return {"error": "task_id is required"}
+    cfg = _get_provider_config(provider)
+    if cfg.get("error"):
+        return cfg
+    if not cfg["enabled"] or not cfg["has_api_key"]:
+        return {"error": f"Provider '{cfg['provider']}' is not enabled or missing API key."}
+
+    meta = _AI_JOBS.get(task_id, {})
+    if cfg["provider"] == "meshy":
+        base = meta.get("endpoint") or f"{cfg['base_url']}/v2/text-to-3d"
+        resp = _http_json(f"{base}/{task_id}", cfg["api_key"], method="GET")
+        if resp.get("error"):
+            return resp
+        urls = resp.get("model_urls") or {}
+        return {
+            "provider": "meshy",
+            "task_id": task_id,
+            "status": resp.get("status", "UNKNOWN"),
+            "progress": resp.get("progress", 0),
+            "model_url": urls.get("glb") or urls.get("fbx"),
+        }
+    else:
+        resp = _http_json(f"{cfg['base_url']}/task/{task_id}", cfg["api_key"], method="GET")
+        if resp.get("error"):
+            return resp
+        data = resp.get("data") or {}
+        out = data.get("output") or {}
+        return {
+            "provider": "tripo",
+            "task_id": task_id,
+            "status": str(data.get("status", "UNKNOWN")).upper(),
+            "progress": data.get("progress", 0),
+            "model_url": out.get("pbr_model") or out.get("model"),
+        }
+
+
+def kit_generate_3d_import(
+    provider: str = "meshy",
+    task_id: str = "",
+    model_url: Optional[str] = None,
+    asset_name: str = "AI_Asset",
+    auto_clean: bool = True,
+    target_mode: str = "game_realtime",
+    tri_budget: int = 4000,
+) -> Dict[str, Any]:
+    resolved_url = model_url
+    if not resolved_url and task_id:
+        st = kit_generate_3d_status(provider=provider, task_id=task_id)
+        if st.get("error"):
+            return st
+        resolved_url = st.get("model_url")
+    if not resolved_url:
+        return {"error": "Provide either model_url (local .glb or https URL) or a completed task_id."}
+
+    imports_dir = Path(resolve_session_dir(asset_name, target_mode=target_mode)) / "imports"
+    imports_dir.mkdir(parents=True, exist_ok=True)
+    if resolved_url.startswith(("http://", "https://")):
+        local_glb = imports_dir / f"{asset_name}_raw.glb"
+        req = urllib.request.Request(resolved_url, headers={"User-Agent": _USER_AGENT})
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            local_glb.write_bytes(resp.read())
+    else:
+        local_glb = Path(resolved_url)
+        if not local_glb.is_file():
+            return {"error": f"Local model file not found: {resolved_url}"}
+
+    before = set(bpy.data.objects.keys())
+    bpy.ops.import_scene.gltf(filepath=str(local_glb))
+    after = [bpy.data.objects[n] for n in bpy.data.objects.keys() if n not in before]
+    meshes = [o for o in after if o.type == "MESH"]
+
+    col = _get_or_create_collection(f"COL_{asset_name}")
+    imported_names = []
+    for idx, o in enumerate(meshes):
+        target_name = f"SM_{asset_name}" if len(meshes) == 1 else f"SM_{asset_name}_{idx:02d}"
+        o.name = target_name
+        for c in list(o.users_collection):
+            c.objects.unlink(o)
+        col.objects.link(o)
+        imported_names.append(o.name)
+
+    clean_reports = []
+    audit_report = None
+    if auto_clean and imported_names:
+        for mname in imported_names:
+            clean_reports.append(kit_clean_and_strip_shells(mname, flat_shade=(target_mode == "game_realtime")))
+        audit_report = kit_audit_run_isolated(
+            audit_type="mesh",
+            target_objects=imported_names,
+            target_mode=target_mode,
+            budget=tri_budget,
+            asset_name=asset_name,
+        )
+
+    return {
+        "provider": provider,
+        "source_file": str(local_glb),
+        "collection": col.name,
+        "imported_meshes": imported_names,
+        "auto_cleaned": bool(auto_clean),
+        "clean_reports": clean_reports,
+        "initial_audit": audit_report,
+    }
+
 NATIVE_HANDLER_MAP = {
     "kit_session_manage": kit_session_manage,
     "kit_checkpoint": kit_checkpoint,
@@ -3020,5 +3689,13 @@ NATIVE_HANDLER_MAP = {
     "kit_optimize_quads_to_tris": kit_optimize_quads_to_tris,
     "kit_audit_run_isolated": kit_audit_run_isolated,
     "kit_export_asset": kit_export_asset,
+    "kit_get_scene_info": kit_get_scene_info,
+    "kit_get_object_info": kit_get_object_info,
+    "kit_look": kit_look,
+    "kit_execute_code": kit_execute_code,
+    "kit_ai_status": kit_ai_status,
+    "kit_generate_3d_start": kit_generate_3d_start,
+    "kit_generate_3d_status": kit_generate_3d_status,
+    "kit_generate_3d_import": kit_generate_3d_import,
 }
 

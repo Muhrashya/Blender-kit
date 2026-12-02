@@ -15,6 +15,8 @@ const ORDER = [
   "node_graphs.py",
   "rigging_anim.py",
   "audits.py",
+  "vision_inspect.py",
+  "ai_extensions.py",
 ];
 
 const INTERNAL_MODULES = new Set([
@@ -24,6 +26,8 @@ const INTERNAL_MODULES = new Set([
   "node_graphs",
   "rigging_anim",
   "audits",
+  "vision_inspect",
+  "ai_extensions",
 ]);
 
 function stripInternalImports(src) {
@@ -84,6 +88,14 @@ NATIVE_HANDLER_MAP = {
     "kit_optimize_quads_to_tris": kit_optimize_quads_to_tris,
     "kit_audit_run_isolated": kit_audit_run_isolated,
     "kit_export_asset": kit_export_asset,
+    "kit_get_scene_info": kit_get_scene_info,
+    "kit_get_object_info": kit_get_object_info,
+    "kit_look": kit_look,
+    "kit_execute_code": kit_execute_code,
+    "kit_ai_status": kit_ai_status,
+    "kit_generate_3d_start": kit_generate_3d_start,
+    "kit_generate_3d_status": kit_generate_3d_status,
+    "kit_generate_3d_import": kit_generate_3d_import,
 }
 `);
 

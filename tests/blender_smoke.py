@@ -160,6 +160,33 @@ run("export GLB after SHIP", "kit_export_asset", objects=["SM_UV_auto_seams"], a
     fmt="GLB", output_path=exp_out, require_ship=True,
     check=lambda r: r.get("export_ok") is True and r.get("bytes", 0) > 0)
 
+# v4.0 Standalone Vision, Introspection, AI Extensions & Add-on UI Registration
+run("scene_info", "kit_get_scene_info", check=lambda r: "blender_version" in r and len(r.get("objects", [])) > 5)
+run("object_info", "kit_get_object_info", obj_name="SM_UV_auto_seams", check=lambda r: r.get("verts", 0) == 8)
+run("look angles", "kit_look", mode="angles", target=["SM_UV_auto_seams"], views=["front", "three_quarter"],
+    resolution=128, asset_name="SmokeLook", check=lambda r: r.get("pass") is True and len(r.get("images", [])) == 2)
+run("look frames", "kit_look", mode="frames", target=["SK_Arm"], frame_count=2,
+    resolution=128, asset_name="SmokeLook", check=lambda r: r.get("pass") is True and len(r.get("images", [])) == 2)
+run("ai_status disabled by default", "kit_ai_status",
+    check=lambda r: r["meshy"]["enabled"] is False and r["tripo"]["enabled"] is False)
+run("ai_import local GLB + auto_clean", "kit_generate_3d_import", provider="meshy", model_url=exp_out,
+    asset_name="AI_Imported", auto_clean=True,
+    check=lambda r: len(r.get("imported_meshes", [])) >= 1 and r.get("auto_cleaned") is True)
+run("execute_code escape hatch", "kit_execute_code", code="print('KIT_EXEC_OK')",
+    check=lambda r: "KIT_EXEC_OK" in r.get("stdout", ""))
+
+import addon as kit_addon
+try:
+    kit_addon.register()
+    reg_ok = hasattr(bpy.types.Scene, "kit_meshy_enabled") and hasattr(bpy.types.Scene, "kit_gateway_mode")
+    kit_addon.unregister()
+    reg_ok = reg_ok and (not hasattr(bpy.types.Scene, "kit_meshy_enabled"))
+except Exception as exc:
+    reg_ok = False
+    print("FAIL addon register/unregister ->", repr(exc))
+results.append(("addon UI register/unregister", reg_ok, ""))
+print(("PASS " if reg_ok else "FAIL ") + "addon UI register/unregister")
+
 # Checkpoint (needs a saved file path)
 tmp_blend = os.path.join(tempfile.mkdtemp(), "smoke.blend")
 bpy.ops.wm.save_as_mainfile(filepath=tmp_blend)
