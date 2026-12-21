@@ -11,7 +11,7 @@ Mesh with `state.md` topology = PASS (or `Landmark Graph` coordinates in Swarm P
 Rig type (humanoid / quadruped / mech-prop) -> read ONE file from `variants/`. `target_mode` (`game_realtime` max 4 influences vs `film_cinematic` max 8 influences + bendy bones).
 
 ## Steps
-1. DECISION CHECK: if `state.md` has not locked rigging choices (`Q1: Weight binding mode — Analytical ENVELOPE_KDTREE vs AUTO_HEAT vs RIGID_BONE`, `Q2: IK & Constraint setup`), present `Q1..Q2` with `(Recommended)` first.
+1. DECISIONS: if `state.md` has not locked rigging choices (`Q1: Weight binding mode — Analytical ENVELOPE_KDTREE vs AUTO_HEAT vs RIGID_BONE`, `Q2: IK & Constraint setup`), decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
 2. PRE-CHECK: in single-agent or Phase 2 mode, run `audit_run_isolated(audit_type="topology")` (`docs/blender/scripts/audit_topology.py`). Joint-zone pole/tri counts must be 0.
 3. BUILD ARMATURE & CONSTRAINTS NATIVELY (`rig_build_armature` / `kit_rig_build_armature` in `docs/blender/scripts/blender_kit_ops.py`):
    - Pass `armature_name="ARM_<Asset>"`, `bones=[{name, head, tail, roll_deg, parent, use_connect, use_deform, bbone_segments}]` placed at exact `Landmark Graph` / measured joint centers with symmetric `.L` / `.R` names and single root bone.

@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { docsDrift } from "./sync-docs.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const skillsDir = path.join(root, "skills");
@@ -99,6 +100,39 @@ const intents = fs.readFileSync(path.join(skillsDir, "blender", "references", "i
 for (const m of intents.matchAll(/\bblender-[a-z0-9-]+\b/g)) if (!skillNames.includes(m[0])) err(`intents.md references unknown skill ${m[0]}`);
 const routes = fs.readFileSync(path.join(skillsDir, "blender", "references", "routes.md"), "utf8");
 for (const m of routes.matchAll(/\bblender-[a-z0-9-]+\b/g)) if (!skillNames.includes(m[0])) err(`routes.md references unknown skill ${m[0]}`);
+
+// docs/blender (the repo's sample project) must mirror the kit-owned templates
+{
+  const d = docsDrift();
+  for (const f of d.missing) err(`docs/blender/${f} missing (run npm run sync)`);
+  for (const f of d.differing) err(`docs/blender/${f} differs from blender-setup/templates (run npm run sync)`);
+  for (const f of d.extra) err(`docs/blender/${f} has no template (run npm run sync to remove it)`);
+}
+
+// one version everywhere
+{
+  const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+  const versions = {
+    "package.json": JSON.parse(read("package.json")).version,
+    ".claude-plugin/plugin.json": JSON.parse(read(".claude-plugin/plugin.json")).version,
+    "mcp/blender_kit_mcp/pyproject.toml": (read("mcp/blender_kit_mcp/pyproject.toml").match(/^version = "([^"]+)"/m) || [])[1],
+    "mcp/blender_kit_mcp/installer.py (manifest)": (read("mcp/blender_kit_mcp/installer.py").match(/\nversion = "([^"]+)"/) || [])[1],
+    "mcp/blender_kit_mcp/addon.py (bl_info)": ((m) => m && `${m[1]}.${m[2]}.${m[3]}`)(read("mcp/blender_kit_mcp/addon.py").match(/"version": \((\d+), (\d+), (\d+)\)/)),
+    "mcp/blender_kit_mcp/addon.py (get_addon_info)": (read("mcp/blender_kit_mcp/addon.py").match(/"version": "([^"]+)"/) || [])[1],
+    "handlers/ai_extensions.py (user agent)": (read("mcp/blender_kit_mcp/handlers/ai_extensions.py").match(/blender-kit-mcp\/([0-9.]+)/) || [])[1],
+  };
+  const want = versions["package.json"];
+  for (const [where, v] of Object.entries(versions)) if (v !== want) err(`version ${v} in ${where} != package.json ${want}`);
+  if (!read("CHANGELOG.md").includes(`## ${want}`)) err(`CHANGELOG.md has no "## ${want}" entry`);
+}
+
+// the repo's AGENTS.md block equals the template block
+{
+  const block = fs.readFileSync(path.join(templates, "agents-block.md"), "utf8").trim();
+  const agents = fs.existsSync(path.join(root, "AGENTS.md")) ? fs.readFileSync(path.join(root, "AGENTS.md"), "utf8") : "";
+  const m = agents.match(/<!-- blender-kit:start -->[\s\S]*?<!-- blender-kit:end -->/);
+  if (!m || m[0].trim() !== block) err("AGENTS.md blender-kit block differs from blender-setup/templates/agents-block.md");
+}
 
 console.log(`skills: ${skillNames.length}`);
 for (const w of warnings) console.log("WARN  " + w);

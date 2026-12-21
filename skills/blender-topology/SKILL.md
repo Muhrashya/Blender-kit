@@ -11,7 +11,7 @@ description: Use for clean quad topology, dual-target compilation (game_realtime
 Budget (`config.md` row) | `target_mode` (`game_realtime` | `film_cinematic` | `dual_cage`) | deforming? | camera distance | armature or `Landmark Graph` if it exists.
 
 ## Steps
-1. DECISION CHECK: if `state.md` has not locked the topology strategy (`Q1: Target compilation — game_realtime (quad rings at joints + beauty-triangulated static facets) vs film_cinematic (100% quad Catmull-Clark SubD cage) vs dual_cage (_HP + _LP)`, `Q2: Budget ceiling`), present the `Q1..Q2` decision list with `(Recommended)` first.
+1. DECISIONS: if `state.md` has not locked the topology strategy (`Q1: Target compilation — game_realtime (quad rings at joints + beauty-triangulated static facets) vs film_cinematic (100% quad Catmull-Clark SubD cage) vs dual_cage (_HP + _LP)`, `Q2: Budget ceiling`), decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
 2. LOOK at `docs/blender/reference/figures/` (joint-loops, rig-ready-zones, transition-patterns). READ `references/rules.md` (always), `docs/blender/reference/deformation-zones.md` (deforming assets), `docs/blender/reference/transition-patterns.md` (density changes).
 3. COMPILE TARGET TOPOLOGY (`mesh_compile_target` in `docs/blender/scripts/blender_kit_ops.py` or `docs/blender/scripts/optimize_quads_to_tris.py`):
    - **If `target_mode == "film_cinematic"`:**

@@ -3,7 +3,15 @@
 Contents: 1 when to ask | 2 question format | 3 stage decision tables | 4 recording decisions
 
 ## 1. When to ask
-Before executing any Blender stage that has unresolved design branches (controlled by `ask_mode` in `docs/blender/config.md`, default `stage_decisions`), inspect the scene (`get_scene_info` / `look`) and any reference images first. Never ask what `config.md`, `state.md`, or the live scene already answers.
+`ask_mode` in `docs/blender/config.md` decides:
+| ask_mode | Behavior |
+|---|---|
+| `when_needed` (default) | Never ask before the first blockout of a new asset: build it, show `look` screenshots, then ask at most ONE question, and only if a choice changes the result and no `(Recommended)` default is safe. Every other open branch takes its `(Recommended)` option, labeled [ASSUMED] and stated in one line, which the user can reverse later |
+| `stage_decisions` | Before each stage with open design branches, ask the `Q1..Qn` list below (max 4) |
+| `every_call` | Confirm before every mutating call |
+| `upfront_grill` | Ask all stage tables below once, at the start of the asset |
+
+In every mode, inspect the scene (`get_scene_info` / `look`) and any reference images first. Never ask what the request, `config.md`, `state.md`, or the live scene already answers: a gateway `constraints` value (tri budget, engine, style) is an answer.
 
 ## 2. Question format (Q1, Q2, Q3...)
 Present a concise numbered **Decision List** (using the native `ask_question` UI tool when available, or formatted markdown options):

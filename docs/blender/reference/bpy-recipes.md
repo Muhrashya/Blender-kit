@@ -26,7 +26,7 @@ def with_bm(obj, fn):                      # edit base mesh data in object mode
 | R6 | dissolve flat edges (static props) | `with_bm(obj, lambda bm: bmesh.ops.dissolve_limit(bm, angle_limit=math.radians(5), verts=bm.verts, edges=bm.edges))` |
 | R7 | find interior faces | needs edit mode: `bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.select_all(action='DESELECT'); bpy.ops.mesh.select_interior_faces()` then inspect the selection count before deleting |
 | R8 | apply a modifier | `with ctx(obj): bpy.ops.object.modifier_apply(modifier="ModName")` |
-| R9 | smooth shading | `with ctx(obj): bpy.ops.object.shade_smooth()`; auto-smooth handling differs between Blender versions: introspect (`hasattr(bpy.ops.object, 'shade_auto_smooth')`) |
+| R9 | smooth shading | `with ctx(obj): bpy.ops.object.shade_smooth()`; auto-smooth handling differs between Blender versions: introspect (`op_exists('object.shade_auto_smooth')`, ground-rules.md section 3; `hasattr` on `bpy.ops` is always True) |
 | R10 | origin to bounds center | `with ctx(obj): bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')` |
 | R11 | make a symmetric mesh from the +X half | delete verts with x < -1e-4 (bmesh), add Mirror modifier (use_axis[0]=True, use_clip=True, use_mirror_merge=True), apply (R8), re-run audit_topology SYMMETRIC=True |
 

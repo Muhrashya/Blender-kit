@@ -1,11 +1,13 @@
-# blender-kit (v4.0)
+# blender-kit (v4.2)
+
+What changed in 4.2: reference pictures become a car that matches them (measured views, a blockout built from the outlines, silhouette IoU gates, a smooth all-quad body), and AI meshes made on request get cleaned, cut to a tri budget and recolored. 4.1 fixed routing and speed. Details: [CHANGELOG.md](CHANGELOG.md).
 
 Standalone **Blender MCP Add-on, Skill Gateway, Multi-Agent Swarm & Optional AI Extensions** for Blender 4.x / 5.x (`game_realtime`, `film_cinematic` Catmull-Clark SubD, and `dual_cage` high-to-low baking):
-- **Single Standalone Blender Add-on (`mcp/blender_kit_mcp/addon.py` + `dist/blender-kit-addon.zip`)**: multi-client TCP server (`127.0.0.1:9876`) with a thread-safe `bpy.app.timers` main-thread FIFO queue and a **3D Viewport `N`-Panel ("Blender-Kit v4.0")** — no separate `blender-mcp` server required (and auto-attaches if one is already running)
-- **Server-Side Skill Gateway (`skill_gateway`, `skill_list`, `skill_read`)**: exposes all 21 skills directly over MCP, classifies prompts via `intents.md`, issues `stage_token`s, and gates Blender mutations (`Balanced`, `Strict`, or `Off` mode)
-- **31 Unified FastMCP Tools / 28 Native Blender Handlers** (`mcp/blender_kit_mcp/`, MCP SDK v1 & v2 compatible): includes native Vision (`look`), Scene Introspection (`get_scene_info`, `get_object_info`), Cycles Baking (`bake_maps`), SHIP-Gated Export (`export_asset`), and pure-BMesh SubD/Modeling/Node/Rig tools
+- **Single Standalone Blender Add-on (`mcp/blender_kit_mcp/addon.py` + `dist/blender-kit-addon.zip`)**: multi-client TCP server (`127.0.0.1:9876`) with a thread-safe `bpy.app.timers` main-thread FIFO queue and a **3D Viewport `N`-Panel ("Blender-Kit v4.2")** — no separate `blender-mcp` server required (and auto-attaches if one is already running)
+- **Server-Side Skill Gateway (`skill_gateway`, `skill_list`, `skill_read`)**: exposes all 21 skills directly over MCP, classifies prompts via `intents.md` (the head of a creation request picks the skill; details such as topology, tri budget or engine become constraints), issues `stage_token`s, and gates Blender mutations (`Balanced` (default), `Strict`, or `Off` mode)
+- **38 Unified FastMCP Tools / 35 Native Blender Handlers** (`mcp/blender_kit_mcp/`, MCP SDK v1 & v2 compatible): includes native Vision (`look`), Scene Introspection (`get_scene_info`, `get_object_info`), Cycles Baking (`bake_maps`), SHIP-Gated Export (`export_asset`), and pure-BMesh SubD/Modeling/Node/Rig tools
 - **Tokenized 5-Role Multi-Agent Swarm (`Orchestrator`, `Modeler`, `Material Maker`, `Rigger/Animator`, `Isolated Auditor`)**: opaque `lease_token` / `orchestrator_token` anti-spoofing, prefix-conflict rejection, structured `PartSpec` + `Landmark Graph` board, and live lease monitor in Blender's sidebar
-- **Optional Meshy AI & Tripo AI Extensions (`ai_extension_status`, `generate_3d_*`)**: **disabled by default**; opt-in from Blender's sidebar with your own API key, automatically routing imported `.glb` meshes through `mesh_clean_and_strip_shells` + `audit_run_isolated`
+- **Optional Meshy AI & Tripo AI Extensions (`ai_extension_status`, `generate_3d_*`)**: text, image and multi-view (front/side/back) to 3D on Meshy API v2 and Tripo API v3; **disabled by default**; opt-in from Blender's sidebar with your own API key, automatically routing imported `.glb` meshes through `mesh_clean_and_strip_shells` + `audit_run_isolated`
 - **Zero-Footprint OS App-Data Session Vault** (`session_manage`) keyed to `.blend` scene UUID and mirrored into `bpy.data.texts[".blender_kit_session"]` so your working folder stays 100% clean
 
 Contains **21 specialized skills** and **9 universal object archetypes** coordinated through a single router command: `/blender`.
@@ -17,7 +19,7 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 
 ---
 
-## Key Capabilities (v3.0)
+## Key Capabilities
 
 1. **20 Context-Free Native MCP Tools (`mcp/blender_kit_mcp/`)**:
    Executes primitive creation, BMesh modeling (`bevel`, `extrude`, `inset`, `subdivide_edges`, `bisect`, `taper_twist`, `spin_lathe`, `symmetrize`), SubD holding loops and creases (`mesh_subd_and_loops`), dual-target compilation (`mesh_compile_target`), isolated single-modifier evaluation (`mesh_modifier`), 7-mode UV unwrap & texel scaling (`uv_unwrap_and_pack`), Cycles HP→LP and procedural baking (`bake_maps`), declarative Shader/Geometry/Compositor graphs (`node_graph_build`), batch Armature/IK/KDTree-weight rigging (`rig_build_armature`), Blender 4/5 layered-action animation (`anim_pro_motion`), read-only isolated audits (`audit_run_isolated`), and SHIP-gated export (`export_asset`) via native JSON-RPC handlers.
@@ -59,7 +61,7 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
    # Or build dist/blender-kit-addon.zip for Edit > Preferences > Add-ons > Install from Disk:
    npm run build:addon
    ```
-   Enable **Interface: Blender-Kit v4.0 Standalone MCP, Swarm & AI Extensions**, press `N` in Blender's 3D Viewport → **Blender-Kit** tab → click **Start Blender-Kit MCP Server**.
+   Enable **Interface: Blender-Kit v4.2 Standalone MCP, Swarm & AI Extensions**, press `N` in Blender's 3D Viewport → **Blender-Kit** tab → click **Start Blender-Kit MCP Server**.
 
 2. **Register the Single `blender-kit` MCP Server in Your AI Client:**
    - **Claude Code:**
@@ -81,7 +83,7 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 
 ---
 
-## Complete v3.0 Native MCP Tool Matrix (`mcp/blender_kit_mcp/`)
+## Native MCP Tool Matrix (`mcp/blender_kit_mcp/`)
 
 | # | FastMCP Tool Name | Blender RPC Handler | Legacy Alias (`blender_kit_ops.py`) | Capability |
 |---|---|---|---|---|
@@ -89,7 +91,7 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 | 2 | `workflow_checkpoint` | `kit_checkpoint` | `ensure_checkpoint` | Saves rolling `.blend` checkpoints (`keep_last = 5`) to the Session Vault and mirrors state into `bpy.data.texts[".blender_kit_session"]`. |
 | 3 | `mesh_create_primitive` | `kit_create_primitive` | `mesh_create_part` | Creates 14+ parametric shapes (`box`, `cylinder`, `cone`, `pyramid`, `sphere`, `icosphere`, `capsule`, `torus`, `blade_foil`, `arch`, `crystal_shard`, `starburst_glint`, `fang`, `spike`) with explicit collection linking and `target_mode` shading. |
 | 4 | `mesh_bmesh_edit` | `kit_bmesh_edit` | `kit_bmesh_edit` | Context-free BMesh operations: `bevel`, `extrude`, `inset`, `subdivide_edges`, `bisect`, `taper_twist`, `spin_lathe`, `symmetrize`. |
-| 5 | `mesh_subd_and_loops` | `kit_subd_and_loops` | `kit_subd_and_loops` | Pure-BMesh SubD cage tools: `add_holding_loops` (`segments=2, profile=1.0`), `set_crease`, `set_bevel_weight`, `bridge_loops`, `grid_fill`, `setup_subsurf`. |
+| 5 | `mesh_subd_and_loops` | `kit_subd_and_loops` | `kit_subd_and_loops` | Pure-BMesh SubD cage tools: `add_holding_loops` (`segments=2, profile=1.0`; default 8% of the adjacent edge so small and large parts match, or `offset` in metres), `set_crease`, `set_bevel_weight`, `bridge_loops`, `grid_fill`, `setup_subsurf`. |
 | 6 | `mesh_compile_target` | `kit_compile_target` | `kit_compile_target` | Compiles a Universal Quad Control Cage for `game_realtime`, `film_cinematic` (SubD), or `dual_cage` (`_HP` + `_LP`) while backing up `.kit_cage_<obj>`. |
 | 7 | `mesh_transform_and_assemble` | `kit_transform_and_assemble` | `kit_transform_and_assemble` | Applies location/rotation/scale in pure BMesh, sets origins (`BOTTOM_CENTER`, `GEOMETRY_CENTER`, `WORLD_ORIGIN`), joins meshes while preserving material slots & vertex groups, and assigns material slots. |
 | 8 | `mesh_modifier` | `kit_modifier` | `kit_modifier` | Adds, configures (including RNA object pointers like `Shrinkwrap.target`), single-applies via depsgraph evaluation, or removes modifiers (`BEVEL`, `SUBSURF`, `MIRROR`, `SOLIDIFY`, `SHRINKWRAP`, `ARRAY`, `BOOLEAN`, etc.). |
@@ -105,23 +107,30 @@ Contains **21 specialized skills** and **9 universal object archetypes** coordin
 | 18 | `topo_optimize_quads_to_tris` | `kit_optimize_quads_to_tris` | `topo_optimize_quads_to_tris` | Preserves 3-ring quad loops around joints, dissolves coplanar loops, and beauty-triangulates static facets. |
 | 19 | `audit_run_isolated` | `kit_audit_run_isolated` | `kit_audit_run_isolated` | Runs read-only context-free `mesh`, `topology`, `uv`, `visual_match` (multi-material), `rig`, `anim` (Blender 5.x safe), `naming`, and `all` audits, recording `SHIP`/`NO-SHIP` verdicts to the Session Vault. |
 | 20 | `export_asset` | `kit_export_asset` | `kit_export_asset` | Exports verified deliverables (`GLB`, `GLTF`, `FBX`, `USD`, `ALEMBIC`) inside `atomic_context_guard` with version-safe RNA option filtering and `last_qa_verdict == "SHIP"` enforcement. |
-| 21–23 | `skill_gateway`, `skill_list`, `skill_read` | *(local MCP gateway)* | `skills/*/SKILL.md` | Classifies prompts via `intents.md`, serves `SKILL.md` rules directly from MCP, issues `stage_token`s, and gates Blender mutations (`Balanced` / `Strict` / `Off`). |
+| 21–23 | `skill_gateway`, `skill_list`, `skill_read` | *(local MCP gateway)* | `skills/*/SKILL.md` | Classifies prompts via `intents.md` (`has_reference` routes to blender-ref first; returns `constraints` and `also_mentioned`), serves `SKILL.md` rules directly from MCP, issues `stage_token`s, and gates Blender mutations (`Balanced` (default) / `Strict` / `Off`). |
 | 24–27 | `get_scene_info`, `get_object_info`, `look`, `execute_code` | `kit_get_scene_info`, `kit_get_object_info`, `kit_look`, `kit_execute_code` | `kit_*` | Standalone scene/object introspection, multi-angle & animation frame-strip PNG renders (`look`), and lease-gated Python escape hatch. |
-| 28–31 | `ai_extension_status`, `generate_3d_start`, `generate_3d_status`, `generate_3d_import` | `kit_ai_status`, `kit_generate_3d_*` | `kit_*` | Optional Meshy AI & Tripo AI text/image-to-3D generation (OFF by default) with automatic post-import shell cleanup and QA audit. |
+| 28–31 | `ai_extension_status`, `generate_3d_start`, `generate_3d_status`, `generate_3d_import` | `kit_ai_status`, `kit_generate_3d_*` | `kit_*` | Optional Meshy AI (API v2) & Tripo AI (API v3) text, image and multi-view to 3D (`image_paths`, OFF by default) with automatic post-import shell cleanup and QA audit. |
+| 32 | `ref_measure` | `kit_ref_measure` | `kit_ref_measure` | Measures one orthographic reference view (SIDE, FRONT, TOP): subject mask from transparency, background colour, an outline or a mask file; metres per pixel from one real size; landmarks such as wheel centres in metres; scale cross-checks. |
+| 33 | `ref_setup` | `kit_ref_setup` | `kit_ref_setup` | Adds the measured pictures as `REF_*` image empties at real size with matching `CAM_Ref_*` ortho cameras. |
+| 34 | `mesh_from_silhouettes` | `kit_mesh_from_silhouettes` | `kit_mesh_from_silhouettes` | Blockout that matches the outlines by construction (extruded side, front and top outlines intersected); wheel-arch cutouts and wheels. |
+| 35 | `mesh_loft_sections` | `kit_loft_sections` | `kit_loft_sections` | All-quad cage lofted through cross-sections, quad-grid caps, SubD fitted so its surface passes through the blockout, arches cut live. |
+| 36 | `render_mask_compare` | `kit_render_mask_compare` | `kit_render_mask_compare` | Silhouette IoU per view against the reference masks with [START] gates (SIDE 0.92, FRONT/TOP 0.88), where it sticks out or falls short, diff images. |
+| 37 | `mesh_reduce_to_budget` | `kit_reduce_to_budget` | `kit_reduce_to_budget` | Decimates an AI mesh to a tri budget, keeping UVs and a hidden original to bake from; reports outline IoU against the original. |
+| 38 | `material_recolor` | `kit_material_recolor` | `kit_material_recolor` | Recolors materials (hue/saturation/value, tint, replace) or splits faces into flat paintable parts by texture colour. |
 
 ---
 
 ## Development, Sync & Verification
 
 ```bash
-npm run sync             # Bundle mcp/blender_kit_mcp/handlers/*.py -> blender_kit_ops.py
-npm run validate         # Lint all 21 skill definition files and cross-references (0 warnings, 0 errors)
-npm run test             # Run unit, 31-tool parity, Skill Gateway, tokenized swarm & TCP socket tests
+npm run sync             # Bundle handlers -> blender_kit_ops.py, regenerate docs/blender and the AGENTS.md block from templates
+npm run validate         # Lint all 21 skills and cross-references; fail on docs/blender drift, version mismatch or missing CHANGELOG entry
+npm run test             # Run unit, 38-tool parity, Skill Gateway, tokenized swarm & TCP socket tests
 npm run check            # Run sync + validate + python compileall + unit tests
 npm run build:addon      # Build 1-click installable dist/blender-kit-addon.zip
 npm run install:addon    # Auto-install blender_kit_addon into detected Blender 4.x/5.x folders
 npm run bundle:chatgpt   # Build bundled documentation files for ChatGPT
-# Headless live Blender verification (tested 113/113 PASS on Blender 4.4.1 & 5.3.0):
+# Headless live Blender verification (v4.2: 130/130 PASS on Blender 5.3.1 and 5.2.6 LTS):
 blender --background --factory-startup --python tests/blender_smoke.py
 ```
 

@@ -17,6 +17,7 @@ const ORDER = [
   "audits.py",
   "vision_inspect.py",
   "ai_extensions.py",
+  "reference_match.py",
 ];
 
 const INTERNAL_MODULES = new Set([
@@ -28,6 +29,7 @@ const INTERNAL_MODULES = new Set([
   "audits",
   "vision_inspect",
   "ai_extensions",
+  "reference_match",
 ]);
 
 function stripInternalImports(src) {
@@ -96,6 +98,13 @@ NATIVE_HANDLER_MAP = {
     "kit_generate_3d_start": kit_generate_3d_start,
     "kit_generate_3d_status": kit_generate_3d_status,
     "kit_generate_3d_import": kit_generate_3d_import,
+    "kit_ref_measure": kit_ref_measure,
+    "kit_ref_setup": kit_ref_setup,
+    "kit_mesh_from_silhouettes": kit_mesh_from_silhouettes,
+    "kit_loft_sections": kit_loft_sections,
+    "kit_render_mask_compare": kit_render_mask_compare,
+    "kit_reduce_to_budget": kit_reduce_to_budget,
+    "kit_material_recolor": kit_material_recolor,
 }
 `);
 

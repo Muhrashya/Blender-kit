@@ -59,6 +59,32 @@ for act in ["add_holding_loops", "set_crease", "set_bevel_weight", "setup_subsur
     run(f"subd {act}", "kit_subd_and_loops", obj_name="SM_Sub", action=act)
 run("subd grid_fill", "kit_subd_and_loops", obj_name="SM_cylinder", action="grid_fill", selector="boundary")
 
+# v4.1: default holding loops are a percent of the adjacent edge, so a 10 cm and a 4.6 m cube match
+import bmesh as _bmesh
+
+def _cube(name, size):
+    me = bpy.data.meshes.new(name); bm = _bmesh.new()
+    _bmesh.ops.create_cube(bm, size=size); bm.to_mesh(me); bm.free()
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, me))
+
+def _loop_gap_pct(name, size):
+    xs = sorted({round(v.co.x / size, 5) for v in bpy.data.objects[name].data.vertices})
+    return round((xs[1] - xs[0]) * 100, 2)
+
+for _size, _name in [(0.1, "SM_LoopSmall"), (4.6, "SM_LoopLarge")]:
+    _cube(_name, _size)
+    run(f"holding loops relative ({_size} m)", "kit_subd_and_loops", obj_name=_name, action="add_holding_loops",
+        check=lambda r, n=_name, sz=_size: r.get("holding_loop_offset", {}).get("mode") == "percent_of_adjacent_edge"
+        and _loop_gap_pct(n, sz) == 8.0)
+_cube("SM_LoopMetres", 1.0)
+run("holding loops explicit metres", "kit_subd_and_loops", obj_name="SM_LoopMetres", action="add_holding_loops",
+    offset=0.05, check=lambda r: r.get("holding_loop_offset", {}).get("mode") == "metres"
+    and _loop_gap_pct("SM_LoopMetres", 1.0) == 5.0)
+_bad = H["kit_bmesh_edit"](obj_name="SM_LoopMetres", operation="bevel", offset_type="BOGUS")
+_ok = isinstance(_bad, dict) and "offset_type" in str(_bad.get("error", ""))
+results.append(("bmesh bevel rejects bad offset_type", _ok, "" if _ok else _bad))
+print(("PASS " if _ok else "FAIL ") + "bmesh bevel rejects bad offset_type")
+
 # Modifiers
 run("modifier add BEVEL", "kit_modifier", obj_name="SM_sphere", action="add", mod_type="BEVEL")
 run("modifier apply BEVEL", "kit_modifier", obj_name="SM_sphere", action="apply", mod_type="BEVEL",
@@ -186,6 +212,78 @@ except Exception as exc:
     print("FAIL addon register/unregister ->", repr(exc))
 results.append(("addon UI register/unregister", reg_ok, ""))
 print(("PASS " if reg_ok else "FAIL ") + "addon UI register/unregister")
+
+# v4.2 reference match: three synthetic orthographic pictures of a box car (body + cabin + wheels)
+import numpy as _np
+
+def _pic(path, w, h, m, anchor, rects, circles, alpha=True):
+    """Draw world-space rectangles (u0, v0, u1, v1) and circles (u, v, r) into a w x h picture."""
+    img = _np.zeros((h, w, 4), _np.float32) if alpha else _np.ones((h, w, 4), _np.float32)
+    yy, xx = _np.mgrid[0:h, 0:w]
+    u = (xx + 0.5 - anchor[0]) * m
+    v = (anchor[1] - (yy + 0.5)) * m
+    for u0, v0, u1, v1 in rects:
+        img[(u >= u0) & (u <= u1) & (v >= v0) & (v <= v1)] = (0.2, 0.3, 0.7, 1.0)
+    for cu, cv, r in circles:
+        img[(u - cu) ** 2 + (v - cv) ** 2 <= r * r] = (0.05, 0.05, 0.05, 1.0)
+    bi = bpy.data.images.new("smoke_pic", w, h, alpha=True)
+    bi.colorspace_settings.name = 'Non-Color'
+    bi.pixels.foreach_set(_np.ascontiguousarray(img[::-1]).ravel())
+    bi.filepath_raw, bi.file_format = path, 'PNG'
+    bi.save()
+    bpy.data.images.remove(bi)
+
+_pd = tempfile.mkdtemp(prefix="bk_ref_")
+_m = 0.01
+# side: front at image left (-Y), wheels at Y = -1.3 / +1.3, r = 0.3
+_pic(os.path.join(_pd, "side.png"), 460, 180, _m, (230, 160),
+     [(-2.0, 0.2, 2.0, 1.0), (-0.9, 1.0, 1.0, 1.4)], [(-1.3, 0.3, 0.3), (1.3, 0.3, 0.3)])
+_pic(os.path.join(_pd, "front.png"), 240, 180, _m, (120, 160),
+     [(-0.9, 0.2, 0.9, 1.0), (-0.7, 1.0, 0.7, 1.4), (-0.85, 0.0, -0.6, 0.6), (0.6, 0.0, 0.85, 0.6)], [], alpha=False)
+_pic(os.path.join(_pd, "top.png"), 240, 460, _m, (120, 230), [(-0.9, -2.0, 0.9, 2.0)], [], alpha=False)
+_lm = {"wheel_front": [230 - 130, 160 - 30], "wheel_rear": [230 + 130, 160 - 30], "tyre_radius": 30}
+run("ref_measure SIDE (alpha)", "kit_ref_measure", asset_name="SmokeRef", view="SIDE",
+    image_path=os.path.join(_pd, "side.png"), length_m=4.0, landmarks_px=_lm,
+    check=lambda r: abs(r["m_per_px"] - 0.01) < 2e-4 and abs(r["landmarks"]["wheel_front"]["world"][1] + 1.3) < 0.02
+    and abs(r["extent_m"]["height"] - 1.4) < 0.03)
+run("ref_measure FRONT (background colour)", "kit_ref_measure", asset_name="SmokeRef", view="FRONT",
+    image_path=os.path.join(_pd, "front.png"), check=lambda r: r["mask_source"] == "background_colour"
+    and abs(r["extent_m"]["width"] - 1.8) < 0.03)
+run("ref_measure TOP (polygon)", "kit_ref_measure", asset_name="SmokeRef", view="TOP",
+    image_path=os.path.join(_pd, "top.png"), polygon_px=[[30, 30], [210, 30], [210, 430], [30, 430]],
+    check=lambda r: r["mask_source"] == "polygon" and abs(r["extent_m"]["width"] - 1.8) < 0.03)
+run("ref_setup", "kit_ref_setup", asset_name="SmokeRef",
+    check=lambda r: len(r["views"]) == 3 and bpy.data.objects["CAM_Ref_Side"].data.type == 'ORTHO'
+    and bpy.data.objects["REF_Side"].empty_display_type == 'IMAGE')
+_arches = [{"center": [0, -1.3, 0.3], "radius": 0.33}, {"center": [0, 1.3, 0.3], "radius": 0.33}]
+_hull = run("mesh_from_silhouettes + wheels", "kit_mesh_from_silhouettes", asset_name="SmokeRef", cutouts=_arches,
+            wheels=[{"y": -1.3, "z": 0.3, "radius": 0.3, "width": 0.25, "track": 1.45},
+                    {"y": 1.3, "z": 0.3, "radius": 0.3, "width": 0.25, "track": 1.45}],
+            check=lambda r: len(r["wheels"]) == 4 and abs(r["dimensions_m"][1] - 4.0) < 0.05)
+_parts = ([_hull["object"]] + _hull["wheels"]) if _hull else []
+run("render_mask_compare blockout passes gates", "kit_render_mask_compare", asset_name="SmokeRef", objects=_parts,
+    check=lambda r: r["pass"] and min(v["iou"] for v in r["views"].values()) > 0.95)
+run("mesh_from_silhouettes arch-free", "kit_mesh_from_silhouettes", asset_name="SmokeRef", name="SM_SmokeRef_Full",
+    cutouts=_arches, fill_cutouts=True)
+_loft = run("mesh_loft_sections fit + arches", "kit_loft_sections", name="SM_SmokeRef_Body", source_obj="SM_SmokeRef_Full",
+            stations=24, ring_points=16, cutouts=_arches, check=lambda r: r["quads_pct"] == 100.0 and len(r["cutters"]) == 2)
+if _loft and _hull:
+    bpy.data.objects["SM_SmokeRef_Full"].hide_render = True
+    run("render_mask_compare smooth body passes gates", "kit_render_mask_compare", asset_name="SmokeRef",
+        objects=[_loft["object"]] + _hull["wheels"], check=lambda r: r["pass"])
+_ai = bpy.data.objects.new("SM_AIdense", bpy.data.meshes.new("SM_AIdense"))
+bpy.context.scene.collection.objects.link(_ai)
+_bm = _bmesh.new(); _bmesh.ops.create_icosphere(_bm, subdivisions=5, radius=1.0); _bm.to_mesh(_ai.data); _bm.free()
+run("mesh_reduce_to_budget", "kit_reduce_to_budget", obj_name="SM_AIdense", target_tris=1500,
+    check=lambda r: r["under_budget"] and r["outline_ok"] and "SM_AIdense_AIsrc" in bpy.data.objects)
+_mat = bpy.data.materials.new("MAT_SmokeRecolor"); _mat.use_nodes = True; _ai.data.materials.append(_mat)
+run("material_recolor replace", "kit_material_recolor", obj_name="SM_AIdense", mode="replace", color=[1.0, 0.0, 0.0],
+    check=lambda r: abs(_mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value[0] - 1.0) < 1e-4)
+run("material_recolor hsv", "kit_material_recolor", obj_name="SM_AIdense", mode="hsv", hue_shift=0.33)
+_e = H["kit_material_recolor"](obj_name="SM_AIdense", mode="split_by_color")
+_ok = isinstance(_e, dict) and "error" in _e
+results.append(("material_recolor split_by_color needs a texture", _ok, "" if _ok else _e))
+print(("PASS " if _ok else "FAIL ") + "material_recolor split_by_color needs a texture")
 
 # Checkpoint (needs a saved file path)
 tmp_blend = os.path.join(tempfile.mkdtemp(), "smoke.blend")

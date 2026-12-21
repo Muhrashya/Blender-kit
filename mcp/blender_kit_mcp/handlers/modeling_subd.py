@@ -254,6 +254,10 @@ def kit_create_primitive(
 mesh_create_part = kit_create_primitive
 
 
+# bmesh.ops.bevel offset modes. PERCENT = percent of each adjacent edge (scale-independent).
+_BEVEL_OFFSET_TYPES = {"OFFSET", "WIDTH", "DEPTH", "PERCENT", "ABSOLUTE"}
+
+
 def kit_bmesh_edit(
     obj_name: str,
     operation: str = "bevel",
@@ -278,10 +282,14 @@ def kit_bmesh_edit(
     lathe_profile_pts: Optional[List[List[float]]] = None,
     lathe_steps: int = 16,
     lathe_angle_deg: float = 360.0,
+    offset_type: str = "OFFSET",
 ) -> Dict[str, Any]:
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    offset_type = str(offset_type or "OFFSET").upper()
+    if offset_type not in _BEVEL_OFFSET_TYPES:
+        return {"error": f"offset_type must be one of {sorted(_BEVEL_OFFSET_TYPES)}, got '{offset_type}'"}
 
     mesh = obj.data
     bm = bmesh.new()
@@ -295,7 +303,7 @@ def kit_bmesh_edit(
         edges = _select_elements_by_rule(bm, "EDGES", selector, indices, angle_deg)
         if edges:
             bmesh.ops.bevel(
-                bm, geom=edges, offset=float(offset), offset_type='OFFSET',
+                bm, geom=edges, offset=float(offset), offset_type=offset_type,
                 segments=max(1, int(segments)), profile=float(profile),
                 affect='EDGES', clamp_overlap=True
             )
@@ -394,28 +402,37 @@ def kit_subd_and_loops(
     action: str = "add_holding_loops",
     selector: str = "sharp",
     edge_indices: Optional[List[int]] = None,
-    offset: float = 0.02,
+    offset: Optional[float] = None,
     crease_value: float = 1.0,
     bevel_weight: float = 1.0,
     subd_levels: int = 2,
     render_levels: int = 3,
     angle_deg: float = 30.0,
+    offset_percent: float = 8.0,
 ) -> Dict[str, Any]:
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
 
     if action == "add_holding_loops":
-        return kit_bmesh_edit(
-            obj_name=obj_name,
-            operation="bevel",
-            selector=selector,
-            indices=edge_indices,
-            offset=float(offset),
-            segments=2,
-            profile=1.0,
-            angle_deg=angle_deg,
+        # Default: support loops at offset_percent of each adjacent edge, so a 10 cm prop and a
+        # 4.6 m car get the same edge sharpness after SubD. An explicit offset (metres) still wins.
+        if offset is None:
+            pct = max(0.5, min(45.0, float(offset_percent)))
+            res = kit_bmesh_edit(
+                obj_name=obj_name, operation="bevel", selector=selector, indices=edge_indices,
+                offset=pct, offset_type="PERCENT", segments=2, profile=1.0, angle_deg=angle_deg,
+            )
+            if isinstance(res, dict) and not res.get("error"):
+                res["holding_loop_offset"] = {"mode": "percent_of_adjacent_edge", "value": pct}
+            return res
+        res = kit_bmesh_edit(
+            obj_name=obj_name, operation="bevel", selector=selector, indices=edge_indices,
+            offset=float(offset), offset_type="OFFSET", segments=2, profile=1.0, angle_deg=angle_deg,
         )
+        if isinstance(res, dict) and not res.get("error"):
+            res["holding_loop_offset"] = {"mode": "metres", "value": float(offset)}
+        return res
 
     elif action == "setup_subsurf":
         for p in obj.data.polygons:

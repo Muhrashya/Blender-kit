@@ -11,7 +11,7 @@ brief.md; `docs/blender/engine.md` section VFX; config.md (style, fx_style, plat
 Effect name | fx style (`fx=` or config.md `fx_style`) | trigger (loop / one-shot / on-hit) | duration | world size | palette | camera distance | platform.
 
 ## Steps
-1. DECISION CHECK: present `Q1..Q3` with `(Recommended)` defaults (`Q1: Effect delivery — Gleam Sweep + 3D Starburst Glint vs Scrolling Mesh vs Flipbook`, `Q2: Palette & Emission Strength`, `Q3: Duration & Loop vs One-Shot`).
+1. DECISIONS (`Q1: Effect delivery — Gleam Sweep + 3D Starburst Glint vs Scrolling Mesh vs Flipbook`, `Q2: Palette & Emission Strength`, `Q3: Duration & Loop vs One-Shot`): decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
 2. ENGINE: read engine.md VFX rows; mark each as [DOC], [RECALLED] or UNVERIFIED in the spec.
 3. STYLE: fx_style = `fx=` argument, else config.md `fx_style`, else `style`. Read that column of `docs/blender/reference/vfx-styles.md` (shape language, alpha edges, colors, frames, triangles, motion).
 4. RECIPE: find the effect in `references/cookbook.md` or `references/gleam-and-shimmer.md` (for gleam sweeps, crystal glints, starbursts, and fresnel rim glow); take its layers and the style variant.

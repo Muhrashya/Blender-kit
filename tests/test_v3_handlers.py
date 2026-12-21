@@ -1,6 +1,6 @@
 """
-Unit & Integration Test Suite for blender-kit v4.0:
-- All 28 native handlers & 31 FastMCP tools (exact parameter parity)
+Unit & Integration Test Suite for blender-kit v4.2:
+- All 35 native handlers & 38 FastMCP tools (exact parameter parity)
 - Server-side Skill Gateway (21 skills, EN/ID intent routing, strict gating, stage_token)
 - Tokenized 5-role swarm leases (anti-spoofing, escalation block, prefix conflict guard, Swarm Board)
 - Real localhost TCP socket multi-client round-trip test against BlenderKitServer
@@ -80,8 +80,8 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
         skill_gateway.set_gateway_mode("strict")
         skill_gateway.complete_stage()
 
-    def test_all_28_handlers_and_legacy_aliases_registered(self):
-        self.assertEqual(len(NATIVE_HANDLER_MAP), 28)
+    def test_all_35_handlers_and_legacy_aliases_registered(self):
+        self.assertEqual(len(NATIVE_HANDLER_MAP), 35)
         for req in (
             "kit_session_manage", "kit_checkpoint", "kit_create_primitive",
             "kit_bmesh_edit", "kit_subd_and_loops", "kit_compile_target",
@@ -107,7 +107,10 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
         # Intent classification (English & Indonesian)
         self.assertEqual(skill_gateway.classify_intent("unwrap UV seams and bake normal map")["skill"], "blender-uv-bake")
         self.assertEqual(skill_gateway.classify_intent("rapikan topologi mesh ngon")["skill"], "blender-topology-fix")
-        self.assertEqual(skill_gateway.classify_intent("build a subd katana with holding loops")["skill"], "blender-topology")
+        # A creation request is decided by its head; "subd ... holding loops" are constraints (v4.1).
+        katana = skill_gateway.classify_intent("build a subd katana with holding loops")
+        self.assertEqual(katana["skill"], "blender-model")
+        self.assertIn("topology rules", [a["intent"] for a in katana["also_mentioned"]])
         self.assertEqual(skill_gateway.classify_intent("rig character with IK bones")["skill"], "blender-rig")
 
         # Strict mode blocks mutating tools before skill_gateway is entered
@@ -236,8 +239,8 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
 
             self.assertEqual(r_info["status"], "success")
             self.assertEqual(r_info["result"]["protocol_version"], addon.PROTOCOL_VERSION)
-            self.assertEqual(r_info["result"]["gateway_mode"], "strict")
-            self.assertEqual(r_info["result"]["handler_count"], 28)
+            self.assertEqual(r_info["result"]["gateway_mode"], "balanced")
+            self.assertEqual(r_info["result"]["handler_count"], 35)
             self.assertEqual(r_ai["status"], "success")
             self.assertFalse(r_ai["result"]["meshy"]["enabled"])
             self.assertFalse(r_ai["result"]["tripo"]["enabled"])
@@ -300,7 +303,7 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
                         kit = c.args[0].value
                 tools[node.name] = (params, kit)
 
-        self.assertEqual(len(tools), 31, f"Expected 31 FastMCP tools, got {len(tools)}")
+        self.assertEqual(len(tools), 38, f"Expected 38 FastMCP tools, got {len(tools)}")
         for tname, (tparams, kit_name) in tools.items():
             if kit_name is None:
                 continue  # local Skill Gateway tool
@@ -311,7 +314,7 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
 
     def test_addon_handler_registration_list(self):
         keys = addon.install_native_handlers_on_running_server()
-        self.assertEqual(len(keys), 28)
+        self.assertEqual(len(keys), 35)
 
 
 if __name__ == "__main__":

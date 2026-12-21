@@ -4,8 +4,8 @@ engine: generic-gltf        # name of the active profile; the full profile is do
 target_mode: game_realtime  # game_realtime | film_cinematic | dual_cage
 style: lowpoly              # voxel | lowpoly | stylized | realistic; the full file is docs/blender/style.md
 rigor: balanced             # strict | balanced | flex (how rigid the workflow is; see ground-rules.md section 10)
-ask_mode: stage_decisions   # stage_decisions (ask Q1..Qn before every stage with decisions) | every_call | upfront_grill
-creation_mode: hybrid       # hybrid (Procedural BMesh + AI Image-to-3D + surgical cleanup) | procedural | ai_retopo
+ask_mode: when_needed       # when_needed (default: show a blockout first, ask only without a safe default) | stage_decisions (Q1..Qn before every stage with open choices) | every_call | upfront_grill
+creation_mode: procedural   # procedural (the kit models it; Tripo/Meshy only when the user asks) | hybrid (AI Image-to-3D + cleanup) | ai_retopo
 swarm_mode: auto            # auto (spawn 5-role swarm for multi-part assets) | single | swarm
 session_storage: appdata    # appdata (zero-footprint OS App-Data Session Vault) | workspace
 fx_style: stylized          # realistic | stylized | lowpoly | voxel (defaults to style; override per effect with fx=)
