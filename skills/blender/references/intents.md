@@ -9,7 +9,7 @@ The MCP gateway (`skill_gateway`) applies exactly these rules and also returns `
 
 | The head names | Go to |
 |---|---|
-| a sound (sound effect, sfx, audio, efek suara) | no skill yet: say sound effects are not covered (an SFX skill is planned); offer the visual effect or a cue sheet with timings |
+| a sound (sound effect, sfx, audio, efek suara) | no skill: say the kit makes no sound; offer the visual effect |
 | an object followed by a motion ("make my character walk", "bikin mobil jalan") | blender-animate |
 | a hand, glove, paw or claw | blender-hands |
 | an object: car, sword, house, tree, dragon, robot... | blender-model |
@@ -43,7 +43,7 @@ Words after the head are CONSTRAINTS (tri budget, engine, style, topology, mater
 | 15 | install, setup, connect MCP, engine profile, config, doctor | setup | blender-setup | yes |
 | 16 | anything not about Blender or 3D assets | outside | none (answer normally) | n/a |
 | 17 | waive, skip this check, ignore the warning, lewati, abaikan | waiver | router (ground-rules.md section 10) | no |
-| 18 | sound effect, sfx, audio, sound, efek suara, suara | sound effects | none yet (SFX skill planned): say so | yes |
+| 18 | sound effect, sfx, audio, sound, efek suara, suara | sound effects | none: the kit makes no sound; say so | yes |
 
 Camera words alone (for example a phone camera question) are not Blender: row 10b applies only inside a Blender session or when a 3D scene, asset or render is mentioned.
 
@@ -64,7 +64,7 @@ Camera words alone (for example a phone camera question) are not Blender: row 10
 | "build a fire truck" | creation, object "truck" -> blender-model | "fire" is part of the name, not an effect |
 | "make a slash effect for my sword" | creation, head "a slash effect" -> blender-vfx | the sword is context |
 | "make my character walk" | creation + motion -> blender-animate | |
-| "make a sword sound effect" | creation, head is a sound -> no skill yet | say SFX is not covered; offer the slash VFX or a cue sheet |
+| "make a sword sound effect" | creation, head is a sound -> no skill | say the kit makes no sound; offer the slash VFX |
 | during `blender-rig`: "kenapa siku karakter gepeng saat ditekuk?" | row 14 -> blender-diagnose (symptom: volume loss at elbow) | checks loops at elbow with audit_topology (joints), routes to topology-fix if loops missing, then BACK TO rig |
 | during `blender-rig`: "berapa tris ideal untuk tangan?" | row 2 -> blender-hands | answers from the hand budget table, BACK TO rig |
 | during any stage: "gimana bikin dolly zoom buat trailer?" | row 10b -> blender-camera | picks the dolly zoom recipe, computes the lens/distance keys, BACK TO <stage> |

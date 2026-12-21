@@ -1,7 +1,8 @@
 """
-Unified Handler Registry for blender-kit v4.1.
-Exports NATIVE_HANDLER_MAP (all 28 kit_* RPC command handlers: 20 creation/rig/audit/export
-+ 4 vision/introspection + 4 optional Meshy/Tripo AI extensions) and legacy aliases.
+Unified Handler Registry for blender-kit v4.2.
+Exports NATIVE_HANDLER_MAP (all 35 kit_* RPC command handlers: 20 creation/rig/audit/export
++ 4 vision/introspection + 4 optional Meshy/Tripo AI extensions + 7 reference matching / AI cleanup)
+and legacy aliases.
 """
 try:
     from .session_store import (
@@ -57,6 +58,15 @@ try:
         kit_generate_3d_status,
         kit_generate_3d_import,
     )
+    from .reference_match import (
+        kit_ref_measure,
+        kit_ref_setup,
+        kit_mesh_from_silhouettes,
+        kit_loft_sections,
+        kit_render_mask_compare,
+        kit_reduce_to_budget,
+        kit_material_recolor,
+    )
 except ImportError:
     from session_store import (
         resolve_session_dir,
@@ -111,6 +121,15 @@ except ImportError:
         kit_generate_3d_status,
         kit_generate_3d_import,
     )
+    from reference_match import (
+        kit_ref_measure,
+        kit_ref_setup,
+        kit_mesh_from_silhouettes,
+        kit_loft_sections,
+        kit_render_mask_compare,
+        kit_reduce_to_budget,
+        kit_material_recolor,
+    )
 
 NATIVE_HANDLER_MAP = {
     "kit_session_manage": kit_session_manage,
@@ -141,4 +160,11 @@ NATIVE_HANDLER_MAP = {
     "kit_generate_3d_start": kit_generate_3d_start,
     "kit_generate_3d_status": kit_generate_3d_status,
     "kit_generate_3d_import": kit_generate_3d_import,
+    "kit_ref_measure": kit_ref_measure,
+    "kit_ref_setup": kit_ref_setup,
+    "kit_mesh_from_silhouettes": kit_mesh_from_silhouettes,
+    "kit_loft_sections": kit_loft_sections,
+    "kit_render_mask_compare": kit_render_mask_compare,
+    "kit_reduce_to_budget": kit_reduce_to_budget,
+    "kit_material_recolor": kit_material_recolor,
 }

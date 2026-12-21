@@ -1,5 +1,5 @@
 """
-Server-Side Skill Gateway for blender-kit v4.1.
+Server-Side Skill Gateway for blender-kit v4.2.
 Discovers all skills under skills/, classifies user prompts with the rules in
 skills/blender/references/intents.md, serves SKILL.md briefs directly through MCP,
 issues stage tokens, and enforces pre-execution skill gating (strict | balanced | off)
@@ -41,19 +41,23 @@ _ALWAYS_ALLOWED_TOOLS = {
     "look",
     "audit_run_isolated",
     "ai_extension_status",
+    "ref_measure",
+    "render_mask_compare",
 }
 
 # Stage-to-recommended-tools advisory map
 _STAGE_TOOLS: Dict[str, List[str]] = {
     "blender": ["session_manage", "skill_gateway", "get_scene_info", "look"],
     "blender-setup": ["session_manage", "get_scene_info"],
-    "blender-ref": ["get_scene_info", "look", "session_manage"],
+    "blender-ref": ["ref_measure", "ref_setup", "mesh_from_silhouettes", "mesh_loft_sections", "render_mask_compare",
+                    "mesh_create_primitive", "look", "get_scene_info", "session_manage"],
     "blender-model": [
         "workflow_checkpoint", "mesh_create_primitive", "mesh_bmesh_edit",
         "mesh_subd_and_loops", "mesh_modifier", "curve_create_tube",
         "mesh_transform_and_assemble", "mesh_clean_and_strip_shells",
         "node_graph_build", "generate_3d_start", "generate_3d_status",
-        "generate_3d_import", "look", "audit_run_isolated",
+        "generate_3d_import", "mesh_reduce_to_budget", "material_recolor", "bake_maps",
+        "mesh_loft_sections", "render_mask_compare", "look", "audit_run_isolated",
     ],
     "blender-hands": [
         "workflow_checkpoint", "mesh_create_primitive", "mesh_bmesh_edit",
@@ -247,7 +251,7 @@ def load_intent_rules() -> Tuple[List[Tuple[str, str, Optional[str], List[str]]]
             signals = [s for s in signals if s and "attached" not in s and not s.startswith("anything")]
             intent = m.group(3).strip()
             skill_cell = m.group(4).strip()
-            skill_m = re.search(r"\bblender(?:-[a-z0-9-]+)?\b", skill_cell)
+            skill_m = None if skill_cell.lower().startswith("none") else re.search(r"\bblender(?:-[a-z0-9-]+)?\b", skill_cell)
             skill = skill_m.group(0) if skill_m else None
             parsed[row_id] = (row_id, intent, skill, signals)
     builtin = {r[0]: r for r in _DEFAULT_INTENT_RULES}
@@ -416,8 +420,7 @@ def classify_intent(prompt: str, has_reference: bool = False) -> Dict[str, Any]:
         })
     if result["skill"] is None and result["intent"] == "sound effects":
         result["message"] = (
-            "Sound effects are not covered by blender-kit yet (planned skill: blender-sfx). "
-            "Say so, and offer to build the visual effect or prepare a cue sheet with timings."
+            "blender-kit does not make sound effects. Say so, and offer to build the visual effect instead."
         )
 
     also: List[Dict[str, Any]] = []

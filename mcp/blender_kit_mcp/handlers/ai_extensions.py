@@ -1,5 +1,5 @@
 """
-Optional Meshy AI (API v2) & Tripo AI (API v3) 3D Generation Extensions for blender-kit v4.1.
+Optional Meshy AI (API v2) & Tripo AI (API v3) 3D Generation Extensions for blender-kit v4.2.
 Both providers are DISABLED by default and require explicit user opt-in + API key
 (via Blender Add-on Sidebar/Preferences or MESHY_API_KEY / TRIPO_API_KEY env vars).
 Uses Python stdlib urllib only (zero third-party dependencies inside Blender).
@@ -37,7 +37,7 @@ MESHY_API_BASE = "https://api.meshy.ai/openapi"
 MESHY_DEFAULT_MODEL = "latest"
 MESHY_DEFAULT_TEXTURE_MODEL = "meshy-7"
 TRIPO_DEFAULT_MODEL = "v3.1-20260211"
-_USER_AGENT = "blender-kit-mcp/4.1.0"
+_USER_AGENT = "blender-kit-mcp/4.2.0"
 # Image types Tripo V3 file objects accept (its docs: webp, png, jpeg/jpg, bmp, tiff).
 _IMAGE_TYPES = {".png": "png", ".jpg": "jpg", ".jpeg": "jpg", ".webp": "webp", ".bmp": "bmp", ".tif": "tiff", ".tiff": "tiff"}
 

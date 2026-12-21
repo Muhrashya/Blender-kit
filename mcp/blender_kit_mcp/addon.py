@@ -1,5 +1,5 @@
 """
-Standalone Blender-Kit v4.1 MCP Add-on (Blender 4.0 - 5.x).
+Standalone Blender-Kit v4.2 MCP Add-on (Blender 4.0 - 5.x).
 - Runs a multi-client TCP JSON-RPC server on 127.0.0.1:9876 with a thread-safe
   main-thread bpy.app.timers command queue (safe for concurrent swarm agents).
 - Also supports auto-attaching onto an already-running mcp-for-blender server.
@@ -27,12 +27,12 @@ except ImportError:
 PROTOCOL_VERSION = 4
 
 bl_info = {
-    "name": "Blender-Kit v4.1 Standalone MCP, Swarm & AI Extensions",
+    "name": "Blender-Kit v4.2 Standalone MCP, Swarm & AI Extensions",
     "author": "blender-kit",
-    "version": (4, 1, 0),
+    "version": (4, 2, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar > Blender-Kit",
-    "description": "Standalone Blender MCP server with 28 context-free native handlers, Skill Gateway, 5-role Swarm leases, Vision look, and optional Meshy/Tripo AI extensions",
+    "description": "Standalone Blender MCP server with 35 context-free native handlers, Skill Gateway, 5-role Swarm leases, Vision look, and optional Meshy/Tripo AI extensions",
     "category": "Interface",
 }
 
@@ -67,7 +67,7 @@ def dispatch_native_command(command: Dict[str, Any], fallback: Optional[Callable
             "status": "success",
             "result": {
                 "name": "blender-kit-mcp",
-                "version": "4.1.0",
+                "version": "4.2.0",
                 "protocol_version": PROTOCOL_VERSION,
                 "gateway_mode": gw_mode,
                 "handlers": sorted(native_map.keys()),
@@ -248,7 +248,7 @@ if bpy is not None:
                 self.report({"ERROR"}, f"Could not bind port {port}: {exc}")
                 return {"CANCELLED"}
             bpy.types.blender_kit_server = srv
-            self.report({"INFO"}, f"Blender-Kit MCP v4.1 listening on 127.0.0.1:{bound_port}")
+            self.report({"INFO"}, f"Blender-Kit MCP v4.2 listening on 127.0.0.1:{bound_port}")
             return {"FINISHED"}
 
 
@@ -292,7 +292,7 @@ if bpy is not None:
 
 
     class VIEW3D_PT_blender_kit_panel(bpy.types.Panel):
-        bl_label = "Blender-Kit v4.1"
+        bl_label = "Blender-Kit v4.2"
         bl_idname = "VIEW3D_PT_blender_kit_panel"
         bl_space_type = "VIEW_3D"
         bl_region_type = "UI"

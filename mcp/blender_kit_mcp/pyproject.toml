@@ -1,7 +1,7 @@
 [project]
 name = "blender-kit-mcp"
-version = "4.1.0"
-description = "Blender-Kit v4.1 Standalone Blender MCP Server & Add-on: 31 Tools, Skill Gateway, Tokenized 5-Role Swarm, Vision look, Dual-Target SubD/Game Pipeline, and Optional Meshy/Tripo AI Extensions"
+version = "4.2.0"
+description = "Blender-Kit v4.2 Standalone Blender MCP Server & Add-on: 38 Tools, Skill Gateway, Tokenized 5-Role Swarm, Vision look, Dual-Target SubD/Game Pipeline, and Optional Meshy/Tripo AI Extensions"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

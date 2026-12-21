@@ -1,6 +1,6 @@
 """
 Standalone Scene Introspection, Multi-Angle & Frame-Strip Vision (`kit_look`),
-and Lease-Gated Code Execution for blender-kit v4.1.
+and Lease-Gated Code Execution for blender-kit v4.2.
 Works across Blender 4.x and 5.x in both GUI and --background headless sessions.
 """
 import contextlib

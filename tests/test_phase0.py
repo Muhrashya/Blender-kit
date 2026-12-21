@@ -101,7 +101,7 @@ class TestGatewayRouting(unittest.TestCase):
         out = skill_gateway.enter_stage(prompt="make a sword sound effect")
         self.assertIsNone(out["skill"])
         self.assertIsNone(out["stage_token"])
-        self.assertIn("not covered", out["message"])
+        self.assertIn("does not make sound", out["message"])
 
     def test_enter_stage_returns_constraints(self):
         out = skill_gateway.enter_stage(prompt="create a sports car with clean topology under 8k tris")

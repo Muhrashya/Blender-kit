@@ -6,7 +6,7 @@ description: Use for ANY Blender or 3D asset request (game_realtime or film_cine
 
 ## Requires
 - Works in **both modes**:
-  1. **MCP Mode (Automatic Gateway, no `/blender` needed):** `blender-kit-mcp` v4.1 enforces `skill_gateway(prompt=...)` automatically before Blender mutations and initializes the OS App-Data Session Vault (`session_manage(action="init")`).
+  1. **MCP Mode (Automatic Gateway, no `/blender` needed):** `blender-kit-mcp` v4.2 enforces `skill_gateway(prompt=...)` automatically before Blender mutations and initializes the OS App-Data Session Vault (`session_manage(action="init")`).
   2. **No-MCP / Offline Script Mode (`/blender ...`):** works standalone without any MCP server by reading `skills/*/SKILL.md` directly and emitting self-contained stage scripts using `docs/blender/scripts/blender_kit_ops.py` (ground-rules.md section 7).
 
 ## Inputs

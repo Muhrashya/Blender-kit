@@ -38,7 +38,7 @@ except ImportError:
     import skill_gateway as _skill_gateway
 
 _SERVER_INSTRUCTIONS = (
-    "Blender-Kit v4.1 Skill Gateway is active. For ANY Blender 3D task (even without typing /blender): "
+    "Blender-Kit v4.2 Skill Gateway is active. For ANY Blender 3D task (even without typing /blender): "
     "1) Call skill_gateway(prompt=<user request>, has_reference=<true when the user attached or linked an image>) "
     "BEFORE any mutating Blender tool. It classifies the request, loads the SKILL.md rules and returns a stage_token, "
     "plus `constraints` and `also_mentioned`: record those in brief.md; they never switch the stage. "
@@ -959,6 +959,211 @@ def generate_3d_import(
             "agent_role": agent_role,
         },
         tool_name="generate_3d_import",
+        stage_token=stage_token,
+    )
+
+
+@mcp.tool()
+def ref_measure(
+    asset_name: str,
+    view: str,
+    image_path: Optional[str] = None,
+    length_m: Optional[float] = None,
+    width_m: Optional[float] = None,
+    height_m: Optional[float] = None,
+    facing: Optional[str] = None,
+    polygon_px: Optional[List[List[float]]] = None,
+    mask_path: Optional[str] = None,
+    landmarks_px: Optional[Dict[str, Any]] = None,
+    bg_distance: float = 0.08,
+    max_px: int = 1024,
+) -> Dict[str, Any]:
+    """
+    Measure one orthographic reference picture (view SIDE, FRONT or TOP): subject mask, metres per pixel,
+    real extents and landmarks. Give at least one real size (length_m / width_m / height_m) or measure a view
+    that gives it first. facing = where the object's front points in the picture (SIDE: left|right,
+    TOP: down|up|left|right). The mask comes from transparency or the background colour; pass polygon_px
+    (outline in picture pixels) or mask_path when the background is busy. landmarks_px: {"wheel_front": [x, y],
+    "tyre_radius": 95} in picture pixels -> world metres. Writes ref/mask PNGs and ref_match.json.
+    """
+    return _call_native(
+        "kit_ref_measure",
+        {
+            "asset_name": asset_name, "view": view, "image_path": image_path, "length_m": length_m,
+            "width_m": width_m, "height_m": height_m, "facing": facing, "polygon_px": polygon_px,
+            "mask_path": mask_path, "landmarks_px": landmarks_px, "bg_distance": bg_distance, "max_px": max_px,
+        },
+        tool_name="ref_measure",
+    )
+
+
+@mcp.tool()
+def ref_setup(
+    asset_name: str,
+    views: Optional[List[str]] = None,
+    opacity: float = 0.5,
+    camera_distance: float = 50.0,
+    collection: str = "COL_Ref",
+    agent_role: str = "orchestrator",
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Add the measured reference pictures as image empties at real scale, each with a matching ortho camera (CAM_Ref_*)."""
+    return _call_native(
+        "kit_ref_setup",
+        {"asset_name": asset_name, "views": views, "opacity": opacity, "camera_distance": camera_distance,
+         "collection": collection, "agent_role": agent_role},
+        tool_name="ref_setup",
+        stage_token=stage_token,
+    )
+
+
+@mcp.tool()
+def mesh_from_silhouettes(
+    asset_name: str,
+    name: Optional[str] = None,
+    views: Optional[List[str]] = None,
+    simplify_px: float = 1.0,
+    cutouts: Optional[List[Dict[str, Any]]] = None,
+    wheels: Optional[List[Dict[str, Any]]] = None,
+    symmetric: bool = True,
+    collection: Optional[str] = None,
+    fill_cutouts: bool = False,
+    agent_role: str = "orchestrator",
+    lease_token: Optional[str] = None,
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Blockout that matches the measured outlines by construction: the side, front and top outlines are
+    extruded and intersected. cutouts: SIDE circles {"center": [x, y, z], "radius": r} (wheel arches) cut
+    from the side outline; fill_cutouts=True fills them to a straight sill instead (arch-free body to loft).
+    wheels: [{"y", "z", "radius", "width", "track"}] adds a pair of wheels per entry.
+    """
+    return _call_native(
+        "kit_mesh_from_silhouettes",
+        {
+            "asset_name": asset_name, "name": name, "views": views, "simplify_px": simplify_px,
+            "cutouts": cutouts, "wheels": wheels, "symmetric": symmetric, "collection": collection,
+            "fill_cutouts": fill_cutouts, "agent_role": agent_role, "lease_token": lease_token,
+        },
+        tool_name="mesh_from_silhouettes",
+        stage_token=stage_token,
+    )
+
+
+@mcp.tool()
+def mesh_loft_sections(
+    name: str,
+    source_obj: Optional[str] = None,
+    sections: Optional[List[List[List[float]]]] = None,
+    stations: int = 24,
+    ring_points: int = 16,
+    axis: str = "Y",
+    symmetric: bool = True,
+    cap_ends: bool = True,
+    subd_levels: int = 2,
+    shrinkwrap: str = "fit",
+    collection: Optional[str] = None,
+    fit_iterations: int = 4,
+    ring_layout: str = "features",
+    cutouts: Optional[List[Dict[str, Any]]] = None,
+    crease_sill_edge: bool = True,
+    agent_role: str = "orchestrator",
+    lease_token: Optional[str] = None,
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    All-quad cage lofted through cross-sections of source_obj (or given sections), capped with quad grids.
+    shrinkwrap="fit" moves the cage so its SubD surface passes through the source: smooth and close to the
+    outlines. ring_layout "features" puts a vertex on the roof and sill corners of every section so loops run
+    along those lines. cutouts (wheel arches) become live Boolean cutters after the SubD.
+    """
+    return _call_native(
+        "kit_loft_sections",
+        {
+            "name": name, "source_obj": source_obj, "sections": sections, "stations": stations,
+            "ring_points": ring_points, "axis": axis, "symmetric": symmetric, "cap_ends": cap_ends,
+            "subd_levels": subd_levels, "shrinkwrap": shrinkwrap, "collection": collection,
+            "fit_iterations": fit_iterations, "ring_layout": ring_layout, "cutouts": cutouts,
+            "crease_sill_edge": crease_sill_edge, "agent_role": agent_role, "lease_token": lease_token,
+        },
+        tool_name="mesh_loft_sections",
+        stage_token=stage_token,
+    )
+
+
+@mcp.tool()
+def render_mask_compare(
+    asset_name: str,
+    objects: Optional[List[str]] = None,
+    views: Optional[List[str]] = None,
+    gates: Optional[Dict[str, float]] = None,
+    max_px: int = 640,
+    save_diff: bool = True,
+) -> Dict[str, Any]:
+    """
+    Silhouette IoU of the model against each measured reference view, with gates [START] (SIDE 0.92,
+    FRONT/TOP 0.88), where it sticks out or falls short, and diff images (grey match, red extra, blue missing).
+    Pass the objects that make up the asset (body + wheels); by default all visible meshes except REF_/CUT_.
+    """
+    return _call_native(
+        "kit_render_mask_compare",
+        {"asset_name": asset_name, "objects": objects, "views": views, "gates": gates, "max_px": max_px,
+         "save_diff": save_diff},
+        tool_name="render_mask_compare",
+    )
+
+
+@mcp.tool()
+def mesh_reduce_to_budget(
+    obj_name: str,
+    target_tris: int,
+    symmetric: bool = False,
+    keep_original: bool = True,
+    check_views: bool = True,
+    max_px: int = 256,
+    agent_role: str = "orchestrator",
+    lease_token: Optional[str] = None,
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Decimate a mesh (usually an AI import) to a triangle budget, keeping UVs; keeps a hidden <name>_AIsrc copy
+    to bake the original texture from, and reports the outline IoU against the original per view.
+    """
+    return _call_native(
+        "kit_reduce_to_budget",
+        {"obj_name": obj_name, "target_tris": target_tris, "symmetric": symmetric, "keep_original": keep_original,
+         "check_views": check_views, "max_px": max_px, "agent_role": agent_role, "lease_token": lease_token},
+        tool_name="mesh_reduce_to_budget",
+        stage_token=stage_token,
+    )
+
+
+@mcp.tool()
+def material_recolor(
+    obj_name: str,
+    mode: str = "hsv",
+    hue_shift: float = 0.0,
+    saturation: float = 1.0,
+    value: float = 1.0,
+    color: Optional[List[float]] = None,
+    strength: float = 1.0,
+    clusters: int = 5,
+    material_names: Optional[List[str]] = None,
+    agent_role: str = "orchestrator",
+    lease_token: Optional[str] = None,
+    stage_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Recolor an object's materials: hsv (hue shift, saturation, value), tint (multiply by color), replace
+    (flat color), or split_by_color (cluster faces by texture colour into flat, separately paintable parts).
+    color is [r, g, b] in 0..1 display values.
+    """
+    return _call_native(
+        "kit_material_recolor",
+        {"obj_name": obj_name, "mode": mode, "hue_shift": hue_shift, "saturation": saturation, "value": value,
+         "color": color, "strength": strength, "clusters": clusters, "material_names": material_names,
+         "agent_role": agent_role, "lease_token": lease_token},
+        tool_name="material_recolor",
         stage_token=stage_token,
     )
 

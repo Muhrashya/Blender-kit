@@ -2,6 +2,8 @@
 
 Contents: 1 scale to metres | 2 image empties and matching cameras | 3 silhouette check (IoU)
 
+Over the MCP, `ref_measure`, `ref_setup` and `render_mask_compare` do sections 1 to 3 for you (blender-ref runs them). The code below is for Script Mode and custom checks.
+
 Everything here uses the data API, so it works over the MCP and in headless Blender. `bpy.ops.object.empty_image_add` fails without a 3D View ("context is incorrect") and is not used.
 
 ## 1. Scale every view to metres first
