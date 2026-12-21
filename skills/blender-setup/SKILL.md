@@ -14,7 +14,7 @@ Write access to the project. A web search tool or pasted docs only for `engine <
 ### init
 1. Locate the kit templates: find a directory ending in `blender-setup/templates` (search `./.agents/skills ./.claude/skills ./.cursor/skills` and the home directory skill folders). Not found: stop and tell the user to reinstall the kit.
 2. Ask at most 4 questions in ONE message (skip any already answered): engine (generic-gltf / roblox / unity / unreal / godot / web-three / other), style (voxel / lowpoly / stylized / realistic), platform (pc / mobile), is the Blender MCP already connected.
-3. Create `docs/blender/` and copy into it: everything from `templates/` EXCEPT `agents-block.md`. Result: config.md, ground-rules.md, assets.md, brief.md, state.md, ref-analysis.md, fx-spec.md, scripts/, reference/ (deformation-zones, transition-patterns, hand-topology, bpy-recipes), styles/, engines/.
+3. Create `docs/blender/` and copy into it everything from `templates/` EXCEPT `agents-block.md` and the five per-asset templates (`brief.md`, `state.md`, `ref-analysis.md`, `fx-spec.md`, `shot-list.md`), which go to `docs/blender/templates/` (other skills copy them from there). Result: config.md, ground-rules.md, assets.md, scripts/, reference/ (deformation-zones, transition-patterns, hand-topology, bpy-recipes), styles/, engines/, templates/.
 4. Create the active copies: `docs/blender/engine.md` = `engines/<engine>.md` (or `_template.md` for an unknown engine, then run the `engine` mode); `docs/blender/style.md` = `styles/<style>.md`.
 5. Edit `docs/blender/config.md`: set `engine:`, `style:`, `platform:` to the answers.
 6. Insert `templates/agents-block.md` into `AGENTS.md` between the `blender-kit:start/end` markers (replace if present, create the file if missing). If `CLAUDE.md` exists, ensure it contains the line `@AGENTS.md`; if Claude Code is in use and CLAUDE.md is missing, create it with that line.
@@ -35,7 +35,7 @@ Copy `styles/<name>.md` to `docs/blender/style.md`; set `style:` in config.md. U
 Report table: Blender version | MCP reachable | docs/blender files present | scripts present | engine status (SEED/VERIFIED, count of UNVERIFIED rows) | style | AGENTS.md block present | CLAUDE.md @AGENTS.md.
 
 ### update
-Re-copy `scripts/` and `ground-rules.md` from the templates (they are kit-owned). Never overwrite config.md, engine.md, style.md, assets.md. Show a diff summary.
+Re-copy `scripts/`, `ground-rules.md`, `reference/` and the per-asset templates (into `docs/blender/templates/`) from the kit templates (they are kit-owned). Never overwrite config.md, engine.md, style.md, assets.md. Show a diff summary.
 
 ## Hard rules
 - Never overwrite files the user edited (config.md, engine.md, style.md, assets.md) without asking.

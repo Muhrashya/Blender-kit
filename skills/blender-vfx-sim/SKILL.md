@@ -12,7 +12,7 @@ Effect kind | size | duration | chunk count limit | platform.
 
 ## Steps
 1. CHECKPOINT (`checkpoint.py`).
-2. CHOOSE the path from `references/sim-notes.md` section 1. Realistic style: follow `references/realistic-path.md`. Low-poly or voxel style: do NOT simulate smoke/fire; build it from shapes (blender-vfx cookbook, Low-poly column) and go to blender-vfx-mesh or -flipbook. Chunks need the Cell Fracture operator: check `hasattr(bpy.ops.object, 'add_fracture_cell_objects')` (scene_info.py has_cell_fracture_op); absent -> tell the user to enable the add-on, or split manually.
+2. CHOOSE the path from `references/sim-notes.md` section 1. Realistic style: follow `references/realistic-path.md`. Low-poly or voxel style: do NOT simulate smoke/fire; build it from shapes (blender-vfx cookbook, Low-poly column) and go to blender-vfx-mesh or -flipbook. Chunks need the Cell Fracture operator, which Blender 5.3 does not ship enabled: check `op_exists('object.add_fracture_cell_objects')` (ground-rules.md section 3; scene_info.py `has_cell_fracture_op`), never `hasattr`. Absent -> tell the user to install the Cell Fracture extension, or split manually.
 3. SMOKE / FIRE: low-resolution domain, short cache, bake once (sim-notes.md section 2). Introspect domain properties before setting them.
 4. CHUNKS: pieces <= 30 (mobile <= 15), each <= 100 tris, pivot at the piece center, transforms baked at the project fps (sim-notes.md section 3).
 5. BAKE: simulation -> sprite frames (then blender-vfx-flipbook) or chunk meshes + baked transforms.

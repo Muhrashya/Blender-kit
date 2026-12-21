@@ -790,6 +790,10 @@ def kit_create_primitive(
 mesh_create_part = kit_create_primitive
 
 
+# bmesh.ops.bevel offset modes. PERCENT = percent of each adjacent edge (scale-independent).
+_BEVEL_OFFSET_TYPES = {"OFFSET", "WIDTH", "DEPTH", "PERCENT", "ABSOLUTE"}
+
+
 def kit_bmesh_edit(
     obj_name: str,
     operation: str = "bevel",
@@ -814,10 +818,14 @@ def kit_bmesh_edit(
     lathe_profile_pts: Optional[List[List[float]]] = None,
     lathe_steps: int = 16,
     lathe_angle_deg: float = 360.0,
+    offset_type: str = "OFFSET",
 ) -> Dict[str, Any]:
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    offset_type = str(offset_type or "OFFSET").upper()
+    if offset_type not in _BEVEL_OFFSET_TYPES:
+        return {"error": f"offset_type must be one of {sorted(_BEVEL_OFFSET_TYPES)}, got '{offset_type}'"}
 
     mesh = obj.data
     bm = bmesh.new()
@@ -831,7 +839,7 @@ def kit_bmesh_edit(
         edges = _select_elements_by_rule(bm, "EDGES", selector, indices, angle_deg)
         if edges:
             bmesh.ops.bevel(
-                bm, geom=edges, offset=float(offset), offset_type='OFFSET',
+                bm, geom=edges, offset=float(offset), offset_type=offset_type,
                 segments=max(1, int(segments)), profile=float(profile),
                 affect='EDGES', clamp_overlap=True
             )
@@ -930,28 +938,37 @@ def kit_subd_and_loops(
     action: str = "add_holding_loops",
     selector: str = "sharp",
     edge_indices: Optional[List[int]] = None,
-    offset: float = 0.02,
+    offset: Optional[float] = None,
     crease_value: float = 1.0,
     bevel_weight: float = 1.0,
     subd_levels: int = 2,
     render_levels: int = 3,
     angle_deg: float = 30.0,
+    offset_percent: float = 8.0,
 ) -> Dict[str, Any]:
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
 
     if action == "add_holding_loops":
-        return kit_bmesh_edit(
-            obj_name=obj_name,
-            operation="bevel",
-            selector=selector,
-            indices=edge_indices,
-            offset=float(offset),
-            segments=2,
-            profile=1.0,
-            angle_deg=angle_deg,
+        # Default: support loops at offset_percent of each adjacent edge, so a 10 cm prop and a
+        # 4.6 m car get the same edge sharpness after SubD. An explicit offset (metres) still wins.
+        if offset is None:
+            pct = max(0.5, min(45.0, float(offset_percent)))
+            res = kit_bmesh_edit(
+                obj_name=obj_name, operation="bevel", selector=selector, indices=edge_indices,
+                offset=pct, offset_type="PERCENT", segments=2, profile=1.0, angle_deg=angle_deg,
+            )
+            if isinstance(res, dict) and not res.get("error"):
+                res["holding_loop_offset"] = {"mode": "percent_of_adjacent_edge", "value": pct}
+            return res
+        res = kit_bmesh_edit(
+            obj_name=obj_name, operation="bevel", selector=selector, indices=edge_indices,
+            offset=float(offset), offset_type="OFFSET", segments=2, profile=1.0, angle_deg=angle_deg,
         )
+        if isinstance(res, dict) and not res.get("error"):
+            res["holding_loop_offset"] = {"mode": "metres", "value": float(offset)}
+        return res
 
     elif action == "setup_subsurf":
         for p in obj.data.polygons:
@@ -3079,7 +3096,7 @@ def kit_audit_run_isolated(
 # --- vision_inspect.py ---
 """
 Standalone Scene Introspection, Multi-Angle & Frame-Strip Vision (`kit_look`),
-and Lease-Gated Code Execution for blender-kit v4.0.
+and Lease-Gated Code Execution for blender-kit v4.1.
 Works across Blender 4.x and 5.x in both GUI and --background headless sessions.
 """
 import contextlib
@@ -3352,7 +3369,7 @@ def kit_execute_code(code: str) -> Dict[str, Any]:
 
 # --- ai_extensions.py ---
 """
-Optional Meshy AI & Tripo AI 3D Generation Extensions for blender-kit v4.0.
+Optional Meshy AI (API v2) & Tripo AI (API v3) 3D Generation Extensions for blender-kit v4.1.
 Both providers are DISABLED by default and require explicit user opt-in + API key
 (via Blender Add-on Sidebar/Preferences or MESHY_API_KEY / TRIPO_API_KEY env vars).
 Uses Python stdlib urllib only (zero third-party dependencies inside Blender).
@@ -3363,9 +3380,11 @@ import json
 import mimetypes
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import bpy
@@ -3375,8 +3394,11 @@ except ImportError:
 
 MESHY_API_BASE = "https://api.meshy.ai/openapi"
 MESHY_DEFAULT_MODEL = "latest"
-TRIPO_DEFAULT_MODEL = "v2.5-20250123"
-_USER_AGENT = "blender-kit-mcp/4.0.0"
+MESHY_DEFAULT_TEXTURE_MODEL = "meshy-7"
+TRIPO_DEFAULT_MODEL = "v3.1-20260211"
+_USER_AGENT = "blender-kit-mcp/4.1.0"
+# Image types Tripo V3 file objects accept (its docs: webp, png, jpeg/jpg, bmp, tiff).
+_IMAGE_TYPES = {".png": "png", ".jpg": "jpg", ".jpeg": "jpg", ".webp": "webp", ".bmp": "bmp", ".tif": "tiff", ".tiff": "tiff"}
 
 # Tracks active job endpoints (e.g., text-to-3d vs image-to-3d for Meshy)
 _AI_JOBS: Dict[str, Dict[str, Any]] = {}
@@ -3416,7 +3438,8 @@ def _get_provider_config(provider: str) -> Dict[str, Any]:
             "api_key": key,
             "domain": dom,
             "model": sc_model or TRIPO_DEFAULT_MODEL,
-            "base_url": f"https://api.tripo3d.{dom}/v2/openapi",
+            # Tripo API V3; V2 (api.tripo3d.*/v2/openapi) is being shut down.
+            "base_url": f"https://openapi.tripo3d.{dom}/v3",
         }
     return {"provider": p, "enabled": False, "has_api_key": False, "api_key": "", "error": f"Unknown provider '{provider}'"}
 
@@ -3439,6 +3462,34 @@ def _http_json(url: str, api_key: str, payload: Optional[Dict[str, Any]] = None,
         return {"error": f"Request failed: {exc}"}
 
 
+def _http_multipart_file(url: str, api_key: str, file_path: str, field: str = "file") -> Dict[str, Any]:
+    """POST one file as multipart/form-data (stdlib only). Used for Tripo's /v3/files upload."""
+    p = Path(file_path)
+    boundary = "----blenderkit" + uuid.uuid4().hex
+    mime = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+    safe_name = p.name.replace('"', "").replace("\r", "").replace("\n", "")
+    body = b"".join([
+        f"--{boundary}\r\n".encode("utf-8"),
+        f'Content-Disposition: form-data; name="{field}"; filename="{safe_name}"\r\n'.encode("utf-8"),
+        f"Content-Type: {mime}\r\n\r\n".encode("utf-8"),
+        p.read_bytes(),
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ])
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": _USER_AGENT,
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return {"error": f"HTTP {exc.code}: {exc.read().decode('utf-8', errors='ignore')[:400]}"}
+    except Exception as exc:
+        return {"error": f"Upload failed: {exc}"}
+
+
 def _image_to_data_uri(image_path: str) -> str:
     if image_path.startswith(("http://", "https://", "data:")):
         return image_path
@@ -3451,6 +3502,40 @@ def _image_to_data_uri(image_path: str) -> str:
     return f"data:{mime};base64,{b64}"
 
 
+def _image_type(path_or_url: str) -> Optional[str]:
+    suffix = Path(urllib.parse.urlparse(path_or_url).path).suffix.lower()
+    return _IMAGE_TYPES.get(suffix)
+
+
+def _tripo_model(requested: Optional[str], cfg: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    """V3 needs a model id; V1/V2-era ids (e.g. v2.5-20250123, retired 1 Dec 2026) are replaced."""
+    model = (requested or cfg.get("model") or TRIPO_DEFAULT_MODEL).strip()
+    if model.lower().startswith(("v1.", "v2.")):
+        return TRIPO_DEFAULT_MODEL, f"Tripo model '{model}' is a V2-era id; used '{TRIPO_DEFAULT_MODEL}' instead."
+    return model, None
+
+
+def _tripo_file_object(cfg: Dict[str, Any], path_or_url: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Tripo V3 file object: {"type", "url"} for an https URL, {"type", "file_token"} after uploading a local file."""
+    src = str(path_or_url).strip()
+    if src.startswith("data:"):
+        return None, "Tripo does not accept base64 data URIs; pass a local file path or an https URL."
+    ftype = _image_type(src)
+    if not ftype:
+        return None, f"Unsupported image type for Tripo: '{src}' (use .png, .jpg, .jpeg, .webp, .bmp or .tiff)."
+    if src.startswith(("http://", "https://")):
+        return {"type": ftype, "url": src}, None
+    if not Path(src).is_file():
+        return None, f"Image file not found: {src}"
+    up = _http_multipart_file(f"{cfg['base_url']}/files", cfg["api_key"], src)
+    if up.get("error"):
+        return None, up["error"]
+    token = (up.get("data") or {}).get("file_token")
+    if not token:
+        return None, f"Tripo upload returned no file_token: {str(up)[:200]}"
+    return {"type": ftype, "file_token": token}, None
+
+
 def kit_ai_status() -> Dict[str, Any]:
     m = _get_provider_config("meshy")
     t = _get_provider_config("tripo")
@@ -3459,6 +3544,8 @@ def kit_ai_status() -> Dict[str, Any]:
             "enabled": m["enabled"],
             "has_api_key": m["has_api_key"],
             "model": m["model"],
+            "api": "v2",
+            "multi_view": "1-4 images, front first",
             "ready": bool(m["enabled"] and m["has_api_key"]),
         },
         "tripo": {
@@ -3466,6 +3553,8 @@ def kit_ai_status() -> Dict[str, Any]:
             "has_api_key": t["has_api_key"],
             "domain": t["domain"],
             "model": t["model"],
+            "api": "v3",
+            "multi_view": "[front, left, back, right]; front plus at least one more",
             "ready": bool(t["enabled"] and t["has_api_key"]),
         },
     }
@@ -3478,6 +3567,8 @@ def kit_generate_3d_start(
     model: Optional[str] = None,
     pose: Optional[str] = None,
     target_polycount: Optional[int] = None,
+    image_paths: Optional[List[Optional[str]]] = None,
+    texture_model: Optional[str] = None,
 ) -> Dict[str, Any]:
     cfg = _get_provider_config(provider)
     if cfg.get("error"):
@@ -3497,21 +3588,38 @@ def kit_generate_3d_start(
             "code": "API_KEY_MISSING",
         }
 
+    views = list(image_paths or [])
+    real_views = [v for v in views if v]
     p = cfg["provider"]
     if p == "meshy":
-        if image_path:
-            endpoint = f"{cfg['base_url']}/v1/image-to-3d"
-            payload: Dict[str, Any] = {
-                "image_url": _image_to_data_uri(image_path),
+        try:
+            if real_views:
+                if len(real_views) > 4:
+                    return {"error": "Meshy multi-image accepts 1 to 4 images (front first)."}
+                endpoint = f"{cfg['base_url']}/v2/multi-image-to-3d"
+                payload: Dict[str, Any] = {"image_urls": [_image_to_data_uri(v) for v in real_views]}
+                kind = "multi-image-to-3d"
+            elif image_path:
+                endpoint = f"{cfg['base_url']}/v2/image-to-3d"
+                payload = {"image_url": _image_to_data_uri(image_path)}
+                kind = "image-to-3d"
+            else:
+                kind = "text-to-3d"
+        except FileNotFoundError as exc:
+            return {"error": str(exc)}
+        if kind != "text-to-3d":
+            payload.update({
                 "ai_model": model or cfg["model"],
                 "should_remesh": True,
-            }
+                "should_texture": True,
+                "texture_model": texture_model or MESHY_DEFAULT_TEXTURE_MODEL,
+                "target_formats": ["glb"],
+            })
             if target_polycount:
                 payload["target_polycount"] = int(target_polycount)
-            kind = "image-to-3d"
         else:
             if not prompt.strip():
-                return {"error": "Either prompt or image_path is required."}
+                return {"error": "Either prompt, image_path or image_paths is required."}
             endpoint = f"{cfg['base_url']}/v2/text-to-3d"
             payload = {
                 "mode": "preview",
@@ -3522,34 +3630,49 @@ def kit_generate_3d_start(
                 payload["pose_mode"] = pose
             if target_polycount:
                 payload["target_polycount"] = int(target_polycount)
-            kind = "text-to-3d"
 
         resp = _http_json(endpoint, cfg["api_key"], payload=payload, method="POST")
         if resp.get("error"):
             return resp
-        task_id = str(resp.get("result") or resp.get("id") or "")
+        task_id = str(resp.get("id") or resp.get("result") or "")
         _AI_JOBS[task_id] = {"provider": "meshy", "kind": kind, "endpoint": endpoint}
-        return {"provider": "meshy", "kind": kind, "task_id": task_id, "status": "PENDING"}
+        return {"provider": "meshy", "kind": kind, "task_id": task_id, "status": "PENDING",
+                "views": len(real_views) if kind == "multi-image-to-3d" else None}
 
     elif p == "tripo":
-        endpoint = f"{cfg['base_url']}/task"
-        if image_path:
-            if not image_path.startswith(("http://", "https://")):
-                return {"error": "Tripo image_to_model requires an HTTPS image URL (or use Meshy for local files)."}
-            payload = {
-                "type": "image_to_model",
-                "model_version": model or cfg["model"],
-                "file": {"type": "png", "url": image_path},
-            }
+        model_id, notice = _tripo_model(model, cfg)
+        if views:
+            if len(views) > 4:
+                return {"error": "Tripo multiview takes 4 slots: [front, left, back, right]."}
+            slots_in = (views + [None] * 4)[:4]
+            if not slots_in[0]:
+                return {"error": "Tripo multiview needs the front view in slot 0."}
+            if len(real_views) < 2:
+                return {"error": "Tripo multiview needs the front view plus at least one more view."}
+            slots: List[Dict[str, Any]] = []
+            for v in slots_in:
+                if not v:
+                    slots.append({})
+                    continue
+                fobj, err = _tripo_file_object(cfg, v)
+                if err:
+                    return {"error": err}
+                slots.append(fobj)
+            endpoint = f"{cfg['base_url']}/generation/multiview-to-model"
+            payload = {"files": slots, "model": model_id}
+            kind = "multiview_to_model"
+        elif image_path:
+            fobj, err = _tripo_file_object(cfg, image_path)
+            if err:
+                return {"error": err}
+            endpoint = f"{cfg['base_url']}/generation/image-to-model"
+            payload = {"file": fobj, "model": model_id}
             kind = "image_to_model"
         else:
             if not prompt.strip():
-                return {"error": "Either prompt or image_path is required."}
-            payload = {
-                "type": "text_to_model",
-                "model_version": model or cfg["model"],
-                "prompt": prompt.strip()[:1024],
-            }
+                return {"error": "Either prompt, image_path or image_paths is required."}
+            endpoint = f"{cfg['base_url']}/generation/text-to-model"
+            payload = {"prompt": prompt.strip()[:1024], "model": model_id}
             kind = "text_to_model"
         resp = _http_json(endpoint, cfg["api_key"], payload=payload, method="POST")
         if resp.get("error"):
@@ -3557,7 +3680,11 @@ def kit_generate_3d_start(
         data = resp.get("data") or {}
         task_id = str(data.get("task_id") or "")
         _AI_JOBS[task_id] = {"provider": "tripo", "kind": kind, "endpoint": endpoint}
-        return {"provider": "tripo", "kind": kind, "task_id": task_id, "status": "PENDING"}
+        out = {"provider": "tripo", "kind": kind, "task_id": task_id, "status": "QUEUED", "model": model_id,
+               "note": "Tripo model URLs expire a few minutes after the task succeeds: import right away."}
+        if notice:
+            out["notice"] = notice
+        return out
 
     return {"error": f"Unsupported provider '{provider}'"}
 
@@ -3573,30 +3700,53 @@ def kit_generate_3d_status(provider: str = "meshy", task_id: str = "") -> Dict[s
 
     meta = _AI_JOBS.get(task_id, {})
     if cfg["provider"] == "meshy":
-        base = meta.get("endpoint") or f"{cfg['base_url']}/v2/text-to-3d"
-        resp = _http_json(f"{base}/{task_id}", cfg["api_key"], method="GET")
+        kind = meta.get("kind")
+        if kind != "text-to-3d":
+            # API v2: every task type except Text to 3D is read through /v2/tasks/{id}.
+            resp = _http_json(f"{cfg['base_url']}/v2/tasks/{task_id}", cfg["api_key"], method="GET")
+            if not resp.get("error") or kind:
+                if resp.get("error"):
+                    return resp
+                output = resp.get("output") or {}
+                urls = output.get("model_urls") or {}
+                status = str(resp.get("status", "UNKNOWN")).upper()
+                return {
+                    "provider": "meshy",
+                    "task_id": task_id,
+                    "status": status,
+                    "progress": resp.get("progress", 0),
+                    "model_url": urls.get("glb") or urls.get("fbx"),
+                    "done": status == "SUCCEEDED",
+                    "error": (resp.get("task_error") or {}).get("message") if status == "FAILED" else None,
+                }
+        resp = _http_json(f"{cfg['base_url']}/v2/text-to-3d/{task_id}", cfg["api_key"], method="GET")
         if resp.get("error"):
             return resp
         urls = resp.get("model_urls") or {}
+        status = str(resp.get("status", "UNKNOWN")).upper()
         return {
             "provider": "meshy",
             "task_id": task_id,
-            "status": resp.get("status", "UNKNOWN"),
+            "status": status,
             "progress": resp.get("progress", 0),
             "model_url": urls.get("glb") or urls.get("fbx"),
+            "done": status == "SUCCEEDED",
         }
     else:
-        resp = _http_json(f"{cfg['base_url']}/task/{task_id}", cfg["api_key"], method="GET")
+        resp = _http_json(f"{cfg['base_url']}/tasks/{task_id}", cfg["api_key"], method="GET")
         if resp.get("error"):
             return resp
         data = resp.get("data") or {}
         out = data.get("output") or {}
+        status = str(data.get("status", "UNKNOWN")).upper()
         return {
             "provider": "tripo",
             "task_id": task_id,
-            "status": str(data.get("status", "UNKNOWN")).upper(),
+            "status": status,
             "progress": data.get("progress", 0),
-            "model_url": out.get("pbr_model") or out.get("model"),
+            "model_url": out.get("model_url") or out.get("pbr_model") or out.get("model"),
+            "done": status == "SUCCESS",
+            "error": data.get("error_message") if status in ("FAILED", "CANCELLED") else None,
         }
 
 

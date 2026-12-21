@@ -1,6 +1,15 @@
 # scene_info.py - "doctor": read-only facts about the open Blender session. Run first in every session.
 import bpy, json
 
+def op_exists(path):
+    """True only if the operator is registered. hasattr(bpy.ops.<mod>, name) is always True."""
+    mod, name = path.split(".")
+    try:
+        getattr(getattr(bpy.ops, mod), name).get_rna_type()
+        return True
+    except Exception:
+        return False
+
 def tri_count(obj):
     try:
         dg = bpy.context.evaluated_depsgraph_get()
@@ -25,7 +34,8 @@ info = {
     "frame_range": [sc.frame_start, sc.frame_end],
     "render_engine": sc.render.engine,
     "render_engine_choices": [i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items],
-    "has_cell_fracture_op": hasattr(bpy.ops.object, "add_fracture_cell_objects"),
+    "has_cell_fracture_op": op_exists("object.add_fracture_cell_objects"),
+    "has_quadriflow_op": op_exists("object.quadriflow_remesh"),
     "selected": [o.name for o in bpy.context.selected_objects],
     "active": bpy.context.view_layer.objects.active.name if bpy.context.view_layer.objects.active else None,
     "collections": [c.name for c in bpy.data.collections],

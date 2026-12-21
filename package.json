@@ -1,6 +1,6 @@
 {
   "name": "blender-kit",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Standalone Blender MCP Add-on, Skill Gateway & Multi-Agent Swarm (Game Realtime & Film Catmull-Clark SubD): 21 skills, 31 MCP tools, Vision look, optional Meshy/Tripo AI extensions, and OS App-Data Session Vault.",
   "type": "module",
   "license": "MIT",
@@ -17,13 +17,13 @@
     "vfx"
   ],
   "scripts": {
-    "sync": "node scripts/sync-ops.mjs",
+    "sync": "node scripts/sync-ops.mjs && node scripts/sync-docs.mjs",
     "validate": "node scripts/validate-skills.mjs",
     "test": "python -m unittest discover -s tests -v",
     "build:addon": "python -c \"import sys; sys.path.insert(0, 'mcp/blender_kit_mcp'); from installer import build_addon_zip; print(build_addon_zip())\"",
     "install:addon": "python -c \"import sys; sys.path.insert(0, 'mcp/blender_kit_mcp'); from installer import install_addon; print(install_addon())\"",
     "bundle:chatgpt": "node scripts/bundle-chatgpt.mjs",
-    "check": "node scripts/sync-ops.mjs && node scripts/validate-skills.mjs && python -m compileall -q skills/blender-setup/templates/scripts mcp/blender_kit_mcp && python -m unittest discover -s tests",
+    "check": "node scripts/sync-ops.mjs && node scripts/sync-docs.mjs && node scripts/validate-skills.mjs && python -m compileall -q skills/blender-setup/templates/scripts mcp/blender_kit_mcp && python -m unittest discover -s tests",
     "figures": "python tools/make_figures.py"
   },
   "files": [

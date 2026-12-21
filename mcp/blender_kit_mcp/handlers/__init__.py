@@ -1,5 +1,5 @@
 """
-Unified Handler Registry for blender-kit v4.0.
+Unified Handler Registry for blender-kit v4.1.
 Exports NATIVE_HANDLER_MAP (all 28 kit_* RPC command handlers: 20 creation/rig/audit/export
 + 4 vision/introspection + 4 optional Meshy/Tripo AI extensions) and legacy aliases.
 """

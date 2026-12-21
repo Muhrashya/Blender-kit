@@ -11,7 +11,7 @@ Low-poly mesh that passed blender-topology (audit_mesh pass). HP object for real
 Role | texture size (config.md) | UV mode (`auto_seams` | `conformal` | `smart_project` | `cube_project` | `cylinder_project` | `sphere_project` | `zero_bleed_facet_atlas`) | HP name if baking.
 
 ## Steps
-1. DECISION CHECK: if `state.md` has not locked the UV/texture strategy (`Q1: UV Mode — Zero-Bleed Per-Facet Palette Atlas vs Auto-Seam Angle/Conformal Unwrap vs Box/Cylinder/Sphere Projection`, `Q2: Texture Resolution & Map Slots`), present `Q1..Q2` with `(Recommended)` first.
+1. DECISIONS: if `state.md` has not locked the UV/texture strategy (`Q1: UV Mode — Zero-Bleed Per-Facet Palette Atlas vs Auto-Seam Angle/Conformal Unwrap vs Box/Cylinder/Sphere Projection`, `Q2: Texture Resolution & Map Slots`), decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
 2. PATH by style (`style.md`): palette / low-poly (`voxel`, `lowpoly`) -> section A of `references/uv-rules.md` or `method="zero_bleed_facet_atlas"`; baked / PBR (`stylized`, `realistic`) -> section B of `references/uv-rules.md`.
 3. NATIVE SEAMS, UNWRAP, TEXEL DENSITY & PACK (`uv_unwrap_and_pack`):
    - Call MCP tool `uv_unwrap_and_pack` (script mode: `kit_uv_unwrap` in `docs/blender/scripts/blender_kit_ops.py`) with:

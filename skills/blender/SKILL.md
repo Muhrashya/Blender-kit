@@ -6,7 +6,7 @@ description: Use for ANY Blender or 3D asset request (game_realtime or film_cine
 
 ## Requires
 - Works in **both modes**:
-  1. **MCP Mode (Automatic Gateway, no `/blender` needed):** `blender-kit-mcp` v4.0 enforces `skill_gateway(prompt=...)` automatically before Blender mutations and initializes the OS App-Data Session Vault (`session_manage(action="init")`).
+  1. **MCP Mode (Automatic Gateway, no `/blender` needed):** `blender-kit-mcp` v4.1 enforces `skill_gateway(prompt=...)` automatically before Blender mutations and initializes the OS App-Data Session Vault (`session_manage(action="init")`).
   2. **No-MCP / Offline Script Mode (`/blender ...`):** works standalone without any MCP server by reading `skills/*/SKILL.md` directly and emitting self-contained stage scripts using `docs/blender/scripts/blender_kit_ops.py` (ground-rules.md section 7).
 
 ## Inputs
@@ -16,10 +16,11 @@ Modes: `prop char hands env match rig anim fx cam retopo fix optimize export aud
 ## Steps
 1. PRE-FLIGHT once per session: call `session_manage(action="init")` (or read `docs/blender/config.md`, `docs/blender/ground-rules.md`, `docs/blender/assets.md` from the resolved Session Vault). Run `docs/blender/scripts/scene_info.py`. Quote Blender version.
 2. RIGOR & TARGET: read `rigor`, `ask_mode`, `target_mode`, and `swarm_mode` from `config.md` and follow ground-rules.md section 10.
-2b. CLASSIFY every user message with `references/intents.md` BEFORE acting. Output one line: `INTENT: <intent> -> <skill>`.
-2c. DECISION INTERVIEW (Matt Pocock Q1, Q2, Q3 style): before executing any stage with open design branches, read `references/decision-interview.md` and present a numbered `Q1, Q2, Q3` Decision List with `(Recommended)` first. Lock answers into `state.md` `Decisions` with `[USER]`.
+2b. CLASSIFY every user message with `references/intents.md` BEFORE acting (MCP: `skill_gateway(prompt=..., has_reference=<image attached?>)` does it). Output one line: `INTENT: <intent> -> <skill>`. A create request is decided by its head ("make a car ..." -> blender-model); detail words after it (tri budget, engine, topology, material, rig, smoke) are constraints for brief.md, never a stage switch.
+2c. DECISIONS: follow `ask_mode` in config.md (default `when_needed`, `references/decision-interview.md`). Take the `(Recommended)` option, label it [ASSUMED] and say it in one line, unless a choice changes the result and nothing gives a safe default; then ask ONE question, after the first screenshots. Lock answers into `state.md` `Decisions` with `[USER]`.
 3. SAME TOPIC as current stage: continue. DIFFERENT TOPIC: push current stage to `paused` in `state.md`, load the matching skill, answer, then print `BACK TO: <stage>`.
-4. NEW ASSET: print the matching card of `docs/blender/reference/build-guide.md` as at most 5 short plan lines (diagram: `docs/blender/reference/figures/pipeline.png`), then write `brief.md` from `docs/blender/templates/brief.md` and `state.md` from `docs/blender/templates/state.md` inside the resolved Session Vault (`<session_dir>/assets/<asset>/`), with the chain from `references/routes.md`.
+4. NEW ASSET: print the matching card of `docs/blender/reference/build-guide.md` as at most 5 short plan lines (diagram: `docs/blender/reference/figures/pipeline.png`), then write `brief.md` from `docs/blender/templates/brief.md` (with the constraints from 2b) and `state.md` from `docs/blender/templates/state.md` inside the resolved Session Vault (`<session_dir>/assets/<asset>/`), with the chain from `references/routes.md`.
+4b. FAST START: in the same turn, build a first blockout (blender-ref measures the reference first when there is one) and show `look` screenshots before any question.
 5. RUN STAGE OR 5-ROLE SWARM (`references/swarm-protocol.md`):
    - **Single-Agent Mode:** load the active stage skill, execute context-free native MCP tools (`blender-kit-mcp` / `docs/blender/scripts/blender_kit_ops.py`), inspect via `look`, and run `audit_run_isolated` (`docs/blender/scripts/audit_visual_match.py`).
    - **Swarm Mode (`swarm=swarm` or multi-part asset):** execute Phase 1 (acquire datablock leases via `session_manage` and run Modeler, Material Maker, and Rigger/Animator in parallel on `SM_*`, `MAT_*`, `ARM_*`) followed by Phase 2 (reset leases, assemble/bind via `mesh_transform_and_assemble`, `mesh_compile_target`, `rig_build_armature`, and verify via the read-only Isolated Auditor).
@@ -43,7 +44,7 @@ NEXT: <skill or Q1..Qn decision list>
 |---|---|
 | No fluff | No greeting, praise, recap or explanation of what you are about to do. Report format only |
 | Zero workspace pollution | Unless `./docs/blender/config.md` sets `session_storage: workspace`, keep all checkpoints, audits, and state inside the OS App-Data Session Vault |
-| Decision list first | Before any stage with open design branches, ask `Q1, Q2, Q3` per `references/decision-interview.md` with `(Recommended)` first |
+| Show, then ask | New asset: blockout and screenshots in the first reply; at most one question, only when no safe default exists (`references/decision-interview.md`) |
 | Context-free native MCP | Use native MCP handlers (`blender_kit_ops.py` / `blender-kit-mcp`) with explicit object/datablock names; never rely on `bpy.context.selected_objects` |
 | Visual & isolated audit | Every visual stage must inspect via `look` and run `audit_run_isolated` (`docs/blender/scripts/audit_visual_match.py`) |
 | Evidence | Every number in a report is [MEASURED] from an audit of this session |

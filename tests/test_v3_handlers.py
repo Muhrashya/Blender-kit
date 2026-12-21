@@ -1,5 +1,5 @@
 """
-Unit & Integration Test Suite for blender-kit v4.0:
+Unit & Integration Test Suite for blender-kit v4.1:
 - All 28 native handlers & 31 FastMCP tools (exact parameter parity)
 - Server-side Skill Gateway (21 skills, EN/ID intent routing, strict gating, stage_token)
 - Tokenized 5-role swarm leases (anti-spoofing, escalation block, prefix conflict guard, Swarm Board)
@@ -107,7 +107,10 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
         # Intent classification (English & Indonesian)
         self.assertEqual(skill_gateway.classify_intent("unwrap UV seams and bake normal map")["skill"], "blender-uv-bake")
         self.assertEqual(skill_gateway.classify_intent("rapikan topologi mesh ngon")["skill"], "blender-topology-fix")
-        self.assertEqual(skill_gateway.classify_intent("build a subd katana with holding loops")["skill"], "blender-topology")
+        # A creation request is decided by its head; "subd ... holding loops" are constraints (v4.1).
+        katana = skill_gateway.classify_intent("build a subd katana with holding loops")
+        self.assertEqual(katana["skill"], "blender-model")
+        self.assertIn("topology rules", [a["intent"] for a in katana["also_mentioned"]])
         self.assertEqual(skill_gateway.classify_intent("rig character with IK bones")["skill"], "blender-rig")
 
         # Strict mode blocks mutating tools before skill_gateway is entered
@@ -236,7 +239,7 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
 
             self.assertEqual(r_info["status"], "success")
             self.assertEqual(r_info["result"]["protocol_version"], addon.PROTOCOL_VERSION)
-            self.assertEqual(r_info["result"]["gateway_mode"], "strict")
+            self.assertEqual(r_info["result"]["gateway_mode"], "balanced")
             self.assertEqual(r_info["result"]["handler_count"], 28)
             self.assertEqual(r_ai["status"], "success")
             self.assertFalse(r_ai["result"]["meshy"]["enabled"])

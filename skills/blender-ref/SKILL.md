@@ -16,7 +16,7 @@ Image file(s). Optional: real size, style, which side is front, creation pipelin
 3. Copy `docs/blender/templates/ref-analysis.md` to `blender-out/<asset>/ref-analysis.md` and fill it using `references/analysis-guide.md`.
 4. Section 7 (hidden or unclear): list EVERY side or part you cannot see, choose the simplest plausible shape, label it [ASSUMED]. Mark it critical only if a wrong guess changes silhouette or function.
 5. Classify the object (prop / hard-surface / character / creature / environment / vehicle / effect) and set the next stage: character with hands -> blender-hands runs inside the char chain; effect -> blender-vfx.
-6. DECISION LIST (`Q1..Q3`): present the stage decision list before `blender-model`:
+6. DECISIONS (`Q1..Q3`): record each with its `(Recommended)` answer as [ASSUMED] in `state.md` and go on to `blender-model`; ask only per `ask_mode` (default `when_needed`: at most one question, after the first blockout):
    - `Q1: Creation Method` — `(Recommended) Hybrid Procedural BMesh + Zero-Bleed Facet Atlas` vs `AI Image-to-3D (generate_3d) + Surgical Shell/Topology Cleanup` vs `Pure Blockout Primitives`.
    - `Q2: Target Real-World Size` — recommended height/length in meters.
    - `Q3: Critical Hidden Parts / Gleam or Animation Needs` — confirm any critical assumption from Section 7.
@@ -28,7 +28,7 @@ Image file(s). Optional: real size, style, which side is front, creation pipelin
 | Numbers | Proportions are ratios to total height = 1.0; pixel measures come from measure_ref.py or are labeled [ESTIMATED] |
 | Colors | Hex/RGB quantiles from measure_ref.py are [MEASURED]; other colors are [ESTIMATED] |
 | No style drift | If the image breaks the active style file, say so in section 8; do not silently switch style |
-| Decision list | Ask `Q1..Q3` with `(Recommended)` defaults before starting `blender-model` |
+| Decisions | `Q1..Q3` recorded with `(Recommended)` defaults; a question only per `ask_mode`, never before the first blockout |
 
 ## Done when
 ref-analysis.md has no empty section; section 9 verdict = yes; every hidden item has a label; `Q1..Q3` creation decisions recorded in `state.md`.

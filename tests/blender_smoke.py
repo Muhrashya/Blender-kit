@@ -59,6 +59,32 @@ for act in ["add_holding_loops", "set_crease", "set_bevel_weight", "setup_subsur
     run(f"subd {act}", "kit_subd_and_loops", obj_name="SM_Sub", action=act)
 run("subd grid_fill", "kit_subd_and_loops", obj_name="SM_cylinder", action="grid_fill", selector="boundary")
 
+# v4.1: default holding loops are a percent of the adjacent edge, so a 10 cm and a 4.6 m cube match
+import bmesh as _bmesh
+
+def _cube(name, size):
+    me = bpy.data.meshes.new(name); bm = _bmesh.new()
+    _bmesh.ops.create_cube(bm, size=size); bm.to_mesh(me); bm.free()
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, me))
+
+def _loop_gap_pct(name, size):
+    xs = sorted({round(v.co.x / size, 5) for v in bpy.data.objects[name].data.vertices})
+    return round((xs[1] - xs[0]) * 100, 2)
+
+for _size, _name in [(0.1, "SM_LoopSmall"), (4.6, "SM_LoopLarge")]:
+    _cube(_name, _size)
+    run(f"holding loops relative ({_size} m)", "kit_subd_and_loops", obj_name=_name, action="add_holding_loops",
+        check=lambda r, n=_name, sz=_size: r.get("holding_loop_offset", {}).get("mode") == "percent_of_adjacent_edge"
+        and _loop_gap_pct(n, sz) == 8.0)
+_cube("SM_LoopMetres", 1.0)
+run("holding loops explicit metres", "kit_subd_and_loops", obj_name="SM_LoopMetres", action="add_holding_loops",
+    offset=0.05, check=lambda r: r.get("holding_loop_offset", {}).get("mode") == "metres"
+    and _loop_gap_pct("SM_LoopMetres", 1.0) == 5.0)
+_bad = H["kit_bmesh_edit"](obj_name="SM_LoopMetres", operation="bevel", offset_type="BOGUS")
+_ok = isinstance(_bad, dict) and "offset_type" in str(_bad.get("error", ""))
+results.append(("bmesh bevel rejects bad offset_type", _ok, "" if _ok else _bad))
+print(("PASS " if _ok else "FAIL ") + "bmesh bevel rejects bad offset_type")
+
 # Modifiers
 run("modifier add BEVEL", "kit_modifier", obj_name="SM_sphere", action="add", mod_type="BEVEL")
 run("modifier apply BEVEL", "kit_modifier", obj_name="SM_sphere", action="apply", mod_type="BEVEL",

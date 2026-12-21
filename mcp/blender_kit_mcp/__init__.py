@@ -38,11 +38,13 @@ except ImportError:
     import skill_gateway as _skill_gateway
 
 _SERVER_INSTRUCTIONS = (
-    "Blender-Kit v4.0 Skill Gateway is active. For ANY Blender 3D task (even without typing /blender): "
-    "1) Call skill_gateway(prompt=<user request>) BEFORE any mutating Blender tool to classify intent, "
-    "load the exact SKILL.md rules & Q1..Qn decision checklist, and acquire a stage_token. "
-    "2) Follow the loaded skill's Hard rules, inspect visually with look(), and run audit_run_isolated() "
-    "before export_asset(). 3) Never enable Meshy/Tripo extensions unless the user explicitly asks."
+    "Blender-Kit v4.1 Skill Gateway is active. For ANY Blender 3D task (even without typing /blender): "
+    "1) Call skill_gateway(prompt=<user request>, has_reference=<true when the user attached or linked an image>) "
+    "BEFORE any mutating Blender tool. It classifies the request, loads the SKILL.md rules and returns a stage_token, "
+    "plus `constraints` and `also_mentioned`: record those in brief.md; they never switch the stage. "
+    "2) For a new asset, show a blockout with look() in your first reply and ask at most one question after it. "
+    "3) Follow the loaded skill's Hard rules and run audit_run_isolated() before export_asset(). "
+    "4) Never enable Meshy/Tripo extensions unless the user explicitly asks."
 )
 
 mcp = FastMCP("blender-kit-mcp", instructions=_SERVER_INSTRUCTIONS)
@@ -122,10 +124,13 @@ def skill_gateway(
     gateway_mode: Optional[str] = None,
     result: str = "PASS",
     notes: str = "",
+    has_reference: bool = False,
 ) -> Dict[str, Any]:
     """
-    Skill Gateway entry point: call BEFORE mutating Blender to classify user intent via intents.md,
-    load the matching SKILL.md rules & Q1..Qn checklist, and acquire a stage_token.
+    Skill Gateway entry point: call BEFORE mutating Blender to classify the request with intents.md,
+    load the matching SKILL.md rules and acquire a stage_token. Set has_reference=True when the user
+    attached or linked a reference image (a modeling request then starts with blender-ref).
+    Returns constraints (tri budget, engine, style) and also_mentioned intents for brief.md.
     Actions: 'enter' (default), 'complete', 'status', 'set_mode'.
     """
     act = (action or "enter").lower()
@@ -141,6 +146,7 @@ def skill_gateway(
         target_mode=target_mode,
         swarm_mode=swarm_mode,
         gateway_mode=gateway_mode,
+        has_reference=has_reference,
     )
 
 
@@ -278,11 +284,14 @@ def mesh_bmesh_edit(
     lathe_profile_pts: Optional[List[List[float]]] = None,
     lathe_steps: int = 16,
     lathe_angle_deg: float = 360.0,
+    offset_type: str = "OFFSET",
     agent_role: str = "orchestrator",
 ) -> Dict[str, Any]:
     """
     Run native context-free BMesh modeling operations on any mesh:
     'bevel', 'extrude', 'inset', 'subdivide_edges', 'bisect', 'taper_twist', 'spin_lathe', 'symmetrize'.
+    Bevel offset_type: 'OFFSET' (metres, default), 'WIDTH', 'DEPTH', 'ABSOLUTE', or 'PERCENT'
+    (offset = percent of each adjacent edge, so the result does not depend on object size).
     """
     return _call_native(
         "kit_bmesh_edit",
@@ -310,6 +319,7 @@ def mesh_bmesh_edit(
             "lathe_profile_pts": lathe_profile_pts,
             "lathe_steps": lathe_steps,
             "lathe_angle_deg": lathe_angle_deg,
+            "offset_type": offset_type,
             "agent_role": agent_role,
         },
     )
@@ -321,18 +331,21 @@ def mesh_subd_and_loops(
     action: str = "add_holding_loops",
     selector: str = "sharp",
     edge_indices: Optional[List[int]] = None,
-    offset: float = 0.02,
+    offset: Optional[float] = None,
     crease_value: float = 1.0,
     bevel_weight: float = 1.0,
     subd_levels: int = 2,
     render_levels: int = 3,
     angle_deg: float = 30.0,
+    offset_percent: float = 8.0,
     agent_role: str = "orchestrator",
 ) -> Dict[str, Any]:
     """
     Author Subdivision Surface control cages in pure BMesh:
     Actions: 'add_holding_loops' (2-seg profile-1.0 support loops), 'set_crease',
     'set_bevel_weight', 'bridge_loops', 'grid_fill', 'setup_subsurf'.
+    Holding loops sit offset_percent of each adjacent edge from the sharp edge (scale-independent);
+    pass offset (metres) only to force one absolute distance.
     """
     return _call_native(
         "kit_subd_and_loops",
@@ -347,6 +360,7 @@ def mesh_subd_and_loops(
             "subd_levels": subd_levels,
             "render_levels": render_levels,
             "angle_deg": angle_deg,
+            "offset_percent": offset_percent,
             "agent_role": agent_role,
         },
     )
@@ -876,10 +890,18 @@ def generate_3d_start(
     model: Optional[str] = None,
     pose: Optional[str] = None,
     target_polycount: Optional[int] = None,
+    image_paths: Optional[List[Optional[str]]] = None,
+    texture_model: Optional[str] = None,
     agent_role: str = "orchestrator",
     stage_token: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Start an optional Meshy AI or Tripo AI text-to-3D or image-to-3D generation job (requires explicit opt-in + API key)."""
+    """
+    Start an optional Meshy AI or Tripo AI generation job (requires explicit opt-in + API key):
+    text-to-3D (prompt), image-to-3D (image_path) or multi-view (image_paths).
+    Multi-view gives the closest match to a reference object. Meshy: 1-4 images, front first.
+    Tripo: [front, left, back, right]; use null for a missing view, front plus at least one more.
+    Local files are uploaded (Tripo) or sent as data URIs (Meshy).
+    """
     return _call_native(
         "kit_generate_3d_start",
         {
@@ -889,6 +911,8 @@ def generate_3d_start(
             "model": model,
             "pose": pose,
             "target_polycount": target_polycount,
+            "image_paths": image_paths,
+            "texture_model": texture_model,
             "agent_role": agent_role,
         },
         tool_name="generate_3d_start",

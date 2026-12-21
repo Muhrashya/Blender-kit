@@ -32,9 +32,19 @@ If you need one of these: verify it (section 3) or label it [UNVERIFIED] and tak
 | Operator parameters | `print([p.identifier for p in bpy.ops.export_scene.fbx.get_rna_type().properties])` |
 | Enum values | `print([i.identifier for i in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items])` |
 | Node socket names | `print([i.name for i in bsdf.inputs])` |
-| Add-on present | `print('NAME' in bpy.context.preferences.addons.keys())` or `hasattr(bpy.ops.object, 'OPERATOR')` |
+| Add-on or operator present | add-on: `'NAME' in bpy.context.preferences.addons.keys()`; operator: `op_exists('object.quadriflow_remesh')` (below). Never `hasattr(bpy.ops.<module>, name)`: it is always True in Blender 4 and 5 |
 | MCP tools | read the tool list you were given; map tools by purpose, not by remembered name |
 | File written | `os.path.getsize(path) > 0` |
+
+```python
+def op_exists(path):            # e.g. 'object.add_fracture_cell_objects'
+    mod, name = path.split('.')
+    try:
+        getattr(getattr(bpy.ops, mod), name).get_rna_type()
+        return True
+    except Exception:
+        return False
+```
 If a check fails: report it. Do not retry with a guess.
 
 ## 4. Measure, do not eyeball
@@ -43,11 +53,12 @@ Visual claims need a screenshot file name.
 
 ## 5. Stage protocol
 1. Name the stage you are in.
-2. Do only that stage.
+2. Finish that stage before starting the next. With `rigor` balanced or flex, a stage that PASSES may hand over to the next stage in the same turn (section 10); strict runs one stage per turn.
 3. Run the stage audit.
 4. Report numbers + screenshot names + pass/fail.
 5. On fail: stop, fix, re-audit. Never continue past a failed audit.
 6. Never write "done", "ready" or "exported" without an audit pass; for export also a file-exists check.
+7. Show before you ask: for a new asset, the first reply contains a blockout and `look` screenshots. Ask at most one question, after the pictures.
 
 ## 6. Safety
 - First code execution of a session: ask the user to save the .blend, or save a copy yourself with `bpy.ops.wm.save_as_mainfile(filepath=..., copy=True)` (templates/scripts/checkpoint.py).
@@ -62,14 +73,14 @@ If no tool can run Python in Blender: SCRIPT MODE. Write one self-contained scri
 At the end of every stage reply print `Open assumptions:` and list every [UNVERIFIED], [ASSUMED], [RECALLED], [START] item you relied on. Empty list = `none`.
 
 ## 9. Asking
-Ask at most 3 questions, only for facts you cannot verify and that change the result. Otherwise choose the safest default, label it, continue.
+Ask only for facts you cannot verify and that change the result: at most 1 question with `rigor` balanced or flex, at most 3 with strict. Otherwise choose the (Recommended) default, label it [ASSUMED], say it in one line, continue.
 
 ## 10. Rigor and waivers (so the workflow adapts instead of blocking)
 `rigor` in config.md (override per request with `rigor=`):
 | Rigor | Behavior |
 |---|---|
 | strict | one stage per turn; every gate mandatory; only Minor findings can be waived |
-| balanced (default) | consecutive PASS stages may run in one turn for low-risk assets (prop, env, fx, cam); gates stay mandatory; Major and Minor findings can be waived with a reason; at most 1 question |
+| balanced (default) | consecutive PASS stages may run in one turn, until the first FAIL; gates stay mandatory; Major and Minor findings can be waived with a reason; at most 1 question, asked after the first screenshots |
 | flex | the user may waive any gate except the never-waive list; at creative decisions offer options (A/B/C); chain stages until the first FAIL; one combined report per batch |
 Skip rules (routes.md section 5) apply in every mode; each skip is a Decision labeled [ASSUMED] and the user can reverse it.
 Waiver: when the user says "waive", "skip this check", "ignore", "lewati" or "abaikan", record in state.md `waivers` (check, reason, date), mark that gate WAIVED (not PASS), continue. QA lists waived gates as accepted risk in the verdict.

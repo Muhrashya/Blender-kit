@@ -13,5 +13,13 @@ Copy `skills/blender-setup/templates/engines/_template.md`; fill with [DOC]/[REC
 ## Add a style
 Copy a file in `templates/styles/`; keep the same table layout.
 
+## Generated files
+- `docs/blender/` is this repo's sample project (engine roblox, style lowpoly, platform pc). `npm run sync` regenerates everything in it except `assets.md` from `skills/blender-setup/templates/`, so edit the templates, never `docs/blender/`.
+- The `AGENTS.md` block is copied from `templates/agents-block.md` by the same command.
+- `skills/blender-setup/templates/scripts/blender_kit_ops.py` is bundled from `mcp/blender_kit_mcp/handlers/`.
+
+## Release
+Bump the version in `package.json`, `.claude-plugin/plugin.json`, `mcp/blender_kit_mcp/pyproject.toml`, the `installer.py` manifest, `addon.py` (`bl_info` and `get_addon_info`) and the user agent in `handlers/ai_extensions.py`, then add a `## <version>` entry to `CHANGELOG.md`. `npm run validate` fails until all of them match.
+
 ## Rules for content
 No invented numbers. Every number is computed, quoted from a source, or labeled [START]/[RECALLED]. No third-party images or copyrighted text.

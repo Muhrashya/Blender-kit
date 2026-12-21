@@ -11,7 +11,7 @@ Rigged asset with state.md rig = PASS. engine.md Animation rows (fps, clip sourc
 Clips: name, type (loop / one-shot), motion recipe (`overlapping_wave` | `floating_idle` | `attack_anticipation` | `locomotion`), duration or frame count, root motion yes/no.
 
 ## Steps
-1. DECISION CHECK: present `Q1..Q3` with `(Recommended)` defaults (`Q1: Motion Recipe — Pro Overlapping Wave / Floating Idle / Attack Anticipation`, `Q2: Frame Count & FPS`, `Q3: Combine with Gleam Sweep Pulse?`).
+1. DECISIONS (`Q1: Motion Recipe — Pro Overlapping Wave / Floating Idle / Attack Anticipation`, `Q2: Frame Count & FPS`, `Q3: Combine with Gleam Sweep Pulse?`): decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
 2. FPS: set scene fps from engine.md (UNVERIFIED -> ask in `Q2`; label [USER]). Never key at one fps and export at another.
 3. CLIP LIST: write the table into state.md Decisions (name, frames, loop, root motion, recipe).
 4. PRO MOTION GENERATION: read `references/pro-motion-recipes.md`, `references/cycles.md`, `references/combat.md`, `references/props.md`:
