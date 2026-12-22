@@ -1,44 +1,39 @@
-# FX spec: <FX_Name>
+# FX sheet: <FX_Name>
 
-Written by blender-vfx. This file is the contract between Blender and the game engine.
-Blender cannot export its particles, simulations or geometry nodes. The engine rebuilds the effect from the assets + this recipe.
+Written by blender-vfx for an effect with more than two layers or one that leaves Blender. It keeps the plan, the timing and the files together.
 
-type: mesh | flipbook | trail | texture | chunks | baked
+plays_in: this film or picture | video or 2D game (sheet) | a 3D program (files)
 fx_theme: <a theme row of docs/blender/reference/vfx-themes.md>
-trigger: loop | one-shot | on-hit
-duration_s:                      fps:
-theme:                           palette: #hex, #hex
-blend: additive | alpha | cutout | multiply
-engine_profile:                  platform: pc | mobile
-camera_distance: close | mid | far
+starts: at frame <n> | on a hit | loops
+duration_s:                      fps:                      size_m:
+palette: #hex, #hex              brightest_frame:
+camera_distance: close | mid | far        background: dark | light | both
 
-## Layers (back to front; t = fraction of lifetime)
-| Layer | Kind (M mesh / F flipbook / T texture / C chunks) | t start | t end | Asset | Blend |
+## Layers (back to front; t = share of the lifetime, 0-1)
+| Layer | Kind (mesh, sheet, texture, pieces, volume, particles, lamp) | t start | t end | Made with (tool call or skill) | Blend |
 |---|---|---|---|---|---|
 
-## Assets
-| File | Kind | Spec (size / tris / UV convention) | Audit result |
+## In a Blender film or picture
+Everything is allowed: volumes, physics, particles, lamps, glow in the compositor.
+- lamp that lights the surroundings (frames, colour, watts):
+- shake or push on things nearby (frames):
+- glow or grade:
+
+## Only when it leaves Blender: files
+| File | Kind | Spec (cell size, columns x rows, frames / tris / UV) | Audit result |
 |---|---|---|---|
-
-## Engine recipe
-Fill with values the engine exposes. Anything not confirmed in engine.md is written UNVERIFIED.
-- spawn (burst count / rate / lifetime):
+Volumes, particles, geometry nodes and live materials stay behind: bake them to a sheet, meshes, keys or textures first.
+The other program plays it from these values; what engine.md does not confirm is written UNVERIFIED.
 - size over life (t -> scale):
-- alpha over life (t -> alpha):
-- color over life (t -> hex):
-- material (unlit/lit, texture slots, UV scroll speed, dissolve threshold):
-- flipbook (grid CxR, frames, play rate = frames / lifetime):
-- facing: billboard | none | velocity
-- sorting / layer:
+- opacity over life (t -> alpha):
+- colour over life (t -> hex):
+- blend (additive, alpha, cutout, multiply), facing (to the camera, flat, along the movement), order:
+- play rate of the sheet = frames / lifetime:
+- budget (real-time only): tris, texture KB, how many at once:
 
-## Budgets
-tris: / texture KB: / max simultaneous instances: / estimated overdraw (stacked transparent screen area):
-
-## Theme audit (flipbooks)
-audit_fx_style: peak_ratio= | end_energy_ratio= | soft_alpha_ratio= | colors= | pass=
-
-## Readability test
-dark background: pass/fail (screenshot) | light background: pass/fail (screenshot) | gameplay distance: pass/fail
+## Checks
+audit_fx_style (sheets): peak_ratio= | end_energy_ratio= | soft_alpha_ratio= | colors= | pass=
+seen on dark: pass/fail (picture) | on light: pass/fail (picture) | at the real distance: pass/fail (picture)
 
 ## Open assumptions
 -

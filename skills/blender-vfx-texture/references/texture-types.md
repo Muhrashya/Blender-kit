@@ -13,8 +13,10 @@ Contents: 1 recipes | 2 channel packing | 3 tiling check
 | Swirl | noise with polar distortion | 256 | no |
 | Noise | Perlin/Voronoi noise, mid-gray mean | 128-256 | yes |
 | Crack mask | Voronoi edges | 256 | optional |
-| Dissolve noise | noise with full 0-1 spread (engine thresholds it) | 128-256 | yes |
+| Dissolve noise | noise with full 0-1 spread (a moving threshold eats the shape away) | 128-256 | yes |
 | Trail strip | gradient along U, soft edges along V | 256x32 | along U |
+| Halftone dots | round dots on a 45 degree grid, size from brightness | 256, nearest | yes |
+| Speed lines | thin wedges to the centre, hard edges | 512 | no |
 
 ## 2. Channel packing
 Only when engine.md names the channel order. Example plan: R = mask A, G = mask B, B = noise, A = unused. If order is UNVERIFIED keep separate grayscale files.

@@ -5,7 +5,7 @@ source: <official docs URL(s)>
 verified: <YYYY-MM-DD, or never>
 status: SEED | VERIFIED
 ---
-# Engine profile: <name>
+# Export profile: <name of the program that opens the files>
 
 RULES FOR WHOEVER FILLS THIS FILE (the AI or the user)
 1. Every value gets a label: [DOC] (copied from the source URL above, with the page named), [RECALLED] (from memory, not confirmed), [USER], or UNVERIFIED.
@@ -93,7 +93,7 @@ RULES FOR WHOEVER FILLS THIS FILE (the AI or the user)
 | Item | Value | Label |
 |---|---|---|
 | Camera animation import | | |
-| In-engine cinematic tool | | |
+| Cinematic tool in that program | | |
 | FOV convention (vertical or horizontal) | | |
 | Sensor / physical camera | | |
 | Depth of field | | |

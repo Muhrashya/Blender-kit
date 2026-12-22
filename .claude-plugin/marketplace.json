@@ -1,15 +1,19 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "blender-kit",
-  "description": "Blender skills pack: assets, topology, rig, animation, VFX.",
-  "owner": { "name": "blender-kit contributors" },
+  "description": "Blender skills pack: any object, scene, character, effect or film in any theme.",
+  "owner": {
+    "name": "blender-kit contributors"
+  },
   "plugins": [
     {
       "name": "blender-kit",
       "source": "./",
-      "description": "22 skills for any object in any theme (realistic, stylized, low poly, voxel, cartoon, anime, comic, 8-bit pixel): /blender router with state and intent switching, setup, diagnose, ref analysis, modeling (primitives, bmesh, modifier recipes), sculpting, topology, topology-fix, retopo, hands, UV/bake, material and theme looks, rig, animate (rigs and any object), cinematic camera, VFX in every theme (router, mesh, flipbook, texture, sim), QA, export.",
+      "description": "28 skills for any object, scene or film in any theme (realistic, stylized, low poly, voxel, cartoon, anime, comic, 8-bit pixel or your own): /blender router, setup, diagnose, picture matching, modeling, sculpting, topology, retopo, hands, UV and baking, surfaces and theme looks, rigs, animation and acting, hair, faces, physics and weather, scenes, light, cameras, film (storyboard to MP4), renders and sprite sheets, effects, QA and export.",
       "category": "creative",
-      "author": { "name": "blender-kit contributors" }
+      "author": {
+        "name": "blender-kit contributors"
+      }
     }
   ]
 }

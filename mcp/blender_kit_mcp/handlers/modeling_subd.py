@@ -14,6 +14,28 @@ except ImportError:
     bmesh = None
     Vector = Matrix = Euler = None
 
+try:
+    from .session_store import TARGET_MODES, unknown_word
+except ImportError:
+    from session_store import TARGET_MODES, unknown_word
+
+_SHAPES = ("box", "cylinder", "cone", "pyramid", "sphere", "icosphere", "capsule", "torus", "blade_foil", "arch",
+           "crystal_shard", "starburst_glint", "fang", "spike", "figure")
+_BM_OPS = {"bevel": "EDGES", "extrude": "FACES", "inset": "FACES", "subdivide_edges": "EDGES", "bisect": None,
+           "taper_twist": None, "spin_lathe": None, "symmetrize": None}  # what the selector picks
+_FACE_SELECTORS = ("all", "top", "bottom", "front", "back", "left", "right")
+_EDGE_SELECTORS = ("all", "sharp", "boundary", "top", "bottom", "vertical", "horizontal")
+_SUBD_ACTIONS = ("add_holding_loops", "set_crease", "set_bevel_weight", "bridge_loops", "grid_fill", "setup_subsurf")
+_ORIGINS = ("BOTTOM_CENTER", "GEOMETRY_CENTER", "WORLD_ORIGIN")
+
+
+def _world_box(obj) -> Dict[str, Any]:
+    """Lowest and highest corner of an object in the world, modifiers included."""
+    bpy.context.view_layer.update()
+    ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    pts = [ev.matrix_world @ Vector(c) for c in ev.bound_box]
+    return {"min": [round(min(p[i] for p in pts), 4) for i in range(3)], "max": [round(max(p[i] for p in pts), 4) for i in range(3)]}
+
 
 def _get_or_create_collection(collection_name: Optional[str] = None):
     if bpy is None:
@@ -49,6 +71,9 @@ def _select_elements_by_rule(bm, elem_type="FACES", selector="all", indices=None
 
     elif elem_type == "EDGES":
         bm.edges.ensure_lookup_table()
+        heights = [v.co.z for v in bm.verts] or [0.0]
+        z_min, z_max = min(heights), max(heights)
+        near = max(1e-7, 0.02 * (z_max - z_min))  # a share of the height: 5 cm once covered a whole mug
         if indices:
             return [bm.edges[i] for i in indices if 0 <= i < len(bm.edges)]
         if selector == "all":
@@ -59,18 +84,53 @@ def _select_elements_by_rule(bm, elem_type="FACES", selector="all", indices=None
         if selector == "boundary":
             return [e for e in bm.edges if e.is_boundary]
         if selector == "top":
-            zs = [v.co.z for v in bm.verts]
-            z_max = max(zs) if zs else 0.0
-            return [e for e in bm.edges if all(abs(v.co.z - z_max) < 0.05 for v in e.verts)]
+            return [e for e in bm.edges if all(abs(v.co.z - z_max) <= near for v in e.verts)]
         if selector == "bottom":
-            zs = [v.co.z for v in bm.verts]
-            z_min = min(zs) if zs else 0.0
-            return [e for e in bm.edges if all(abs(v.co.z - z_min) < 0.05 for v in e.verts)]
+            return [e for e in bm.edges if all(abs(v.co.z - z_min) <= near for v in e.verts)]
         if selector == "vertical":
             return [e for e in bm.edges if abs((e.verts[1].co - e.verts[0].co).normalized().z) > 0.85]
         if selector == "horizontal":
             return [e for e in bm.edges if abs((e.verts[1].co - e.verts[0].co).normalized().z) < 0.15]
         return list(bm.edges)
+
+
+def _figure_mesh(bm, width: float, depth: float, height: float, segs: int = 12) -> None:
+    """A plain standing person, nose to the front (-Y), arms a little away: scale stand-in, storyboard actor, crowd."""
+    def limb(a, b, r1, r2, flat=1.0):
+        a, b = Vector(a), Vector(b)
+        way = b - a
+        m = Matrix.Translation((a + b) / 2) @ way.to_track_quat("Z", "Y").to_matrix().to_4x4()
+        res = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r1, radius2=r2, depth=way.length, matrix=m)
+        if flat != 1.0:
+            for v in res["verts"]:
+                v.co.y *= flat
+
+    def ball(c, r, tall=1.0):
+        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=max(6, segs // 2), radius=1.0,
+                                  matrix=Matrix.Translation(c) @ Matrix.Diagonal((r, r, r * tall, 1.0)))
+
+    for x in (1.0, -1.0):
+        foot = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((x * 0.062, -0.025, 0.018)) @ Matrix.Diagonal((0.055, 0.145, 0.036, 1.0)))
+        for v in foot["verts"]:
+            v.co.z = max(0.0, v.co.z)
+        limb((x * 0.062, 0, 0.02), (x * 0.058, 0, 0.265), 0.028, 0.034)
+        ball((x * 0.058, 0, 0.265), 0.039)
+        limb((x * 0.058, 0, 0.265), (x * 0.052, 0, 0.50), 0.036, 0.050)
+        ball((x * 0.118, 0, 0.805), 0.034)
+        limb((x * 0.122, 0, 0.80), (x * 0.140, 0, 0.622), 0.027, 0.023)
+        ball((x * 0.140, 0, 0.622), 0.027)
+        limb((x * 0.140, 0, 0.622), (x * 0.150, -0.01, 0.46), 0.022, 0.017)
+        ball((x * 0.152, -0.012, 0.435), 0.022, 1.5)
+    limb((0, 0, 0.46), (0, 0, 0.62), 0.100, 0.080, 0.66)
+    limb((0, 0, 0.61), (0, 0, 0.83), 0.080, 0.112, 0.62)
+    limb((0, 0, 0.82), (0, 0, 0.89), 0.034, 0.030)
+    ball((0, 0, 0.932), 0.053, 1.28)
+    limb((0, -0.045, 0.925), (0, -0.073, 0.918), 0.012, 0.003)
+    lo = [min(v.co[i] for v in bm.verts) for i in range(3)]
+    hi = [max(v.co[i] for v in bm.verts) for i in range(3)]
+    for v in bm.verts:
+        for i, want in enumerate((width, depth, height)):
+            v.co[i] = (v.co[i] - lo[i]) / (hi[i] - lo[i]) * want - (0.0 if i == 2 else want / 2)
 
 
 def kit_create_primitive(
@@ -89,11 +149,28 @@ def kit_create_primitive(
     target_mode: str = "game_realtime",
     smooth_shading: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    """A shape of size [width X, depth Y, height Z] metres. location is the point it stands on (origin_at_bottom)
+    or its centre, in world space, also with a parent."""
+    if shape not in _SHAPES:
+        return unknown_word("shape", shape, _SHAPES)
+    if target_mode not in TARGET_MODES:
+        return unknown_word("target_mode", target_mode, TARGET_MODES)
+    if shape == "figure" and not isinstance(size, str) and (isinstance(size, (int, float)) or tuple(size) == (1.0, 1.0, 1.0)):
+        tall = float(size) if isinstance(size, (int, float)) else 1.75  # one number = its height, natural build
+        size = (0.348 * tall, 0.17 * tall, tall)
+    if isinstance(size, (int, float)):
+        size = (size, size, size)
+    if isinstance(size, str) or len(size) != 3:
+        return {"error": f"size must be [width, depth, height] in metres, got {size!r}"}
+    if parent_name and bpy.data.objects.get(parent_name) is None:
+        return {"error": f"parent '{parent_name}' not found"}
     bm = bmesh.new()
     sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
     segs = max(3, int(segments))
 
-    if shape == "box":
+    if shape == "figure":
+        _figure_mesh(bm, sx, sy, sz, segs)
+    elif shape == "box":
         bmesh.ops.create_cube(bm, size=1.0)
         bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts)
     elif shape == "cylinder":
@@ -107,7 +184,7 @@ def kit_create_primitive(
         segs_use = 4 if shape == "pyramid" else segs
         bmesh.ops.create_cone(
             bm, cap_ends=True, cap_tris=True, segments=segs_use,
-            radius1=sx * 0.5, radius2=0.001, depth=sz
+            radius1=sx * 0.5, radius2=0.0, depth=sz
         )
         if abs(sx - sy) > 1e-4:
             bmesh.ops.scale(bm, vec=(1.0, sy / max(sx, 1e-5), 1.0), verts=bm.verts)
@@ -118,15 +195,15 @@ def kit_create_primitive(
         bmesh.ops.create_icosphere(bm, subdivisions=min(4, max(1, segs // 4)), radius=0.5)
         bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts)
     elif shape == "capsule":
-        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=max(6, segs // 2), radius=sx * 0.5)
+        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=max(6, segs // 2 + segs // 2 % 2), radius=sx * 0.5)
         half_cyl = max(0.0, (sz - sx) * 0.5)
+        flat = min(1.0, sz / max(sx, 1e-9))
         for v in bm.verts:
-            if v.co.z > 0:
-                v.co.z += half_cyl
-            elif v.co.z < 0:
-                v.co.z -= half_cyl
-    elif shape == "torus":
-        major_r, minor_r = sx * 0.38, sx * 0.12
+            v.co.y *= sy / max(sx, 1e-9)
+            v.co.z = v.co.z * flat + (half_cyl if v.co.z > 1e-9 else -half_cyl if v.co.z < -1e-9 else 0.0)
+    elif shape == "torus":  # size: outer width, outer depth, thickness of the tube
+        tube = sz if sz <= 0.5 * min(sx, sy) else 0.24 * min(sx, sy)
+        major_r, minor_r = (sx - tube) * 0.5, tube * 0.5
         minor_segs = max(4, segs // 2)
         rings = []
         for i in range(segs):
@@ -136,8 +213,7 @@ def kit_create_primitive(
             for j in range(minor_segs):
                 phi = 2.0 * math.pi * j / minor_segs
                 r = major_r + minor_r * math.cos(phi)
-                z = minor_r * math.sin(phi) * (sz / max(sx, 1e-5))
-                ring.append(bm.verts.new((r * ct, r * st, z)))
+                ring.append(bm.verts.new((r * ct, r * st * sy / max(sx, 1e-9), minor_r * math.sin(phi))))
             rings.append(ring)
         for i in range(segs):
             ni = (i + 1) % segs
@@ -167,22 +243,28 @@ def kit_create_primitive(
         for k in range(4):
             kn = (k + 1) % 4
             bm.faces.new((rings[2][k], rings[2][kn], v_tip))
-    elif shape == "arch":
-        arch_segs = max(6, segs)
+    elif shape == "arch":  # a gate: two legs and a half round, wall 18 percent of the width
         outer_r, inner_r, half_y = sx * 0.5, sx * 0.32, sy * 0.5
-        p_fi, p_fo, p_bi, p_bo = [], [], [], []
-        for i in range(arch_segs + 1):
-            ang = math.pi * i / arch_segs
-            ca, sa = math.cos(ang), math.sin(ang)
-            p_fi.append(bm.verts.new((inner_r * ca, -half_y, sz * 0.2 + inner_r * sa)))
-            p_fo.append(bm.verts.new((outer_r * ca, -half_y, sz * 0.2 + outer_r * sa)))
-            p_bi.append(bm.verts.new((inner_r * ca, half_y, sz * 0.2 + inner_r * sa)))
-            p_bo.append(bm.verts.new((outer_r * ca, half_y, sz * 0.2 + outer_r * sa)))
-        for i in range(arch_segs):
-            bm.faces.new((p_fi[i], p_fo[i], p_fo[i + 1], p_fi[i + 1]))
-            bm.faces.new((p_bo[i], p_bi[i], p_bi[i + 1], p_bo[i + 1]))
-            bm.faces.new((p_fo[i], p_bo[i], p_bo[i + 1], p_fo[i + 1]))
-            bm.faces.new((p_bi[i], p_fi[i], p_fi[i + 1], p_bi[i + 1]))
+        leg = max(0.0, sz - outer_r)
+        squash = min(1.0, sz / outer_r)
+        path = [(math.cos(math.pi * i / max(6, segs)), math.sin(math.pi * i / max(6, segs))) for i in range(max(6, segs) + 1)]
+
+        def outline(r):
+            pts = [(r * c, leg + r * squash * n) for c, n in path]
+            return ([(r, 0.0)] + pts + [(-r, 0.0)]) if leg > 1e-9 else pts
+
+        out_pts, in_pts = outline(outer_r), outline(inner_r)
+        fo = [bm.verts.new((x, -half_y, z)) for x, z in out_pts]
+        fi = [bm.verts.new((x, -half_y, z)) for x, z in in_pts]
+        bo = [bm.verts.new((x, half_y, z)) for x, z in out_pts]
+        bi = [bm.verts.new((x, half_y, z)) for x, z in in_pts]
+        for i in range(len(fo) - 1):
+            bm.faces.new((fi[i], fo[i], fo[i + 1], fi[i + 1]))
+            bm.faces.new((bo[i], bi[i], bi[i + 1], bo[i + 1]))
+            bm.faces.new((fo[i], bo[i], bo[i + 1], fo[i + 1]))
+            bm.faces.new((bi[i], fi[i], fi[i + 1], bi[i + 1]))
+        for i in (0, -1):  # the feet
+            bm.faces.new((fi[i], bi[i], bo[i], fo[i]) if i == 0 else (fo[i], bo[i], bi[i], fi[i]))
     elif shape == "crystal_shard":
         ring_low, ring_mid = [], []
         for i in range(segs):
@@ -198,20 +280,18 @@ def kit_create_primitive(
             bm.faces.new((ring_mid[i], ring_mid[n], v_top))
     elif shape == "starburst_glint":
         points = max(4, int(segments))
-        v_front = bm.verts.new((0.0, -sy * 0.12, 0.0))
-        v_back = bm.verts.new((0.0, sy * 0.12, 0.0))
+        half = 0.5 * sy if sy <= 0.34 * sx else 0.12 * sx  # size: width, thickness, height
+        v_front = bm.verts.new((0.0, -half, 0.0))
+        v_back = bm.verts.new((0.0, half, 0.0))
         ring = []
         for i in range(points * 2):
             ang = math.pi * i / points
-            r = (sx * 0.5) if (i % 2 == 0) else (sx * 0.12)
-            ring.append(bm.verts.new((math.cos(ang) * r, 0.0, math.sin(ang) * r)))
+            r = 0.5 if (i % 2 == 0) else 0.12
+            ring.append(bm.verts.new((math.cos(ang) * r * sx, 0.0, math.sin(ang) * r * sz)))
         for i in range(points * 2):
             n = (i + 1) % (points * 2)
             bm.faces.new((ring[i], ring[n], v_front))
             bm.faces.new((ring[n], ring[i], v_back))
-    else:
-        bmesh.ops.create_cube(bm, size=1.0)
-        bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts)
 
     if bevel_width > 0.0:
         bmesh.ops.bevel(
@@ -241,14 +321,18 @@ def kit_create_primitive(
     obj.rotation_euler = Euler([math.radians(a) for a in rotation_deg], 'XYZ')
 
     if parent_name:
-        parent = bpy.data.objects.get(parent_name)
-        if parent:
-            obj.parent = parent
+        bpy.context.view_layer.update()
+        obj.parent = bpy.data.objects[parent_name]
+        obj.matrix_parent_inverse = obj.parent.matrix_world.inverted()  # location stays a place in the world
     if bone_name:
         vg = obj.vertex_groups.new(name=bone_name)
         vg.add(list(range(len(mesh.vertices))), 1.0, 'REPLACE')
 
-    return {"object": obj.name, "shape": shape, "verts": len(mesh.vertices), "faces": len(mesh.polygons), "smooth": use_smooth}
+    out = {"object": obj.name, "shape": shape, "verts": len(mesh.vertices), "faces": len(mesh.polygons), "smooth": use_smooth,
+           "bounds_m": _world_box(obj)}
+    if obj.name != name:
+        out["warning"] = f"'{name}' exists already, this one is '{obj.name}'; mesh_transform_and_assemble(obj_name='{name}', delete=true) removes the old one"
+    return out
 
 
 mesh_create_part = kit_create_primitive
@@ -263,16 +347,16 @@ def kit_bmesh_edit(
     operation: str = "bevel",
     selector: str = "sharp",
     indices: Optional[List[int]] = None,
-    offset: float = 0.03,
+    offset: Optional[float] = None,
     segments: int = 1,
     profile: float = 0.5,
     angle_deg: float = 30.0,
     translation: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     along_normal: float = 0.0,
     scale: Tuple[float, float, float] = (1.0, 1.0, 1.0),
-    thickness: float = 0.04,
+    thickness: Optional[float] = None,
     depth: float = 0.0,
-    axis: str = "Z",
+    axis: Optional[str] = None,
     taper_factor: float = 0.0,
     twist_deg: float = 0.0,
     plane_co: Tuple[float, float, float] = (0.0, 0.0, 0.5),
@@ -289,7 +373,26 @@ def kit_bmesh_edit(
         return {"error": f"Mesh object '{obj_name}' not found"}
     offset_type = str(offset_type or "OFFSET").upper()
     if offset_type not in _BEVEL_OFFSET_TYPES:
-        return {"error": f"offset_type must be one of {sorted(_BEVEL_OFFSET_TYPES)}, got '{offset_type}'"}
+        return unknown_word("offset_type", offset_type, sorted(_BEVEL_OFFSET_TYPES))
+    if operation not in _BM_OPS:
+        return unknown_word("operation", operation, _BM_OPS)
+    kind = _BM_OPS[operation]
+    words = _EDGE_SELECTORS if kind == "EDGES" else _FACE_SELECTORS
+    if kind and not indices and selector not in words:
+        if kind == "FACES" and selector == "sharp":  # the default is meant for edges
+            selector = "all"
+        else:
+            return unknown_word(f"selector for {operation}", selector, words)
+    axis = str(axis or ("X" if operation == "symmetrize" else "Z")).upper()
+    if axis.lstrip("-") not in ("X", "Y", "Z"):
+        return unknown_word("axis", axis, ("X", "Y", "Z", "-X", "-Y", "-Z"))
+    picked: Optional[int] = None
+    spans = [max(c[i] for c in obj.bound_box) - min(c[i] for c in obj.bound_box) for i in range(3)]
+    big = max(max(spans), 1e-9)  # the object's largest side: what is not given is a share of it
+    if offset is None:
+        offset = 8.0 if offset_type == "PERCENT" else 0.03 * big
+    if thickness is None:
+        thickness = 0.04 * big
 
     mesh = obj.data
     bm = bmesh.new()
@@ -301,6 +404,7 @@ def kit_bmesh_edit(
 
     if operation == "bevel":
         edges = _select_elements_by_rule(bm, "EDGES", selector, indices, angle_deg)
+        picked = len(edges)
         if edges:
             bmesh.ops.bevel(
                 bm, geom=edges, offset=float(offset), offset_type=offset_type,
@@ -309,6 +413,7 @@ def kit_bmesh_edit(
             )
     elif operation == "extrude":
         faces = _select_elements_by_rule(bm, "FACES", selector, indices, angle_deg)
+        picked = len(faces)
         if faces:
             avg_no = Vector((0.0, 0.0, 0.0))
             for f in faces:
@@ -328,6 +433,7 @@ def kit_bmesh_edit(
                     v.co = center + Vector((rel.x * scale[0], rel.y * scale[1], rel.z * scale[2]))
     elif operation == "inset":
         faces = _select_elements_by_rule(bm, "FACES", selector, indices, angle_deg)
+        picked = len(faces)
         if faces:
             bmesh.ops.inset_region(
                 bm, faces=faces, thickness=float(thickness), depth=float(depth),
@@ -335,6 +441,7 @@ def kit_bmesh_edit(
             )
     elif operation == "subdivide_edges":
         edges = _select_elements_by_rule(bm, "EDGES", selector, indices, angle_deg)
+        picked = len(edges)
         if edges:
             bmesh.ops.subdivide_edges(bm, edges=edges, cuts=max(1, int(segments)), use_grid_fill=True)
     elif operation == "bisect":
@@ -348,7 +455,7 @@ def kit_bmesh_edit(
         if cut_edges and (clear_inner or clear_outer):
             bmesh.ops.contextual_create(bm, geom=cut_edges)
     elif operation == "taper_twist":
-        ax = {"X": 0, "Y": 1, "Z": 2}.get(axis.upper(), 2)
+        ax = "XYZ".index(axis.lstrip("-"))
         coords = [v.co[ax] for v in bm.verts]
         c_min, c_max = (min(coords), max(coords)) if coords else (0.0, 1.0)
         span = max(1e-5, c_max - c_min)
@@ -382,19 +489,26 @@ def kit_bmesh_edit(
             ns = (s + 1) % rc if full_circle else s + 1
             for pi in range(len(pts) - 1):
                 bm.faces.new((ring_list[s][pi], ring_list[ns][pi], ring_list[ns][pi + 1], ring_list[s][pi + 1]))
-        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0005)
+        reach = max([abs(float(c)) for p in pts for c in p] + [1e-9])
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5 * reach)  # joins the points on the axis
+        bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=1e-6 * reach)
     elif operation == "symmetrize":
         bmesh.ops.symmetrize(
             bm,
             input=list(bm.verts) + list(bm.edges) + list(bm.faces),
-            direction=f"-{axis.upper()}" if not axis.startswith("-") else axis
+            direction=axis,  # X keeps the +X half and mirrors it over, -X the other one
         )
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(mesh)
     bm.free()
     mesh.update()
-    return {"object": obj.name, "operation": operation, "verts": len(mesh.vertices), "faces": len(mesh.polygons)}
+    out = {"object": obj.name, "operation": operation, "verts": len(mesh.vertices), "faces": len(mesh.polygons)}
+    if picked is not None:
+        out["selected"] = picked
+        if not picked:
+            out["warning"] = f"nothing changed: selector '{selector}' found no {kind.lower()} on {obj.name}"
+    return out
 
 
 def kit_subd_and_loops(
@@ -413,6 +527,10 @@ def kit_subd_and_loops(
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    if action not in _SUBD_ACTIONS:
+        return unknown_word("action", action, _SUBD_ACTIONS)
+    if not edge_indices and selector not in _EDGE_SELECTORS:
+        return unknown_word("selector", selector, _EDGE_SELECTORS)
 
     if action == "add_holding_loops":
         # Default: support loops at offset_percent of each adjacent edge, so a 10 cm prop and a
@@ -484,7 +602,10 @@ def kit_subd_and_loops(
     bm.to_mesh(mesh)
     bm.free()
     mesh.update()
-    return {"object": obj.name, "action": action, "edges_affected": len(edges), "faces": len(mesh.polygons)}
+    out = {"object": obj.name, "action": action, "edges_affected": len(edges), "faces": len(mesh.polygons)}
+    if not edges:
+        out["warning"] = f"nothing changed: selector '{selector}' found no edges on {obj.name}"
+    return out
 
 
 def _apply_single_modifier_depsgraph(obj, target_mod) -> int:
@@ -567,6 +688,8 @@ def _mod_recipe(obj, recipe: str, count: int, center, axis: str) -> List[Tuple[s
         return [("KIT_ArrayRing", "ARRAY", {"count": max(2, count), "use_relative_offset": False,
                                             "use_object_offset": True, "offset_object": emp.name})]
     if recipe == "rock":
+        tex = bpy.data.textures.get(f"TX_Rock_{obj.name}") or bpy.data.textures.new(f"TX_Rock_{obj.name}", "CLOUDS")
+        tex.noise_scale = 0.35 * loc  # bumps in the size of the rock
         return [("KIT_RockSubdiv", "SUBSURF", {"levels": 2, "render_levels": 2}),
                 ("KIT_RockDisplace", "DISPLACE", {"texture": f"TX_Rock_{obj.name}", "strength": loc * 0.12,
                                                   "mid_level": 0.5}),
@@ -592,7 +715,7 @@ def _mod_recipe(obj, recipe: str, count: int, center, axis: str) -> List[Tuple[s
     if recipe == "lathe":
         return [("KIT_Lathe", "SCREW", {"angle": math.radians(360.0), "steps": max(8, count if count > 2 else 32),
                                         "render_steps": max(8, count if count > 2 else 32), "axis": ax if ax in "XYZ" else "Z",
-                                        "use_merge_vertices": True})]
+                                        "use_merge_vertices": True, "merge_threshold": 1e-4 * loc})]
     if recipe == "wireframe":
         return [("KIT_Wireframe", "WIREFRAME", {"thickness": loc * 0.01})]
     return []
@@ -600,6 +723,16 @@ def _mod_recipe(obj, recipe: str, count: int, center, axis: str) -> List[Tuple[s
 
 _MOD_RECIPES = ("mirror_x", "smooth", "hard_surface", "shell", "array_line", "array_ring", "rock", "voxelize",
                 "lowpoly_facets", "bend", "twist", "taper", "lathe", "wireframe")
+
+
+def _hide_cutter(mod) -> Optional[str]:
+    """What cuts a hole must not show up in the picture itself."""
+    cutter = getattr(mod, "object", None) if mod.type == "BOOLEAN" and mod.operation != "UNION" else None
+    if cutter is None:
+        return None
+    cutter.display_type = "BOUNDS"
+    cutter.hide_render = True
+    return cutter.name
 
 
 def _mod_info(obj) -> List[Dict[str, Any]]:
@@ -628,6 +761,12 @@ def kit_modifier(
     if not obj:
         return {"error": f"Object '{obj_name}' not found"}
     action = (action or "add").lower()
+    if action == "add" and recipe:  # a recipe or a stack says by itself what is wanted
+        action = "recipe"
+    elif action == "add" and stack:
+        action = "stack"
+    if str(axis).upper().lstrip("-") not in ("X", "Y", "Z"):
+        return unknown_word("axis", axis, ("X", "Y", "Z", "-X", "-Y", "-Z"))
     settings = settings or {}
     valid_types = [e.identifier for e in bpy.types.Modifier.bl_rna.properties["type"].enum_items]
     created: List[str] = []
@@ -652,6 +791,11 @@ def kit_modifier(
                "unknown_settings": unknown}
         if created:
             res["created"] = created
+        cutter = _hide_cutter(mod)
+        if cutter:
+            res["cutter"] = f"{cutter} is hidden in renders now; keep it while the modifier is live"
+        elif mod.type == "BOOLEAN" and mod.operand_type == "OBJECT" and mod.object is None:
+            res["warning"] = "no cutter yet: settings={'object': <name>, 'operation': 'DIFFERENCE'}"
         if apply_now:
             res["faces"] = _apply_single_modifier_depsgraph(obj, mod)
             res["applied"] = True
@@ -677,6 +821,7 @@ def kit_modifier(
                 unknown = _mod_set(mod, {k: v for k, v in st.items()}, created)
             except ValueError as exc:
                 return {"error": str(exc), "added": added}
+            _hide_cutter(mod)
             added.append({"name": mod.name, "type": ty, "unknown_settings": unknown})
         if recipe in ("voxelize", "lowpoly_facets") and obj.type == "MESH":
             obj.data.polygons.foreach_set("use_smooth", [False] * len(obj.data.polygons))
@@ -733,10 +878,78 @@ def kit_modifier(
             "actions": ["add", "set", "apply", "apply_all", "remove", "move", "list", "stack", "recipe"]}
 
 
+def _smooth_path(points, steps: int, closed: bool) -> List[Any]:
+    """A soft curve through all points (Catmull-Rom), steps pieces between two of them."""
+    P = [Vector(p) for p in points]
+    n = len(P)
+    out = []
+    for i in range(n if closed else n - 1):
+        p1, p2 = P[i], P[(i + 1) % n]
+        p0 = P[i - 1] if (closed or i > 0) else p1 * 2 - p2
+        p3 = P[(i + 2) % n] if (closed or i + 2 < n) else p2 * 2 - p1
+        for k in range(steps):
+            t = k / steps
+            out.append(0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (3 * p1 - p0 - 3 * p2 + p3) * t ** 3))
+    return out if closed else out + [P[-1]]
+
+
+def _ring_body(points, sizes, sides: int, cyclic: bool, turn_deg: float):
+    """Points and faces of a closed body: at every point a ring [width as seen from the front, depth front to back];
+    where the way itself runs front to back (a fish, a car) [width, height]. A ring of size 0 is a tip."""
+    P = [Vector(p) for p in points]
+    n = len(P)
+    S = []
+    for s in sizes:
+        w, d = (float(s), float(s)) if isinstance(s, (int, float)) else (float(s[0]), float(s[1]))
+        S.append((max(0.0, w), max(0.0, d)))
+    step = 2 * math.pi / sides
+    unit = [(math.cos(step * (k + 0.5) + math.radians(turn_deg)), math.sin(step * (k + 0.5) + math.radians(turn_deg))) for k in range(sides)]
+    mx, my = max(abs(u[0]) for u in unit), max(abs(u[1]) for u in unit)
+    unit = [(u[0] / mx, u[1] / my) for u in unit]  # the outer size is really the size asked for
+
+    def way(i):
+        a = P[i - 1] if (i or cyclic) else P[i]
+        b = P[(i + 1) % n] if (i < n - 1 or cyclic) else P[i]
+        d1, d2 = (P[i] - a), (b - P[i])
+        t = (d1.normalized() if d1.length > 1e-12 else Vector()) + (d2.normalized() if d2.length > 1e-12 else Vector())
+        return t.normalized() if t.length > 1e-9 else Vector((0, 0, 1))
+
+    verts, rings = [], []
+    deep = Vector((0, 1, 0)) if abs(way(0).y) < 0.8 else Vector((0, 0, 1))
+    for i in range(n):
+        t = way(i)
+        deep = deep - t * deep.dot(t)  # carried along the way, so the rings never twist
+        deep = deep.normalized() if deep.length > 1e-6 else t.orthogonal().normalized()
+        wide = deep.cross(t).normalized()
+        if S[i][0] <= 1e-9 and S[i][1] <= 1e-9:
+            verts.append(P[i].copy())
+            rings.append([len(verts) - 1])
+        else:
+            rings.append([len(verts) + k for k in range(sides)])
+            verts += [P[i] + wide * (u[0] * S[i][0] / 2) + deep * (u[1] * S[i][1] / 2) for u in unit]
+    faces = []
+    pairs = list(zip(rings, rings[1:])) + ([(rings[-1], rings[0])] if cyclic else [])
+    for a, b in pairs:
+        for k in range(sides):
+            j = (k + 1) % sides
+            quad = [a[k % len(a)], a[j % len(a)], b[j % len(b)], b[k % len(b)]]
+            quad = [q for m, q in enumerate(quad) if q != quad[m - 1]]
+            if len(quad) >= 3:
+                faces.append(quad)
+    if not cyclic:
+        for ring, p in ((rings[0], P[0]), (rings[-1], P[-1])):
+            if len(ring) == 4 or len(ring) == 3:
+                faces.append(list(ring))
+            elif len(ring) > 4:
+                verts.append(p.copy())
+                faces += [[ring[k], ring[(k + 1) % len(ring)], len(verts) - 1] for k in range(len(ring))]
+    return verts, faces
+
+
 def kit_curve_tube(
     name: str,
     points: List[List[float]],
-    bevel_depth: float = 0.05,
+    bevel_depth: Optional[float] = None,
     bevel_resolution: int = 2,
     resolution_u: int = 8,
     cyclic: bool = False,
@@ -745,10 +958,52 @@ def kit_curve_tube(
     convert_to_mesh: bool = True,
     collection_name: Optional[str] = None,
     target_mode: str = "game_realtime",
+    smooth: bool = False,
+    sizes: Optional[List[Any]] = None,
+    sides: int = 8,
+    turn_deg: float = 0.0,
 ) -> Dict[str, Any]:
+    """A tube along world points. smooth runs a soft curve through them with resolution_u pieces in between.
+    sizes gives every point its own full width, or [width, depth]: a limb, torso, helmet, horn, boot, fish."""
+    if target_mode not in TARGET_MODES:
+        return unknown_word("target_mode", target_mode, TARGET_MODES)
+    if not isinstance(points, (list, tuple)) or len(points) < 2 or any(len(p) != 3 for p in points):
+        return {"error": "points needs at least two [x, y, z] in metres"}
+    if sizes is not None:
+        try:
+            size4 = [(float(s), float(s)) if isinstance(s, (int, float)) else (float(s[0]), float(s[1])) for s in sizes]
+        except (TypeError, ValueError, IndexError):
+            return {"error": "sizes: one width, or one [width, depth], in metres for every point"}
+        if len(size4) != len(points):
+            return {"error": f"sizes needs one entry for every point: {len(points)} points, {len(size4)} sizes"}
+        if smooth and len(points) > 2:  # the sizes follow the same soft curve
+            fine = max(2, int(resolution_u))
+            where = _smooth_path(points, fine, bool(cyclic))
+            span = _smooth_path([(w, d, 0.0) for w, d in size4], fine, bool(cyclic))
+            points, size4 = [tuple(p) for p in where], [(max(0.0, q[0]), max(0.0, q[1])) for q in span]
+        co, faces = _ring_body(points, size4, max(3, int(sides)), bool(cyclic), float(turn_deg))
+        me = bpy.data.meshes.new(name)
+        me.from_pydata([tuple(v) for v in co], [], faces)
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.to_mesh(me)
+        bm.free()
+        me.update()
+        ob = bpy.data.objects.new(name, me)
+        _get_or_create_collection(collection_name).objects.link(ob)
+        for p in me.polygons:
+            p.use_smooth = target_mode == "film_cinematic"
+        me.calc_loop_triangles()
+        return {"object": ob.name, "type": "MESH", "verts": len(me.vertices), "faces": len(me.polygons), "tris": len(me.loop_triangles),
+                "rings": len(points), "bounds_m": _world_box(ob)}
+    if smooth and len(points) > 2:
+        points = [tuple(p) for p in _smooth_path(points, max(2, int(resolution_u)), bool(cyclic))]
     curve_data = bpy.data.curves.new(name=name, type='CURVE')
     curve_data.dimensions = '3D'
-    curve_data.bevel_depth = float(bevel_depth)
+    length = sum((Vector(b) - Vector(a)).length for a, b in zip(points, points[1:]))
+    radius = float(bevel_depth) if bevel_depth is not None else max(1e-6, 0.03 * length)
+    curve_data.bevel_depth = radius
     curve_data.bevel_resolution = max(0, int(bevel_resolution))
     curve_data.resolution_u = max(2, int(resolution_u))
     curve_data.use_fill_caps = True
@@ -778,12 +1033,110 @@ def kit_curve_tube(
         col.objects.link(mesh_obj)
         bpy.data.objects.remove(obj, do_unlink=True)
         bpy.data.curves.remove(curve_data)
+        bm = bmesh.new()
+        bm.from_mesh(new_mesh)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-3 * radius)  # Blender leaves the end caps unattached
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.to_mesh(new_mesh)
+        bm.free()
         use_smooth = (target_mode == "film_cinematic")
         for p in mesh_obj.data.polygons:
             p.use_smooth = use_smooth
-        return {"object": mesh_obj.name, "type": "MESH", "verts": len(mesh_obj.data.vertices), "faces": len(mesh_obj.data.polygons)}
+        return {"object": mesh_obj.name, "type": "MESH", "verts": len(mesh_obj.data.vertices), "faces": len(mesh_obj.data.polygons),
+                "radius_m": round(radius, 5), "bounds_m": _world_box(mesh_obj)}
 
-    return {"object": obj.name, "type": "CURVE", "points": len(points)}
+    return {"object": obj.name, "type": "CURVE", "points": len(points), "radius_m": round(radius, 5)}
+
+
+def _keyed_paths(obj) -> set:
+    """Which of location, rotation and scale the object's own keys drive."""
+    act = obj.animation_data.action if obj.animation_data else None
+    if act is None:
+        return set()
+    curves = list(getattr(act, "fcurves", None) or [])
+    for layer in getattr(act, "layers", None) or []:  # Blender 4.4+: keys live in channel bags
+        for strip in layer.strips:
+            for bag in getattr(strip, "channelbags", None) or []:
+                curves += list(bag.fcurves)
+    return {("rotation" if "rotation" in c.data_path else c.data_path) for c in curves}
+
+
+def _copy_object(obj, name: str):
+    """A full copy with its own data; its parts (children) come along under matching names."""
+    def one(src, new_name, parent):
+        dup = src.copy()
+        if src.data is not None:
+            dup.data = src.data.copy()
+            dup.data.name = new_name
+        dup.name = new_name
+        for col in src.users_collection:
+            col.objects.link(dup)
+        if parent is not None:
+            dup.parent = parent
+            dup.matrix_parent_inverse = src.matrix_parent_inverse.copy()
+        for child in src.children:
+            rest = child.name[len(src.name):] if child.name.startswith(src.name) else "_" + child.name.removeprefix("SM_")
+            one(child, new_name + rest, dup)
+        return dup
+    return one(obj, name, None if obj.parent is None else obj.parent)
+
+
+def _place_object(obj, location, move, rotation_deg, scale, size, stand_on) -> Optional[str]:
+    """Move, turn, resize and set down; everything in world metres. Returns an error text or None."""
+    keyed = _keyed_paths(obj)
+    wanted = {"location": location is not None or move is not None or stand_on is not None,
+              "rotation": rotation_deg is not None, "scale": scale is not None or size is not None}
+    stuck = sorted(k for k, v in wanted.items() if v and k in keyed)
+    if stuck:
+        return f"{obj.name} has animation keys on {', '.join(stuck)}: change the keys, or animate a parent instead"
+    if rotation_deg is not None:
+        obj.rotation_mode = "XYZ"
+        obj.rotation_euler = Euler([math.radians(float(a)) for a in rotation_deg], "XYZ")
+    if scale is not None:
+        k = (scale,) * 3 if isinstance(scale, (int, float)) else tuple(scale)
+        obj.scale = Vector([obj.scale[i] * float(k[i]) for i in range(3)])
+    if size is not None:
+        bpy.context.view_layer.update()
+        dims = list(obj.dimensions)
+        want = list(size) if not isinstance(size, (int, float)) else [None, None, size]
+        k = [float(w) / dims[i] if w is not None and dims[i] > 1e-9 else None for i, w in enumerate(want)]
+        given = [f for f in k if f is not None]
+        if not given:
+            return f"size {size!r} fits no side of {obj.name} ({[round(d, 4) for d in dims]} m)"
+        rest = given[0] if len(given) == 1 else 1.0  # one side given: the others keep the proportions
+        obj.scale = Vector([obj.scale[i] * (f if f is not None else rest) for i, f in enumerate(k)])
+    bpy.context.view_layer.update()
+    if location is not None or move is not None:
+        spot = Vector(location) if location is not None else obj.matrix_world.translation.copy()
+        world = obj.matrix_world.copy()
+        world.translation = spot + Vector(move or (0.0, 0.0, 0.0))
+        obj.matrix_world = world
+        bpy.context.view_layer.update()
+    if stand_on is not None:
+        boxes = [_world_box(o) for o in [obj, *obj.children_recursive] if o.type in ("MESH", "CURVE", "FONT", "SURFACE", "META")]
+        if not boxes:
+            return f"{obj.name} has no surface that could stand on something"
+        low = min(b["min"][2] for b in boxes)
+        if isinstance(stand_on, (int, float)):
+            top = float(stand_on)
+        else:
+            base = bpy.data.objects[stand_on]
+            top = _world_box(base)["max"][2]
+            cx = (min(b["min"][0] for b in boxes) + max(b["max"][0] for b in boxes)) / 2
+            cy = (min(b["min"][1] for b in boxes) + max(b["max"][1] for b in boxes)) / 2
+            inv = base.matrix_world.inverted()
+            origin, down = Vector((cx, cy, top + 1.0)), Vector((0.0, 0.0, -1.0))
+            try:
+                hit, spot, _, _ = base.evaluated_get(bpy.context.evaluated_depsgraph_get()).ray_cast(inv @ origin, (inv.to_3x3() @ down).normalized())
+            except RuntimeError:
+                hit = False
+            if hit:
+                top = (base.matrix_world @ spot).z
+        world = obj.matrix_world.copy()
+        world.translation.z += top - low
+        obj.matrix_world = world
+        bpy.context.view_layer.update()
+    return None
 
 
 def kit_transform_and_assemble(
@@ -795,11 +1148,89 @@ def kit_transform_and_assemble(
     join_objects: Optional[List[str]] = None,
     assign_materials: Optional[List[str]] = None,
     target_collection: Optional[str] = None,
+    location: Optional[List[float]] = None,
+    move: Optional[List[float]] = None,
+    rotation_deg: Optional[List[float]] = None,
+    scale: Any = None,
+    size: Any = None,
+    stand_on: Any = None,
+    copy_as: Optional[str] = None,
+    parent_name: Optional[str] = None,
+    new_name: Optional[str] = None,
+    delete: Any = False,
 ) -> Dict[str, Any]:
+    """Place, resize, copy, join, tidy or delete one object. Order: delete | copy_as (the copy is changed, not the
+    original) -> rotation_deg, scale, size -> location, move, stand_on -> parent -> join -> apply -> origin -> materials."""
     obj = bpy.data.objects.get(obj_name)
-    if not obj or obj.type != 'MESH':
-        return {"error": f"Mesh object '{obj_name}' not found"}
+    if obj is None:
+        return {"error": f"Object '{obj_name}' not found"}
+    if set_origin and str(set_origin).upper() not in _ORIGINS:
+        return unknown_word("set_origin", set_origin, _ORIGINS)
+    lost = [n for n in join_objects or [] if n not in bpy.data.objects or bpy.data.objects[n].type != "MESH"]
+    if lost:
+        return {"error": f"meshes to join not found: {lost}"}
+    lost = [n for n in assign_materials or [] if n not in bpy.data.materials]
+    if lost:
+        return {"error": f"materials not found: {lost}", "valid": sorted(m.name for m in bpy.data.materials)[:40]}
+    if new_name and new_name != obj_name and new_name in bpy.data.objects and new_name not in (join_objects or []):
+        return {"error": f"new_name: '{new_name}' exists already"}
+    for what, n in (("parent", parent_name), ("stand_on", stand_on)):
+        if isinstance(n, str) and n and n not in bpy.data.objects:
+            return {"error": f"{what} '{n}' not found"}
+    if delete:
+        gone, kept = [], []
+        parts = list(obj.children_recursive) if delete == "with_children" else []
+        for child in [c for c in obj.children if c not in parts]:  # parts that stay keep their place
+            world = child.matrix_world.copy()
+            child.parent = None
+            child.matrix_world = world
+            kept.append(child.name)
+        for o in [*parts, obj]:
+            data = o.data
+            gone.append(o.name)
+            bpy.data.objects.remove(o, do_unlink=True)
+            if data is not None and getattr(data, "users", 1) == 0 and isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+        return {"deleted": gone, "children_kept": kept}
 
+    notes: List[str] = []
+    if copy_as:
+        if copy_as in bpy.data.objects:
+            return {"error": f"copy_as: '{copy_as}' exists already"}
+        obj = _copy_object(obj, copy_as)
+    problem = _place_object(obj, location, move, rotation_deg, scale, size, stand_on)
+    if problem:
+        return {"error": problem}
+    if parent_name is not None:
+        bpy.context.view_layer.update()
+        world = obj.matrix_world.copy()
+        par = bpy.data.objects.get(parent_name) if parent_name else None
+        if par is not None and (par == obj or par in obj.children_recursive):
+            return {"error": f"'{parent_name}' is part of {obj.name}, it cannot be its parent"}
+        obj.parent = par
+        if par is not None:
+            obj.matrix_parent_inverse = par.matrix_world.inverted()
+        obj.matrix_world = world
+        bpy.context.view_layer.update()
+
+    if new_name and obj.type != "MESH":
+        obj.name = new_name
+    if obj.type != "MESH":
+        if join_objects or assign_materials or set_origin:
+            return {"error": f"{obj.name} is a {obj.type}: join, materials and origin work on meshes only"}
+        if target_collection:
+            col = _get_or_create_collection(target_collection)
+            for c in list(obj.users_collection):
+                c.objects.unlink(obj)
+            col.objects.link(obj)
+        return {"object": obj.name, "type": obj.type, "location": [round(v, 4) for v in obj.matrix_world.translation]}
+
+    keyed = _keyed_paths(obj)
+    if keyed & {"location", "rotation", "scale"}:
+        apply_location, apply_rotation, apply_scale = False, False, False
+        notes.append("has animation keys: transforms were left alone")
+    if obj.data.users > 1:  # linked copies must not change with this one
+        obj.data = obj.data.copy()
     mesh = obj.data
     bm = bmesh.new()
     bm.from_mesh(mesh)
@@ -811,7 +1242,7 @@ def kit_transform_and_assemble(
         dst_deform = bm.verts.layers.deform.verify()
         for src_name in join_objects:
             src_obj = bpy.data.objects.get(src_name)
-            if not src_obj or src_obj.type != 'MESH' or src_obj == obj:
+            if src_obj == obj:
                 continue
 
             # Map source material indices into destination mesh.materials
@@ -857,40 +1288,38 @@ def kit_transform_and_assemble(
             if old_src_mesh.users == 0:
                 bpy.data.meshes.remove(old_src_mesh)
 
-    # 2. Apply scale / rotation / location in pure BMesh
-    loc, rot, sca = obj.matrix_world.decompose()
-    mat_apply = Matrix.Identity(4)
-    if apply_location:
-        mat_apply = Matrix.Translation(loc) @ mat_apply
-        obj.location = Vector((0.0, 0.0, 0.0))
-    if apply_rotation:
-        mat_apply = mat_apply @ rot.to_matrix().to_4x4()
-        obj.rotation_euler = Euler((0.0, 0.0, 0.0), 'XYZ')
-    if apply_scale:
-        mat_sca = Matrix.Diagonal((sca.x, sca.y, sca.z, 1.0))
-        mat_apply = mat_apply @ mat_sca
-        obj.scale = Vector((1.0, 1.0, 1.0))
+    # 2. Apply scale / rotation / location to the points; what is not applied stays on the object
+    before = obj.matrix_basis.copy()
+    loc, rot, sca = before.decompose()
+    after = Matrix.Identity(4)
+    if not apply_location:
+        after = after @ Matrix.Translation(loc)
+    if not apply_rotation:
+        after = after @ rot.to_matrix().to_4x4()
+    if not apply_scale:
+        after = after @ Matrix.Diagonal((sca.x, sca.y, sca.z, 1.0))
+    if after != before:
+        bmesh.ops.transform(bm, matrix=after.inverted() @ before, verts=bm.verts, use_shapekey=mesh.shape_keys is not None)
+        obj.matrix_basis = after
+        for child in obj.children:  # parts keep their place and size
+            child.matrix_parent_inverse = after.inverted() @ before @ child.matrix_parent_inverse
 
-    if mat_apply != Matrix.Identity(4):
-        bmesh.ops.transform(bm, matrix=mat_apply, verts=bm.verts)
-
-    # 3. Set origin ("BOTTOM_CENTER" | "GEOMETRY_CENTER" | "WORLD_ORIGIN")
+    # 3. Set origin: the object moves, its surface and its parts stay where they are
     if set_origin and bm.verts:
-        xs = [v.co.x for v in bm.verts]
-        ys = [v.co.y for v in bm.verts]
-        zs = [v.co.z for v in bm.verts]
-        local_to_parent = obj.matrix_basis.to_3x3()
-        if set_origin == "BOTTOM_CENTER":
-            pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), min(zs)))
-            bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += local_to_parent @ pivot
-        elif set_origin == "GEOMETRY_CENTER":
-            pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.5 * (min(zs) + max(zs))))
-            bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += local_to_parent @ pivot
-        elif set_origin == "WORLD_ORIGIN":
-            bmesh.ops.translate(bm, vec=obj.location, verts=bm.verts)
-            obj.location = Vector((0.0, 0.0, 0.0))
+        lo = Vector([min(v.co[i] for v in bm.verts) for i in range(3)])
+        hi = Vector([max(v.co[i] for v in bm.verts) for i in range(3)])
+        want = str(set_origin).upper()
+        if want == "WORLD_ORIGIN":
+            bpy.context.view_layer.update()
+            pivot = obj.matrix_world.inverted() @ Vector((0.0, 0.0, 0.0))
+        else:
+            pivot = (lo + hi) / 2
+            if want == "BOTTOM_CENTER":
+                pivot.z = lo.z
+        bmesh.ops.transform(bm, matrix=Matrix.Translation(-pivot), verts=bm.verts, use_shapekey=mesh.shape_keys is not None)
+        obj.matrix_basis = obj.matrix_basis @ Matrix.Translation(pivot)
+        for child in obj.children:
+            child.matrix_parent_inverse = Matrix.Translation(-pivot) @ child.matrix_parent_inverse
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(mesh)
@@ -899,11 +1328,13 @@ def kit_transform_and_assemble(
 
     # 4. Bind material slots
     if assign_materials:
-        mesh.materials.clear()
+        slot_of_face = [0] * len(mesh.polygons)
+        mesh.polygons.foreach_get("material_index", slot_of_face)
+        mesh.materials.clear()  # sets every face to slot 0
         for mat_name in assign_materials:
-            mat = bpy.data.materials.get(mat_name)
-            if mat:
-                mesh.materials.append(mat)
+            mesh.materials.append(bpy.data.materials[mat_name])
+        mesh.polygons.foreach_set("material_index", [min(i, len(assign_materials) - 1) for i in slot_of_face])
+        mesh.update()
 
     # 5. Move to target collection
     if target_collection:
@@ -913,4 +1344,10 @@ def kit_transform_and_assemble(
                 c.objects.unlink(obj)
             col.objects.link(obj)
 
-    return {"object": obj.name, "verts": len(mesh.vertices), "faces": len(mesh.polygons)}
+    if new_name:
+        obj.name = mesh.name = new_name
+    out = {"object": obj.name, "verts": len(mesh.vertices), "faces": len(mesh.polygons), "bounds_m": _world_box(obj),
+           "location": [round(v, 4) for v in obj.matrix_world.translation]}
+    if notes:
+        out["notes"] = notes
+    return out

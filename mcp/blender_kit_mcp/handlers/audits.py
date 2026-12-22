@@ -1,5 +1,5 @@
 """
-Context-Free Isolated Audit Engine for blender-kit v3.0.
+Context-Free Isolated Audit Engine for blender-kit v4.4.
 Evaluates mesh, dual-target topology (game_realtime vs film_cinematic), UV bleed,
 visual match, rig weights, and animation loop closure on explicit object lists
 without reading or mutating bpy.context.selected_objects or active_object.
@@ -19,9 +19,18 @@ except ImportError:
     Vector = None
 
 try:
-    from .session_store import resolve_session_dir, mirror_state_to_blend
+    from .modeling_subd import _keyed_paths
+    from .session_store import TARGET_MODES, mirror_state_to_blend, resolve_session_dir, unknown_word
 except ImportError:
-    from session_store import resolve_session_dir, mirror_state_to_blend
+    from modeling_subd import _keyed_paths
+    from session_store import TARGET_MODES, mirror_state_to_blend, resolve_session_dir, unknown_word
+
+
+# audits that live in later modules add themselves here ("scene" in film_scene.py)
+_EXTRA_AUDITS: Dict[str, Any] = {}
+_AUDIT_TYPES = ("all", "mesh", "topology", "uv", "visual_match", "rig", "anim", "naming")
+# scenery, helpers and effects have their own prefixes (config.md Naming)
+_AUDIT_NAME_PREFIXES = ("SM_", "SK_", ".kit_cage_", "GRD_", "ENV_", "SCT_", "SEA_", "SKY_", "HAIR_", "FX_", "FOG_", "REF_", "CUT_", "_KIT_", "_kit_")
 
 
 def _iter_action_fcurves_audit(act):
@@ -66,16 +75,17 @@ def _audit_mesh_isolated(objs: List[Any], budget: int = 0) -> Dict[str, Any]:
         total_tris += tris
         bm.free()
 
-        scale_ok = all(abs(s - 1.0) < 1e-4 for s in o.scale)
-        rot_ok = all(abs(r) < 1e-4 for r in o.rotation_euler)
-        obj_pass = (ngons == 0 and non_manifold == 0 and loose_verts == 0 and scale_ok and rot_ok)
+        scale_ok = all(abs(s - 1.0) < 1e-4 for s in o.scale) or "scale" in _keyed_paths(o)
+        rot_ok = all(abs(r) < 1e-4 for r in o.rotation_euler)  # told, not judged: a turned chair is a good chair
+        obj_pass = (ngons == 0 and non_manifold == 0 and loose_verts == 0 and scale_ok)
         rows.append({
             "object": o.name,
             "tris": tris,
             "ngons": ngons,
             "non_manifold": non_manifold,
             "loose_verts": loose_verts,
-            "transforms_applied": scale_ok and rot_ok,
+            "scale_applied": scale_ok,
+            "rotation_applied": rot_ok,
             "pass": obj_pass,
         })
 
@@ -88,6 +98,19 @@ def _audit_mesh_isolated(objs: List[Any], budget: int = 0) -> Dict[str, Any]:
         "objects": rows,
         "pass": all(r["pass"] for r in rows) and budget_ok,
     }
+
+
+def _stiff_verts(bm) -> set:
+    """Points whose whole surroundings hang on one single bone: armour, robot parts. Nothing bends there."""
+    lay = bm.verts.layers.deform.active
+    if lay is None:
+        return set()
+    owner = {}
+    for v in bm.verts:
+        w = {g: x for g, x in v[lay].items() if x > 0.0}
+        top = max(w, key=w.get) if w else None
+        owner[v.index] = top if top is not None and w[top] > 0.98 * sum(w.values()) else None
+    return {v.index for v in bm.verts if owner[v.index] is not None and all(owner[q.index] == owner[v.index] for f in v.link_faces for q in f.verts)}
 
 
 def _audit_topology_isolated(
@@ -124,9 +147,13 @@ def _audit_topology_isolated(
         if arm is not None and arm.type == "ARMATURE":
             m_to_obj = o.matrix_world.inverted() @ arm.matrix_world
             jpts = [m_to_obj @ b.head_local for b in arm.data.bones if b.parent]
+            joint_zone = 0.045 * max(max(c[i] for c in o.bound_box) - min(c[i] for c in o.bound_box) for i in range(3))  # 8 cm on a person
+            stiff = _stiff_verts(bm)
             for v in bm.verts:
-                if not v.is_boundary and len(v.link_edges) != 4:
-                    if any((v.co - jp).length <= 0.08 for jp in jpts):
+                if target_mode != "film_cinematic" and any(len(f.verts) == 3 for f in v.link_faces):
+                    continue                                    # the quad rule says nothing about a mesh of triangles: its rings count
+                if not v.is_boundary and len(v.link_edges) != 4 and v.index not in stiff:
+                    if any((v.co - jp).length <= joint_zone for jp in jpts):
                         joint_poles += 1
 
         bm.free()
@@ -167,14 +194,15 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
         aspect_xz = round(dx / max(dz, 1e-5), 3)
         aspect_yz = round(dy / max(dz, 1e-5), 3)
 
-        bleed_faces = 0
+        bleed_faces = painted = 0
         uv_layer = mesh.uv_layers.active
         slot_images: Dict[int, Any] = {}
         for slot_idx, mat in enumerate(mesh.materials):
             if mat and mat.use_nodes and mat.node_tree:
                 for n in mat.node_tree.nodes:
                     if n.type == "TEX_IMAGE" and n.image and n.image.size[0] > 0 and n.image.size[1] > 0:
-                        slot_images[slot_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:])
+                        small = max(n.image.size) <= 256
+                        slot_images[slot_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:] if small else None)
                         break
 
         if uv_layer and slot_images:
@@ -184,6 +212,9 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
                 if not img_entry:
                     continue
                 W, H, px = img_entry
+                if px is None:                                  # a drawing or a photo runs over the faces: its colours may differ
+                    painted += 1
+                    continue
                 cols = []
                 for li in poly.loop_indices:
                     uv = uv_data[li].uv
@@ -210,6 +241,7 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
             "aspect_yz": aspect_yz,
             "bleed_faces": bleed_faces,
             "bleed_ratio": bleed_ratio,
+            "painted_faces": painted,
             "has_custom_normals": mesh.has_custom_normals,
             "pass": (bleed_ratio <= 0.05) and aspect_ok,
         })
@@ -220,7 +252,7 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
 def _audit_uv_isolated(
     objs: List[Any],
     texture_px: int = 1024,
-    target_density: float = 256.0,
+    target_density: float = 0.0,
     tolerance: float = 0.20,
 ) -> Dict[str, Any]:
     rows = []
@@ -271,7 +303,7 @@ def _audit_uv_isolated(
             "uv_area_sum": round(uv_area, 4),
             "world_area_m2": round(world_area, 4),
             "texel_density_px_per_m": round(density, 1),
-            "target_density_px_per_m": target_density,
+            "target_density_px_per_m": target_density or None,
             "out_of_bounds_uvs": out_of_bounds,
             "failed": failed,
             "pass": density_ok and bounds_ok,
@@ -297,7 +329,10 @@ def _audit_anim_isolated(loop_suffix: str = "_loop", root_bone: Optional[str] = 
             bad = []
             for fc in fcurves:
                 d = abs(fc.evaluate(f0) - fc.evaluate(f1))
-                if d > 1e-3:
+                if "rotation_euler" in fc.data_path:  # whole turns of a wheel end where they began
+                    d = abs((d + math.pi) % (2 * math.pi) - math.pi)
+                values = [k.co.y for k in fc.keyframe_points] or [0.0]
+                if d > 0.005 * (max(values) - min(values)) + 1e-5:  # half a percent of the movement cannot be seen
                     bad.append({"channel": f"{fc.data_path}[{fc.array_index}]", "diff": round(d, 4)})
             row["loop_open_channels"] = bad[:20]
             row["loop_closed"] = (len(fcurves) > 0) and (not bad)
@@ -316,7 +351,7 @@ def _audit_anim_isolated(loop_suffix: str = "_loop", root_bone: Optional[str] = 
 def _audit_naming_isolated(objs: List[Any]) -> Dict[str, Any]:
     bad = []
     for o in objs:
-        if o.type == "MESH" and not o.name.startswith(("SM_", "SK_", ".kit_cage_")):
+        if o.type == "MESH" and not o.name.startswith(_AUDIT_NAME_PREFIXES):
             bad.append({"kind": "object", "name": o.name, "expected_prefix": ["SM_", "SK_"]})
         for slot in getattr(o, "material_slots", []):
             if slot.material and not slot.material.name.startswith("MAT_"):
@@ -365,11 +400,21 @@ def kit_audit_run_isolated(
     ref_aspect_xz: float = 0.0,
     asset_name: str = "Scene",
     texture_px: int = 1024,
-    target_density: float = 256.0,
+    target_density: float = 0.0,
 ) -> Dict[str, Any]:
     objs = _resolve_target_meshes(target_objects)
-    atype = audit_type.lower()
+    atype = str(audit_type or "all").lower()
+    if atype not in _AUDIT_TYPES and atype not in _EXTRA_AUDITS:
+        # an unknown name once ran no check at all and still reported a pass
+        return {"error": f"unknown audit_type '{audit_type}'", "audit_types": list(_AUDIT_TYPES) + sorted(_EXTRA_AUDITS), "pass": False}
+    if target_mode not in TARGET_MODES:
+        return {**unknown_word("target_mode", target_mode, TARGET_MODES), "pass": False}
+    missing = [n for n in (target_objects or []) if n not in bpy.data.objects]
+    if missing:
+        return {"error": f"target_objects not found: {missing}", "pass": False}
     results: Dict[str, Any] = {}
+    if atype in _EXTRA_AUDITS:
+        results[atype] = _EXTRA_AUDITS[atype](target_objects)
 
     if atype in ("mesh", "all"):
         results["mesh"] = _audit_mesh_isolated(objs, budget=budget)

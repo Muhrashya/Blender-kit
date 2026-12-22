@@ -5,15 +5,26 @@ source: https://www.khronos.org/gltf/
 verified: never
 status: SEED
 ---
-# Engine profile: generic-gltf (fallback for any engine or viewer that reads glTF 2.0)
+# Export profile: generic-gltf (for any program that opens a 3D file)
 
-Use when the engine is unknown, or as the common denominator. Limits below depend on the runtime that loads the file: ask the user which runtime, or label UNVERIFIED.
+The default. Game engines, web pages, phones, viewers and most 3D programs read glTF 2.0. Limits depend on the program that loads the file: ask the user which one, or label UNVERIFIED. Not needed for pictures and films rendered in Blender.
+
+## Which file for what
+| Goes to | `export_asset(fmt=...)` | Carries | Does not carry |
+|---|---|---|---|
+| game engine, web, viewer, augmented reality | GLB | mesh, PBR textures, skeleton, clips, shape keys, cameras | procedural materials (bake first), hair strands, simulations |
+| older 3D programs, some game engines | FBX | mesh, skeleton, clips, shape keys, simple materials | PBR details vary: attach the textures |
+| film programs | USD, ALEMBIC | mesh, cached movement (cloth, breaking), cameras | Alembic has no materials |
+| 3D printing | STL | closed shape in millimetres | colours, textures; the mesh must be watertight |
+| any modeling program | OBJ | mesh, simple materials | movement, skeleton |
+| scans, point tools | PLY | mesh, vertex colours | movement, materials |
+| another Blender | the .blend itself | everything | - |
 
 ## Import
 | Item | Value | Label |
 |---|---|---|
 | Preferred mesh format | GLB (single binary file) | [RECALLED] |
-| Other accepted formats | glTF + .bin + textures | [RECALLED] |
+| Other accepted formats | glTF + .bin + textures; FBX for programs without glTF | [RECALLED] |
 | Import path / tool | depends on runtime | UNVERIFIED |
 
 ## Coordinates and scale
@@ -41,7 +52,7 @@ Use when the engine is unknown, or as the common denominator. Limits below depen
 | Custom normals | exported | [RECALLED] |
 | Collision / LOD | none in core spec | [RECALLED] |
 | Pivot | object origin; set origin to base-center for props | [ASSUMED] |
-| Modifiers | `export_apply=True` applies them; reported incompatible with shape keys | [RECALLED] verify |
+| Modifiers | applied on export; objects with shape keys (faces, baked cloth) are exported without applying them, because applying removes the keys (`export_asset` does this and says it in `notes`) | [RECALLED] seen with Blender 4.0-5.3 |
 
 ## Naming
 No naming rules in core spec. Animation clip name = Blender action name. [RECALLED]
@@ -73,13 +84,13 @@ No naming rules in core spec. Animation clip name = Blender action name. [RECALL
 | Transparency | OPAQUE / MASK / BLEND | [RECALLED] |
 
 ## VFX
-No particle system in glTF. Deliver meshes + textures + FX spec; the runtime rebuilds the effect. Everything else: UNVERIFIED.
+No particle system in glTF. Three ways out: movement baked to shape keys or keys on objects (cloth, breaking), a sprite sheet (smoke, fire), or meshes + textures + FX spec that the other program rebuilds. Everything else: UNVERIFIED.
 
 ## Camera
 | Item | Value | Label |
 |---|---|---|
 | Camera animation import | glTF supports camera nodes; the Blender exporter has a camera option (introspect `export_cameras`) | [RECALLED] |
-| In-engine cinematic tool | none in core spec | [RECALLED] |
+| Cinematic tool in the other program | none in core spec | [RECALLED] |
 | FOV convention (vertical or horizontal) | vertical (yfov) in glTF perspective cameras | [RECALLED] |
 | Sensor / physical camera | n/a (FOV only) | [RECALLED] |
 | Depth of field | runtime decides | UNVERIFIED |

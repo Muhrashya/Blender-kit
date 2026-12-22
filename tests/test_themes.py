@@ -82,7 +82,7 @@ class ThemeRouting(unittest.TestCase):
         ("make an 8 bit pixel coin effect", "pixel"),
         ("pixel art sword", "pixel"),
         ("gaya piksel karakter", "pixel"),
-        ("model a low poly car under 5000 tris for Roblox", "lowpoly"),
+        ("model a low poly car under 5000 tris for my game", "lowpoly"),
         ("a photorealistic sports car", "realistic"),
         ("make a voxel house", "voxel"),
         ("hand-painted treasure chest", "stylized"),

@@ -1,13 +1,17 @@
-# Screenshot angles
+# Pictures for checking
 
-| Name | View | Use |
+| Name | How | Use |
 |---|---|---|
-| front | orthographic front | proportions, symmetry |
-| side | orthographic side | depth, profile |
-| back | orthographic back | hidden side check |
-| 3q | perspective 3/4 | overall read |
-| wire | wireframe overlay, front and side | topology |
+| front, side, back | `look(mode="angles", views=["front", "right", "back"])` | proportions, depth, hidden side |
+| 3q | view `three_quarter` | overall read |
+| top | view `top` | layout, symmetry |
+| wire | `shading="wireframe"`, front and side | topology |
+| xray | `shading="xray"` | bones inside the mesh, inner faces |
 | joint_<name> | wireframe close-up from the bend side | joint loops |
 | pose_<joint>_<n> | posed armature | rig test |
-| dark / light | effect on dark and light background | VFX readability |
-File names: `qa_<name>.png`. Same camera for compare shots.
+| dark / light | effect on dark and light background | effect readability |
+| shot_<n> | `look(mode="shots", frame_count=3)` | what the viewer sees: start, middle, end |
+| render | `shading="rendered"` | light, real materials, hair, fog |
+| strip | `look(mode="frames", frame_count=6)` | movement |
+| grey | the shot in black and white (`render_output` grade "noir" on a test frame) | does the subject stand out without colour |
+File names: `qa_<name>.png`. Same camera for compare pictures. Look at the picture itself, not only at the numbers that came with it.

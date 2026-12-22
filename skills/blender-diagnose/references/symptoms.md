@@ -1,6 +1,6 @@
 # Symptom table
 
-Contents: A shading and normals | B UV and bake | C scale, axis, export | D rig and deformation | E animation | F VFX | G modular and misc | H theme looks and sculpting
+Contents: A shading and normals | B UV and bake | C scale, axis, export | D rig and deformation | E animation | F VFX and physics | G modular and misc | H theme looks and sculpting | I light, camera, render | J reference match | K hair and faces
 
 CHECK scripts live in `docs/blender/scripts/`. Snippet names refer to `bpy-recipes.md`.
 
@@ -22,7 +22,7 @@ CHECK scripts live in `docs/blender/scripts/`. Snippet names refer to `bpy-recip
 | Bake has skewed or floating artifacts | cage or ray distance wrong; HP/LP misaligned | cage_extrusion, max_ray_distance; overlay screenshot | tune cage; align HP and LP origins and scale | blender-uv-bake |
 | Colors differ between Blender and engine | color space; lighting | texture colorspace per slot (engine.md) | base color sRGB, data maps Non-Color | blender-material |
 
-## C. Scale, axis, export
+## C. Scale, axis, export (the file is opened in another program)
 | Symptom | Likely cause | CHECK | FIX | Route |
 |---|---|---|---|---|
 | Wrong size in engine | unit scale or FBX scale option | `scene_info.py` unit_scale; import test cube (engine.md) | set scale option per engine.md; apply transforms | blender-export |
@@ -31,6 +31,8 @@ CHECK scripts live in `docs/blender/scripts/`. Snippet names refer to `bpy-recip
 | Extra objects in the file | `use_selection` false | export_asset.py options_used | select only deliverables; use_selection True | blender-export |
 | Animations missing | action not exported; option name differs by version | introspect the exporter properties | set the version's animation option | blender-export |
 | Tri count higher in engine | engine counts after triangulation; modifiers not applied | audit_mesh `tris` (evaluated) vs engine number | compare triangles, not vertices; apply modifiers | blender-export |
+| Face or cloth does not move in the file | shape keys lost because modifiers were applied on export | `export_asset` result `notes` | let `export_asset` leave the modifiers off, or apply them before making the keys | blender-export |
+| 3D print is 1000 times too small | STL has no unit; metres were written | size in the slicer | `export_asset(fmt="STL")` writes millimetres | blender-export |
 
 ## D. Rig and deformation
 | Symptom | Likely cause | CHECK | FIX | Route |
@@ -49,13 +51,17 @@ CHECK scripts live in `docs/blender/scripts/`. Snippet names refer to `bpy-recip
 | Foot sliding | travel speed vs stride | measure root drift per cycle (audit_anim ROOT_BONE) | match speed to stride or use engine root motion (engine.md) | blender-animate |
 | Wrong clip length in engine | fps mismatch | scene fps vs engine.md fps | set fps before keying | blender-animate |
 
-## F. VFX
+## F. VFX and physics
 | Symptom | Likely cause | CHECK | FIX | Route |
 |---|---|---|---|---|
 | Flipbook jitters or clips | subject touches frame edge; camera moved | `audit_flipbook.py` clipped_frames | widen padding; lock camera | blender-vfx-flipbook |
 | Effect invisible on light background | additive blend on white | readability screenshots (dark + light) | alpha or cutout; raise contrast | blender-vfx |
 | Transparent sorting glitches | overlapping alpha meshes | count overlapping layers | additive, cutout, or fewer layers | blender-vfx-mesh |
-| Simulation too slow | resolution too high | domain resolution value | lower resolution, bake once | blender-vfx-sim |
+| Simulation too slow | too many faces or pieces | face count of the cloth, `pieces` | fewer faces, thickness and detail after the bake | blender-vfx-sim |
+| Cloth falls through the body | cloth too coarse; body has no collision | `sim_setup(kind="list")` | `collide_with=[...]`, more faces, start farther away | blender-vfx-sim |
+| Pieces explode at the first frame | they overlap at the start | wireframe `look` at frame 1 | leave a gap; `blast=0` | blender-vfx-sim |
+| Physics differs from the last try | not baked, or frames were skipped | scene audit "unbaked" | `sim_setup(kind="bake")` | blender-vfx-sim |
+| Smoke or fire not in the file | volumes stay in Blender | file content | `render_output(action="sprites", directions=1)` | blender-render |
 
 ## G. Modular and misc
 | Symptom | Likely cause | CHECK | FIX | Route |
@@ -67,11 +73,42 @@ CHECK scripts live in `docs/blender/scripts/`. Snippet names refer to `bpy-recip
 ## H. Theme looks and sculpting
 | Symptom | Likely cause | CHECK | FIX | Route |
 |---|---|---|---|---|
-| Toon or cel look is flat white or missing in the render | Cycles render (Shader to RGB is EEVEE-only) | `scene.render.engine` | render in EEVEE (`look_apply_theme` sets it) | blender-camera |
+| Toon or cel look is black, flat white or missing in the render | Cycles render (Shader to RGB is EEVEE-only) | `scene.render.engine` | render in EEVEE (`look_apply_theme` sets it) | blender-render |
 | Colours look washed out | AgX view transform on a flat-colour theme | `view_settings.view_transform` | Standard for stylized, toon, cel, comic and pixel looks | blender-material |
 | No light bands on a toon object | world light too bright | `look_apply_theme` result `world_split` | apply the look with `render=True` (dims the world for lighting only) | blender-material |
 | Outline missing or pokes through | no `KIT_Outline` modifier, or width too big on thin parts | `look_apply_theme(action="check")` | re-apply; lower `outline_width` | blender-material |
 | Blotchy cel shadows on faces | default normals | `look` in material view | transfer normals from a simple shape; smooth the face | blender-sculpt |
-| Pixels shimmer between frames | camera not on the pixel grid; motion not stepped | render 3 frames | pixel theme timing (stepped); snap the camera | blender-camera |
+| Pixels shimmer between frames | camera not on the pixel grid; motion not stepped | render 3 frames | pixel theme timing (stepped); static camera | blender-camera |
 | A sculpt stroke did nothing | radius under the edge length | result `warnings` (coarse) | `mesh_sculpt(op="remesh")` first | blender-sculpt |
 | Sculpt spikes or lumps | strength too high for the density | wireframe `look` | `mesh_sculpt(op="smooth", iterations=3)` | blender-sculpt |
+
+## I. Light, camera, render
+| Symptom | Likely cause | CHECK | FIX | Route |
+|---|---|---|---|---|
+| Picture is black | no light, no camera, camera inside an object, or a fog volume over a sky | `look` brightness; scene audit | `scene_light_rig(preset="three_point")`; `camera_shot(action="audit")`; fog as a box, not in the world | blender-light |
+| Too dark or too bright | exposure, lamp strength for another size | `look(shading="rendered")` brightness | `exposure=` in `scene_light_rig`; the rig scales itself to `target` | blender-light |
+| Flat, no depth | light from the camera side, as strong from everywhere | same picture in grey | key light from the side, weaker fill, rim light | blender-light |
+| Subject disappears in the background | same brightness and colour | same picture in grey | rim light, `backdrop` or background lighter or darker | blender-light |
+| Grain, dancing dots | too few samples, no denoiser, small lamps | samples value; `note` in the job | samples x2, denoise, larger lamps | blender-render |
+| Render takes hours | samples, volumes, 4k | `seconds_per_frame` | EEVEE, 128 samples + denoise, 1080p | blender-render |
+| Nothing moves in the video | physics not baked, frames outside the animation | job `warnings` (frozen) | bake; check the frame range of the shot | blender-render |
+| Video starts with the wrong camera | timeline marker missing | `camera_shot(action="list")` | make the shot again with its `frames` | blender-camera |
+| Things look tiny, like toys | too much background blur, camera too high | f-stop, camera height | `fstop` 5.6 or more, eye height | blender-camera |
+| Changes are not in the render | the job runs on a copy from the moment it started | job start time | start the job again | blender-render |
+
+## J. Reference match
+| Symptom | Likely cause | CHECK | FIX | Route |
+|---|---|---|---|---|
+| Does not look like the picture | built from memory, or only the size matches | `render_mask_compare` IoU per view | measure the views, blockout from the outlines | blender-ref |
+| Hole of a handle or chair back is closed | openings were filled | `gaps_closed` in the result | `ref_measure(holes="keep")` or `holes_px` | blender-ref |
+| Windows became holes | glass is brighter than the frame | saved mask | `ref_measure(holes="fill")` | blender-ref |
+| Shape right from the side, wrong from the front | width was guessed | `assumed` in the result | measure the FRONT view or ask for the width | blender-ref |
+
+## K. Hair and faces
+| Symptom | Likely cause | CHECK | FIX | Route |
+|---|---|---|---|---|
+| Bald spots | region group too small, too few strands | `look` from the back and top | paint the group, higher `count` | blender-hair |
+| Hair stands off like a tent | too stiff or too long for the comb direction | side view | `droop` up, `comb` down, shorter | blender-hair |
+| Hair missing in the exported file | strands do not travel | export format | `output="locks"` or `output="cards"` | blender-hair |
+| Blink does not close | eyelid has too few loops | close-up at the blink frame | more loops on the lid; blink value up to 1.0 | blender-face |
+| Smile looks like pain | only the mouth moves | close-up | add the eyes: cheeks up, lids a little closed | blender-face |

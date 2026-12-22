@@ -1,6 +1,6 @@
 ---
 name: blender-sculpt
-description: Use when an object needs organic or detailed forms that are hard to box-model (creatures, characters, faces, rocks, cliffs, bark, food, cloth folds, soft or melted shapes) or the user asks to sculpt (pahat). Sculpts with strokes given as data through mesh_sculpt (draw, clay, inflate, grab, smooth, flatten, pinch, crease, noise), then hands the sculpt to retopology for a game mesh.
+description: "Use when an object needs organic or detailed forms that are hard to box-model (creatures, characters, faces, rocks, cliffs, bark, food, cloth folds, soft or melted shapes) or the user asks to sculpt (pahat). Strokes are given as data (mesh_sculpt: draw, clay, inflate, grab, smooth, flatten, pinch, crease, noise); the result is kept for film and stills or goes to retopology for games and animation."
 ---
 # Sculpt (base mesh -> even density -> big, medium, small forms -> retopo)
 
@@ -44,4 +44,4 @@ The forms match the brief or the reference in 4 `look` views; no spikes or self-
 | one side differs | `op="symmetrize"` |
 
 ## Next
-blender-retopo (game) -> blender-topology -> blender-uv-bake (bake the sculpt's detail into normal maps).
+Stills and things that do not bend: blender-material. Moving characters and files: blender-retopo -> blender-topology -> blender-uv-bake (the sculpt's detail as normal map).

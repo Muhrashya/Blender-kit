@@ -55,7 +55,7 @@ The proposed solution introduces a **Universal Quad Control Cage** compiled per 
 ### CUJ 2: Dual-Cage Compilation from High-Poly SubD to Real-Time Game Export
 
 *   **Given**: A multi-part creature or weapon authored on a clean quad control cage (`_HP`) with SubD crease weights and procedural materials.
-*   **When**: The user requests `/blender export engine=roblox style=lowpoly` (or switches `target_mode` to `game_realtime`).
+*   **When**: The user requests `/blender export engine=<profile> style=lowpoly` (or switches `target_mode` to `game_realtime`).
 *   **Then**: The native `mesh_compile_target` tool evaluates a game-ready `_LP` mesh that strips hidden inner shells, preserves 3-ring quad loops at deforming joints, dissolves coplanar loops, beauty-triangulates static facets within the role's triangle budget, bakes procedural shaders into a zero-bleed texture atlas, passes `blender-qa` (`SHIP`), and exports a verified `.fbx`/`.glb` file.
 
 ## Technical Plan (Architecture)
@@ -204,7 +204,7 @@ When `/blender` spawns a multi-agent swarm on a complex asset:
 ### Alternative C: Storing All Intermediate State in `./docs/blender/` and `./blender-out/` Inside the Working Directory
 
 *   **Pros**: Simple relative path resolution (`./blender-out/<asset>/`) that requires no OS App-Data lookup or `.blend` UUID tracking.
-*   **Cons**: Pollutes non-clean folders, existing Unity/Unreal/Roblox repositories, or quick `.blend` editing sessions with untracked markdown files, audit JSONs, viewport screenshots, and multi-hundred-megabyte `.blend` checkpoints.
+*   **Cons**: Pollutes non-clean folders, existing game repositories, or quick `.blend` editing sessions with untracked markdown files, audit JSONs, viewport screenshots, and multi-hundred-megabyte `.blend` checkpoints.
 *   **Reason for Rejection**: Rejected by author: violates the zero-footprint requirement when working inside arbitrary or existing project directories.
 
 --------------------------------------------------------------------------------

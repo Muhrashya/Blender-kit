@@ -7,7 +7,8 @@ Fill BEFORE modeling. Observed = visible in the image. Assumed = not visible, yo
 |---|---|---|---|
 
 ## 2. Object
-- Class (prop / hard-surface / character / creature / environment / vehicle / effect):
+- Class (prop / furniture / machine / weapon / vehicle / building / nature / character / creature / place / effect):
+- Kind of shape (round around an axis / blocky / one smooth body / body with limbs / flat outline) and the way to build it:
 - One-sentence description (observed only):
 - Symmetry: none / mirror X / radial N:
 - Real-world size [USER] or [ASSUMED]:
@@ -32,10 +33,14 @@ Fill BEFORE modeling. Observed = visible in the image. Assumed = not visible, yo
 | Item | Chosen simplest assumption | Critical? (ask user if yes) |
 |---|---|---|
 
-## 8. Theme match
+## 8. Measured views (from ref_measure and render_mask_compare)
+| View | Real size used, and its source | Openings kept / filled | IoU | Gate |
+|---|---|---|---|---|
+
+## 9. Theme match
 - Theme in use (docs/blender/theme.md):
 - Nearest built-in theme, if the picture has its own look (then make a custom theme):
 - Deviations the image has from that theme:
 
-## 9. Verdict
+## 10. Verdict
 - Enough to model? yes / no (if no: the single question to ask)

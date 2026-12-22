@@ -21,7 +21,7 @@ def main() -> None:
         args = parser.parse_args()
         if args.cmd == "build-addon":
             zpath = build_addon_zip(args.output)
-            print(f"Built Blender-Kit v4.3 add-on archive: {zpath}")
+            print(f"Built Blender-Kit v4.4 add-on archive: {zpath}")
             return
         if args.cmd == "install-addon":
             paths = install_addon(blender_version=args.blender_version, target_dir=args.target_dir)
@@ -29,8 +29,8 @@ def main() -> None:
                 print("No Blender user addon directories found. Use --target-dir or build-addon to install manually.")
                 sys.exit(1)
             for p in paths:
-                print(f"Installed Blender-Kit v4.3 add-on -> {p}")
-            print("In Blender: Edit > Preferences > Add-ons > enable 'Interface: Blender-Kit v4.3 Standalone MCP' -> Sidebar (N) > Blender-Kit > Start Server.")
+                print(f"Installed Blender-Kit v4.4 add-on -> {p}")
+            print("In Blender: Edit > Preferences > Add-ons > enable 'Interface: Blender-Kit v4.4 Standalone MCP' -> Sidebar (N) > Blender-Kit > Start Server.")
             return
 
     run_mcp_server()

@@ -18,21 +18,21 @@ const ORDER = [
   "vision_inspect.py",
   "ai_extensions.py",
   "reference_match.py",
+  "picture_trace.py",
+  "picture_look.py",
+  "outline_shapes.py",
+  "mesh_diet.py",
   "object_pipeline.py",
+  "film_scene.py",
+  "physics_sim.py",
+  "hair_face.py",
+  "render_jobs.py",
+  "surfaces.py",
+  "drawn_fx.py",
+  "body_motion.py",
 ];
 
-const INTERNAL_MODULES = new Set([
-  "session_store",
-  "modeling_subd",
-  "target_compile",
-  "node_graphs",
-  "rigging_anim",
-  "audits",
-  "vision_inspect",
-  "ai_extensions",
-  "reference_match",
-  "object_pipeline",
-]);
+const INTERNAL_MODULES = new Set(ORDER.map((f) => f.replace(/\.py$/, "")));
 
 function stripInternalImports(src) {
   const lines = src.split(/\r?\n/);
@@ -70,45 +70,20 @@ for (const fname of ORDER) {
   chunks.push(`\n# --- ${fname} ---\n` + stripInternalImports(raw).trim());
 }
 
-chunks.push(`
-NATIVE_HANDLER_MAP = {
-    "kit_session_manage": kit_session_manage,
-    "kit_checkpoint": kit_checkpoint,
-    "kit_create_primitive": kit_create_primitive,
-    "kit_bmesh_edit": kit_bmesh_edit,
-    "kit_subd_and_loops": kit_subd_and_loops,
-    "kit_compile_target": kit_compile_target,
-    "kit_transform_and_assemble": kit_transform_and_assemble,
-    "kit_modifier": kit_modifier,
-    "kit_curve_tube": kit_curve_tube,
-    "kit_node_graph_build": kit_node_graph_build,
-    "kit_uv_unwrap": kit_uv_unwrap,
-    "kit_material_preset": kit_material_preset,
-    "kit_bake_maps": kit_bake_maps,
-    "kit_add_gleam_effect": kit_add_gleam_effect,
-    "kit_rig_build_armature": kit_rig_build_armature,
-    "kit_pro_motion": kit_pro_motion,
-    "kit_clean_and_strip_shells": kit_clean_and_strip_shells,
-    "kit_optimize_quads_to_tris": kit_optimize_quads_to_tris,
-    "kit_audit_run_isolated": kit_audit_run_isolated,
-    "kit_export_asset": kit_export_asset,
-    "kit_get_scene_info": kit_get_scene_info,
-    "kit_get_object_info": kit_get_object_info,
-    "kit_look": kit_look,
-    "kit_execute_code": kit_execute_code,
-    "kit_ai_status": kit_ai_status,
-    "kit_generate_3d_start": kit_generate_3d_start,
-    "kit_generate_3d_status": kit_generate_3d_status,
-    "kit_generate_3d_import": kit_generate_3d_import,
-    "kit_ref_measure": kit_ref_measure,
-    "kit_ref_setup": kit_ref_setup,
-    "kit_mesh_from_silhouettes": kit_mesh_from_silhouettes,
-    "kit_loft_sections": kit_loft_sections,
-    "kit_render_mask_compare": kit_render_mask_compare,
-    "kit_reduce_to_budget": kit_reduce_to_budget,
-    "kit_material_recolor": kit_material_recolor,
+// The handler map has one home, handlers/__init__.py: a second list here once left three handlers out.
+const registry = fs.readFileSync(path.join(handlersDir, "__init__.py"), "utf8");
+const map = registry.match(/^NATIVE_HANDLER_MAP = \{[\s\S]*?^\}/m);
+if (!map) {
+  console.error("NATIVE_HANDLER_MAP not found in handlers/__init__.py");
+  process.exit(1);
 }
-`);
+for (const [, name] of map[0].matchAll(/: (kit_[a-z0-9_]+),/g)) {
+  if (!chunks.some((c) => c.includes(`\ndef ${name}(`))) {
+    console.error(`${name} is in the handler map but no bundled module defines it: add its file to ORDER`);
+    process.exit(1);
+  }
+}
+chunks.push(`\n${map[0]}\n`);
 
 fs.writeFileSync(outPath, chunks.join("\n") + "\n", "utf8");
 console.log(`Synced ${ORDER.length} handler modules -> skills/blender-setup/templates/scripts/blender_kit_ops.py`);

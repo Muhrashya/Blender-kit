@@ -1,12 +1,12 @@
 """
-Object pipeline for blender-kit v4.3: sculpt any mesh, give it a theme's look, and animate it.
+Object pipeline for blender-kit v4.4: sculpt any mesh, give it a theme's look, and animate it.
 
   kit_sculpt         sculpt strokes as data (draw, clay, inflate, grab, smooth, flatten, pinch, crease, noise)
                      plus remesh, subdivide and symmetrize; runs headless and with the Blender window open
   kit_theme_look     a theme's look on objects: materials (PBR, painted, flat, toon, cel, halftone), outlines
                      (inverted hull), render settings and an optional light rig; action apply | check | remove
   kit_object_motion  object animation presets (spin, bob, float, bounce, squash_stretch, pulse, shake, swing,
-                     hinge, orbit, wobble, pop_in) with the theme's timing (smooth, snappy, twos, threes, stepped, hold)
+                     hinge, orbit, wobble, pop_in, path) with the theme's timing (smooth, snappy, twos, threes, stepped, hold)
 
 Sizes are relative to the object (radius in metres, outline width as a fraction of the object's size), so the
 same call works on a coin and on a house. Themes: realistic, stylized, lowpoly, voxel, cartoon, anime, comic, pixel.
@@ -35,8 +35,10 @@ except ImportError:
 
 try:
     from .modeling_subd import _apply_single_modifier_depsgraph
+    from .session_store import linear_rgb, unknown_word
 except ImportError:
     from modeling_subd import _apply_single_modifier_depsgraph
+    from session_store import linear_rgb, unknown_word
 
 _OP_THEMES = ("realistic", "stylized", "lowpoly", "voxel", "cartoon", "anime", "comic", "pixel")
 
@@ -183,6 +185,9 @@ def kit_sculpt(
             return {"object": ob.name, "op": op, "levels": lv, "verts_before": before, "verts": len(ob.data.vertices)}
         bm = bmesh.new()
         bm.from_mesh(me)
+        if str(side).upper() not in ("+X", "X", "-X"):
+            bm.free()
+            return unknown_word("side", side, ("+X", "-X"))
         keep = "X" if side.upper().lstrip("+") == "X" else "-X"
         bmesh.ops.symmetrize(bm, input=list(bm.verts) + list(bm.edges) + list(bm.faces), direction=keep)
         bm.to_mesh(me)
@@ -512,6 +517,17 @@ def _op_build_npr(mat, theme: str, cfg: Dict[str, Any], aspect: float) -> None:
         ink.location = (x0 + 1080, y0 - 550)
         ink.outputs[0].default_value = (0.02, 0.02, 0.03, 1.0)
         col = _op_mix(nt, "MIX", col, ink.outputs[0], x0 + 1260, y0 - 200, fac_sock=both.outputs["Value"])
+    own = (src_bsdf.inputs.get("Emission Color") or src_bsdf.inputs.get("Emission")) if src_bsdf is not None else None
+    power = float(src_bsdf.inputs["Emission Strength"].default_value) if src_bsdf is not None and "Emission Strength" in src_bsdf.inputs else 1.0
+    if own is not None and power > 0.0 and (own.is_linked or max(own.default_value[:3]) > 0.001):      # what shines keeps shining
+        if own.is_linked:
+            glow = own.links[0].from_socket
+        else:
+            node = nt.nodes.new("ShaderNodeRGB")
+            node.location = (x0 + 1080, y0 + 520)
+            node.outputs[0].default_value = tuple(min(1.0, c * min(1.0, power)) for c in own.default_value[:3]) + (1.0,)
+            glow = node.outputs[0]
+        col = _op_mix(nt, "ADD", col, glow, x0 + 1260, y0 + 300)
     emit = nt.nodes.new("ShaderNodeEmission")
     emit.location = (out.location.x - 200, out.location.y - 300)
     emit.inputs["Strength"].default_value = 1.0
@@ -708,6 +724,27 @@ def _op_main_color(ob) -> Tuple[float, float, float]:
     return (0.8, 0.8, 0.8)
 
 
+def _op_tips(ob, most: float = 2.0) -> bool:
+    """An even outline shoots out in long spikes at sharp tips (feathers, blades, star points): a vertex group holds it back
+    there, so that the line gets at most twice as wide. Returns whether the mesh has such tips."""
+    old = ob.vertex_groups.get("KIT_Outline")
+    if old:
+        ob.vertex_groups.remove(old)
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    bm.normal_update()
+    share = {v.index: most / v.calc_shell_factor() for v in bm.verts if v.link_faces and v.calc_shell_factor() > most}
+    count = len(bm.verts)
+    bm.free()
+    if not share:
+        return False
+    group = ob.vertex_groups.new(name="KIT_Outline")
+    group.add([i for i in range(count) if i not in share], 1.0, "REPLACE")
+    for i, w in share.items():
+        group.add([i], w, "REPLACE")
+    return True
+
+
 def kit_theme_look(
     theme: str = "cartoon",
     obj_names: Optional[List[str]] = None,
@@ -724,6 +761,15 @@ def kit_theme_look(
     """Give objects a theme's look (materials, outline, render). action: apply | check | remove."""
     theme = (theme or "").lower()
     action = (action or "apply").lower()
+    if action not in ("apply", "check", "remove"):
+        return unknown_word("action", action, ("apply", "check", "remove"))
+    if engine is not None and str(engine).upper() not in ("EEVEE", "CYCLES", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+        return unknown_word("engine", engine, ("EEVEE", "CYCLES"))
+    try:
+        color = None if color is None else linear_rgb(color)
+        outline_color = None if outline_color is None else linear_rgb(outline_color)
+    except ValueError as exc:
+        return {"error": str(exc)}
     obs, missing = _op_target_objects(obj_names)
     if missing:
         return {"error": f"Objects not found: {missing}"}
@@ -737,7 +783,10 @@ def kit_theme_look(
             mod = ob.modifiers.get("KIT_Outline")
             if mod is not None:
                 ob.modifiers.remove(mod)
-            while len(ob.material_slots) > len(names):
+            tips = ob.vertex_groups.get("KIT_Outline")
+            if tips is not None:
+                ob.vertex_groups.remove(tips)
+            while len(ob.data.materials) > len(names):
                 ob.data.materials.pop()
             for i, n in enumerate(names):
                 ob.material_slots[i].material = bpy.data.materials.get(n) if n else None
@@ -821,6 +870,7 @@ def kit_theme_look(
             mod.use_rim = False
             mod.use_even_offset = True
             mod.material_offset = len(ob.material_slots) - 1
+            mod.vertex_group = "KIT_Outline" if _op_tips(ob) else ""
         ob[_LOOK_PROP] = theme
         done.append(ob.name)
     result = {"action": "apply", "theme": theme, "objects": done, "materials": sorted({m.name for m in cache.values()}),
@@ -843,13 +893,14 @@ def kit_theme_look(
 _TIMING_BY_THEME = {"realistic": "smooth", "stylized": "snappy", "lowpoly": "snappy", "voxel": "stepped",
                     "cartoon": "snappy", "anime": "twos", "comic": "hold", "pixel": "stepped"}
 _MOTIONS = ("spin", "turntable", "bob", "float", "bounce", "squash_stretch", "pulse", "shake", "swing", "hinge",
-            "orbit", "wobble", "pop_in")
+            "orbit", "wobble", "pop_in", "path")
 _AXES = {"X": 0, "Y": 1, "Z": 2}
 _MOTION_PATHS = {
     "spin": {"rotation_euler"}, "turntable": {"rotation_euler"}, "orbit": {"rotation_euler"},
     "swing": {"rotation_euler"}, "hinge": {"rotation_euler"}, "wobble": {"rotation_euler"},
     "bob": {"location"}, "shake": {"location"}, "float": {"location", "rotation_euler"},
     "bounce": {"location", "scale"}, "squash_stretch": {"scale"}, "pulse": {"scale"}, "pop_in": {"scale"},
+    "path": {"location", "rotation_euler"},
 }
 
 
@@ -925,7 +976,7 @@ def _op_apply_timing(fcs, timing: str, fps: int, motion: str) -> Dict[str, Any]:
     info = {"timing": timing}
     for fc in fcs:
         for kp in fc.keyframe_points:
-            if motion in ("spin", "turntable", "orbit"):
+            if motion in ("spin", "turntable", "orbit") or (motion == "path" and timing != "hold"):
                 kp.interpolation = "LINEAR"
             elif timing == "hold":
                 kp.interpolation = "CONSTANT"
@@ -947,6 +998,27 @@ def _op_apply_timing(fcs, timing: str, fps: int, motion: str) -> Dict[str, Any]:
     return info
 
 
+def _op_spline(P, closed: bool, per: int = 24):
+    """Catmull-Rom curve through the points, as dense samples and the distance travelled at each."""
+    n = len(P)
+    if n == 2:
+        out = [P[0].lerp(P[1], i / per) for i in range(per + 1)]
+    else:
+        out = []
+        for i in range(n - 1):
+            p1, p2 = P[i], P[i + 1]
+            p0 = P[i - 1] if i > 0 else (P[-2] if closed else p1 * 2 - p2)
+            p3 = P[i + 2] if i + 2 < n else (P[1] if closed else p2 * 2 - p1)
+            for k in range(per):
+                t = k / per
+                out.append(0.5 * ((2 * p1) + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (3 * p1 - p0 - 3 * p2 + p3) * t ** 3))
+        out.append(P[-1].copy())
+    run = [0.0]
+    for a, b in zip(out[:-1], out[1:]):
+        run.append(run[-1] + (b - a).length)
+    return out, run
+
+
 def kit_object_motion(
     obj_name: str,
     motion: str = "spin",
@@ -962,15 +1034,25 @@ def kit_object_motion(
     seed: int = 0,
     clip_name: Optional[str] = None,
     set_scene_range: bool = False,
+    points: Optional[List[List[float]]] = None,
+    face_travel: bool = True,
+    ease: bool = True,
 ) -> Dict[str, Any]:
-    """Animate any object (no rig needed). amount: degrees for turns, metres for moves, a ratio for scale."""
+    """Animate any object (no rig needed). amount: degrees for turns, metres for moves, a ratio for scale.
+
+    motion "path" sends it along a smooth curve through world points (one point = from here to there), its front
+    (-Y) turned into the direction of travel; ease starts and stops softly, off = constant speed."""
     ob = bpy.data.objects.get(obj_name)
     if ob is None:
         return {"error": f"Object '{obj_name}' not found"}
     motion = (motion or "").lower()
     if motion not in _MOTIONS:
         return {"error": f"Unknown motion '{motion}'", "motions": list(_MOTIONS)}
-    ax = _AXES.get(axis.upper().lstrip("-"), 2)
+    if str(axis).upper().lstrip("-") not in _AXES:
+        return unknown_word("axis", axis, ("X", "Y", "Z", "-X", "-Y", "-Z"))
+    if theme and str(theme).lower() not in _TIMING_BY_THEME:
+        return {**unknown_word("theme", theme, _TIMING_BY_THEME), "hint": "a theme of your own: give timing= instead (row Animation timing)"}
+    ax = _AXES[axis.upper().lstrip("-")]
     sign = -1.0 if axis.startswith("-") else 1.0
     f0, f1 = int(frame_start), int(frame_end)
     if f1 <= f0:
@@ -979,7 +1061,9 @@ def kit_object_motion(
     timing = (timing or _TIMING_BY_THEME.get(theme_l, "smooth")).lower()
     if timing not in ("smooth", "snappy", "twos", "threes", "stepped", "hold"):
         return {"error": f"Unknown timing '{timing}'", "timings": ["smooth", "snappy", "twos", "threes", "stepped", "hold"]}
-    one_shot = motion in ("pop_in", "hinge", "wobble")
+    if motion == "path" and not points:
+        return {"error": "motion 'path' needs points: [[x, y, z], ...] in world metres"}
+    one_shot = motion in ("pop_in", "hinge", "wobble", "path")
     loop = (not one_shot) if loop is None else bool(loop)
     size = max(max(ob.dimensions), 1e-6) if ob.type == "MESH" else 1.0
     scene = bpy.context.scene
@@ -1107,6 +1191,35 @@ def kit_object_motion(
             t = i / keys
             ang = 0.0 if i in (0, keys) else a * ((-1) ** i) * (1.0 - t)
             _op_key(target, at(t), rot=rot_with(ang))
+    elif motion == "path":
+        way = [Vector(p) for p in points]
+        if len(way) == 1:
+            way.insert(0, target.matrix_world.translation.copy())
+        closed_way = len(way) > 3 and (way[0] - way[-1]).length < 1e-6
+        curve, run = _op_spline(way, closed_way)
+        inv = target.parent.matrix_world.inverted() if target.parent else None
+        yaw = None
+        k = 0
+        for f in sorted(set(range(f0, f1 + 1, 2)) | {f1}):
+            t = (f - f0) / span
+            if ease and not closed_way:
+                t = t * t * (3 - 2 * t)
+            d = t * run[-1]
+            while k < len(run) - 2 and run[k + 1] < d:
+                k += 1
+            a, b = curve[k], curve[k + 1]
+            pos = a.lerp(b, 0.0 if run[k + 1] <= run[k] else (d - run[k]) / (run[k + 1] - run[k]))
+            r = rot0.copy()
+            flat = Vector((b.x - a.x, b.y - a.y))
+            if face_travel and flat.length > 1e-9:
+                want = math.atan2(flat.x, -flat.y)
+                if yaw is not None:  # never spin the long way round between two keys
+                    want = yaw + (want - yaw + math.pi) % (2 * math.pi) - math.pi
+                yaw = want
+            if yaw is not None:
+                r[2] = yaw
+            _op_key(target, f, loc=inv @ pos if inv else pos, rot=r)
+        path_m = run[-1]
     elif motion == "pop_in":
         o = 0.15 if amount is None else float(amount)
         _op_key(target, at(0.0), scl=scl0 * 0.001)
@@ -1131,4 +1244,5 @@ def kit_object_motion(
         "object": ob.name, "animated": target.name, "pivot": pivot_name, "motion": motion, "action": act.name,
         "frames": [f0, f1], "fps": fps, "seconds": round(span / fps, 3), "loop": loop, "loop_closed": closed,
         "keys": sum(len(fc.keyframe_points) for fc in fcs), **tinfo,
+        **({"path_m": round(path_m, 3), "speed_mps": round(path_m / (span / fps), 2)} if motion == "path" else {}),
     }

@@ -24,10 +24,10 @@ fx_theme = the `fx=` argument, else config.md `fx_theme`, else config.md `theme`
 |---|---|---|
 | realistic | simulate or layer noise textures; render with motion blur; grayscale + alpha for tintable smoke; neutral lighting; larger frames | bake coloured lighting that conflicts with the scene; huge sheets without need |
 | stylized | design a 3-5 colour ramp; strong silhouette first; ease with overshoot | photoreal noise; muddy gradients |
-| lowpoly | draw with geometry first; render flat or emissive; hard alpha; stepped timing; at most 8 quantized colours | soft gradients, blur, many frames, fine noise |
+| lowpoly | `fx_drawn(look="facet")`, or draw with geometry first; render flat or emissive; hard alpha; stepped timing; at most 8 quantized colours | soft gradients, blur, many frames, fine noise |
 | voxel | build from cubes on the project voxel grid; palette colours only; nearest filtering | non-grid rotations, smooth motion blur |
-| cartoon | draw the shape first; outline every layer; squash on the burst and stretch on the travel | noise textures, soft gradients, grey shadows |
-| anime | sharp silhouettes; white core with a coloured edge; an impact frame on the hit; hold the peak, then cut fast | smooth easing everywhere; muddy multi-colour gradients |
+| cartoon | `fx_drawn(look="ink")` for fire, smoke, bursts; own shapes: draw the shape first; outline every layer; squash on the burst and stretch on the travel | noise textures, soft gradients, grey shadows |
+| anime | `fx_drawn(look="cel")` for fire, slashes, bursts; own shapes: sharp silhouettes; white core with a coloured edge; an impact frame on the hit; hold the peak, then cut fast | smooth easing everywhere; muddy multi-colour gradients |
 | comic | ink outlines; halftone in the shadow tone; a sound word on big hits | glow, blur, photographic smoke |
 | pixel | render at the target pixel size; palette colours only; nearest filtering | anti-aliasing, blur, bloom, sub-pixel motion |
 

@@ -3,7 +3,7 @@
 
 # --- session_store.py ---
 """
-Session Vault, Datablock Lease Table, and Atomic Context Guard for blender-kit v3.0.
+Session Vault, Datablock Lease Table, and Atomic Context Guard for blender-kit v4.4.
 Resolves OS App-Data session paths keyed to scene UUID, mirrors state into
 bpy.data.texts[".blender_kit_session"], seeds template config files in zero-footprint
 mode, enforces 5-role swarm datablock leases, and guards unavoidable EDIT-mode calls.
@@ -23,6 +23,36 @@ try:
     import bpy
 except ImportError:
     bpy = None  # Allows unit testing under standard python3 with mock fixtures
+
+TARGET_MODES = ("game_realtime", "film_cinematic", "dual_cage")
+
+
+def unknown_word(what: str, word: Any, valid) -> Dict[str, Any]:
+    """The answer for a word no tool knows: never a silent default, always the words that work."""
+    return {"error": f"unknown {what} '{word}'", "valid": [str(v) for v in valid]}
+
+
+def display_rgb(value: Any) -> tuple:
+    """'#RRGGBB', '#RGB' or [r, g, b] in 0-1 -> three display (sRGB) values; a word like 'blue' is an error."""
+    if isinstance(value, str):
+        h = value.strip().lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) != 6 or any(c not in "0123456789abcdefABCDEF" for c in h):
+            raise ValueError(f"colour '{value}' is not '#RRGGBB' or [r, g, b]")
+        return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    if not isinstance(value, (list, tuple)) or len(value) < 3:
+        raise ValueError(f"colour {value!r} is not '#RRGGBB' or [r, g, b]")
+    return tuple(float(c) for c in value[:3])
+
+
+def linear_rgb(value: Any) -> tuple:
+    """'#RRGGBB' (as picked on a screen) or [r, g, b] (already linear) -> linear RGB."""
+    rgb = display_rgb(value)
+    if not isinstance(value, str):
+        return rgb
+    return tuple(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb)
+
 
 LEASE_TTL_SECONDS = 300.0
 _DATABLOCK_LEASES: Dict[str, Dict[str, Any]] = {}
@@ -75,6 +105,19 @@ def _current_blend_stem() -> str:
     return "unsaved"
 
 
+def _session_renders(folder: Path) -> bool:
+    """True while a background render writes into this folder (it gives a sign of life every few seconds)."""
+    for pattern in ("assets/*/renders/*/progress.json", "renders/*/progress.json"):
+        for p in folder.glob(pattern):
+            try:
+                st = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if st.get("state") in ("starting", "rendering", "encoding") and time.time() - float(st.get("beat", 0)) < 60:
+                return True
+    return False
+
+
 def resolve_session_dir(asset_name: Optional[str] = None, target_mode: str = "game_realtime") -> str:
     local_cfg = Path.cwd() / "docs" / "blender" / "config.md"
     if local_cfg.is_file():
@@ -96,6 +139,8 @@ def resolve_session_dir(asset_name: Optional[str] = None, target_mode: str = "ga
         for existing in root.glob(f"*_{uid}"):
             if existing.is_dir() and existing != desired_dir:
                 try:
+                    if _session_renders(existing):              # saved under a new name while a film renders: leave its folder alone
+                        raise OSError("in use")
                     existing.rename(desired_dir)
                 except OSError:
                     desired_dir = existing
@@ -207,6 +252,24 @@ def _prune_expired_leases() -> None:
         _DATABLOCK_LEASES.pop(role, None)
 
 
+# Commands that change nothing in the scene, for every role at any time. A set names the actions (or kinds) of a
+# mixed tool that only read.
+_READ_ONLY: Dict[str, Optional[set]] = {
+    "kit_audit_run_isolated": None, "kit_get_scene_info": None, "kit_get_object_info": None, "kit_look": None,
+    "kit_ai_status": None, "get_scene_info": None, "get_viewport_screenshot": None, "get_object_info": None,
+    "kit_render_mask_compare": None,
+    "kit_theme_look": {"check"}, "kit_camera_shot": {"list", "audit"}, "kit_render_output": {"status", "list"},
+    "kit_sim": {"list"}, "kit_face": {"list"},
+}
+
+
+def is_read_only(cmd_type: str, params: Dict[str, Any]) -> bool:
+    if cmd_type not in _READ_ONLY:
+        return False
+    allowed = _READ_ONLY[cmd_type]
+    return allowed is None or str(params.get("action") or params.get("kind") or "").lower() in allowed
+
+
 def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     _prune_expired_leases()
     cmd_type = command.get("type", "")
@@ -245,7 +308,7 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                         "message": "Invalid or missing orchestrator lease_token for lease mutation.",
                     }
     elif agent_role == "auditor":
-        if cmd_type in ("kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+        if is_read_only(cmd_type, params):
             return None
         return {
             "status": "error",
@@ -276,7 +339,7 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 }
         return None
 
-    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+    if cmd_type in ("kit_session_manage", "kit_checkpoint") or is_read_only(cmd_type, params):
         return None
 
     lease_info = _DATABLOCK_LEASES.get(agent_role)
@@ -299,11 +362,11 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     prefixes: List[str] = lease_info.get("prefixes", [])
     candidates: List[str] = []
-    for key in ("name", "obj_name", "target_name", "material_name", "armature_name", "lp_obj_name", "attach_object"):
+    for key in ("name", "obj_name", "target_name", "material_name", "armature_name", "lp_obj_name", "attach_object", "surface"):
         val = params.get(key)
         if isinstance(val, str) and val:
             candidates.append(val)
-    for list_key in ("join_objects", "bind_meshes", "assign_materials", "objects"):
+    for list_key in ("join_objects", "bind_meshes", "assign_materials", "objects", "obj_names"):
         val_list = params.get(list_key)
         if isinstance(val_list, list):
             for item in val_list:
@@ -434,6 +497,8 @@ def kit_session_manage(
     part_spec: Optional[List[Dict[str, Any]]] = None,
     landmark_graph: Optional[Dict[str, List[float]]] = None,
 ) -> Dict[str, Any]:
+    if target_mode not in TARGET_MODES:
+        return unknown_word("target_mode", target_mode, TARGET_MODES)
     _prune_expired_leases()
     session_root = Path(resolve_session_dir(None, target_mode=target_mode))
     asset_dir = Path(resolve_session_dir(asset_name, target_mode=target_mode))
@@ -565,6 +630,23 @@ except ImportError:
     bmesh = None
     Vector = Matrix = Euler = None
 
+_SHAPES = ("box", "cylinder", "cone", "pyramid", "sphere", "icosphere", "capsule", "torus", "blade_foil", "arch",
+           "crystal_shard", "starburst_glint", "fang", "spike", "figure")
+_BM_OPS = {"bevel": "EDGES", "extrude": "FACES", "inset": "FACES", "subdivide_edges": "EDGES", "bisect": None,
+           "taper_twist": None, "spin_lathe": None, "symmetrize": None}  # what the selector picks
+_FACE_SELECTORS = ("all", "top", "bottom", "front", "back", "left", "right")
+_EDGE_SELECTORS = ("all", "sharp", "boundary", "top", "bottom", "vertical", "horizontal")
+_SUBD_ACTIONS = ("add_holding_loops", "set_crease", "set_bevel_weight", "bridge_loops", "grid_fill", "setup_subsurf")
+_ORIGINS = ("BOTTOM_CENTER", "GEOMETRY_CENTER", "WORLD_ORIGIN")
+
+
+def _world_box(obj) -> Dict[str, Any]:
+    """Lowest and highest corner of an object in the world, modifiers included."""
+    bpy.context.view_layer.update()
+    ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    pts = [ev.matrix_world @ Vector(c) for c in ev.bound_box]
+    return {"min": [round(min(p[i] for p in pts), 4) for i in range(3)], "max": [round(max(p[i] for p in pts), 4) for i in range(3)]}
+
 
 def _get_or_create_collection(collection_name: Optional[str] = None):
     if bpy is None:
@@ -600,6 +682,9 @@ def _select_elements_by_rule(bm, elem_type="FACES", selector="all", indices=None
 
     elif elem_type == "EDGES":
         bm.edges.ensure_lookup_table()
+        heights = [v.co.z for v in bm.verts] or [0.0]
+        z_min, z_max = min(heights), max(heights)
+        near = max(1e-7, 0.02 * (z_max - z_min))  # a share of the height: 5 cm once covered a whole mug
         if indices:
             return [bm.edges[i] for i in indices if 0 <= i < len(bm.edges)]
         if selector == "all":
@@ -610,18 +695,53 @@ def _select_elements_by_rule(bm, elem_type="FACES", selector="all", indices=None
         if selector == "boundary":
             return [e for e in bm.edges if e.is_boundary]
         if selector == "top":
-            zs = [v.co.z for v in bm.verts]
-            z_max = max(zs) if zs else 0.0
-            return [e for e in bm.edges if all(abs(v.co.z - z_max) < 0.05 for v in e.verts)]
+            return [e for e in bm.edges if all(abs(v.co.z - z_max) <= near for v in e.verts)]
         if selector == "bottom":
-            zs = [v.co.z for v in bm.verts]
-            z_min = min(zs) if zs else 0.0
-            return [e for e in bm.edges if all(abs(v.co.z - z_min) < 0.05 for v in e.verts)]
+            return [e for e in bm.edges if all(abs(v.co.z - z_min) <= near for v in e.verts)]
         if selector == "vertical":
             return [e for e in bm.edges if abs((e.verts[1].co - e.verts[0].co).normalized().z) > 0.85]
         if selector == "horizontal":
             return [e for e in bm.edges if abs((e.verts[1].co - e.verts[0].co).normalized().z) < 0.15]
         return list(bm.edges)
+
+
+def _figure_mesh(bm, width: float, depth: float, height: float, segs: int = 12) -> None:
+    """A plain standing person, nose to the front (-Y), arms a little away: scale stand-in, storyboard actor, crowd."""
+    def limb(a, b, r1, r2, flat=1.0):
+        a, b = Vector(a), Vector(b)
+        way = b - a
+        m = Matrix.Translation((a + b) / 2) @ way.to_track_quat("Z", "Y").to_matrix().to_4x4()
+        res = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r1, radius2=r2, depth=way.length, matrix=m)
+        if flat != 1.0:
+            for v in res["verts"]:
+                v.co.y *= flat
+
+    def ball(c, r, tall=1.0):
+        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=max(6, segs // 2), radius=1.0,
+                                  matrix=Matrix.Translation(c) @ Matrix.Diagonal((r, r, r * tall, 1.0)))
+
+    for x in (1.0, -1.0):
+        foot = bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((x * 0.062, -0.025, 0.018)) @ Matrix.Diagonal((0.055, 0.145, 0.036, 1.0)))
+        for v in foot["verts"]:
+            v.co.z = max(0.0, v.co.z)
+        limb((x * 0.062, 0, 0.02), (x * 0.058, 0, 0.265), 0.028, 0.034)
+        ball((x * 0.058, 0, 0.265), 0.039)
+        limb((x * 0.058, 0, 0.265), (x * 0.052, 0, 0.50), 0.036, 0.050)
+        ball((x * 0.118, 0, 0.805), 0.034)
+        limb((x * 0.122, 0, 0.80), (x * 0.140, 0, 0.622), 0.027, 0.023)
+        ball((x * 0.140, 0, 0.622), 0.027)
+        limb((x * 0.140, 0, 0.622), (x * 0.150, -0.01, 0.46), 0.022, 0.017)
+        ball((x * 0.152, -0.012, 0.435), 0.022, 1.5)
+    limb((0, 0, 0.46), (0, 0, 0.62), 0.100, 0.080, 0.66)
+    limb((0, 0, 0.61), (0, 0, 0.83), 0.080, 0.112, 0.62)
+    limb((0, 0, 0.82), (0, 0, 0.89), 0.034, 0.030)
+    ball((0, 0, 0.932), 0.053, 1.28)
+    limb((0, -0.045, 0.925), (0, -0.073, 0.918), 0.012, 0.003)
+    lo = [min(v.co[i] for v in bm.verts) for i in range(3)]
+    hi = [max(v.co[i] for v in bm.verts) for i in range(3)]
+    for v in bm.verts:
+        for i, want in enumerate((width, depth, height)):
+            v.co[i] = (v.co[i] - lo[i]) / (hi[i] - lo[i]) * want - (0.0 if i == 2 else want / 2)
 
 
 def kit_create_primitive(
@@ -640,11 +760,28 @@ def kit_create_primitive(
     target_mode: str = "game_realtime",
     smooth_shading: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    """A shape of size [width X, depth Y, height Z] metres. location is the point it stands on (origin_at_bottom)
+    or its centre, in world space, also with a parent."""
+    if shape not in _SHAPES:
+        return unknown_word("shape", shape, _SHAPES)
+    if target_mode not in TARGET_MODES:
+        return unknown_word("target_mode", target_mode, TARGET_MODES)
+    if shape == "figure" and not isinstance(size, str) and (isinstance(size, (int, float)) or tuple(size) == (1.0, 1.0, 1.0)):
+        tall = float(size) if isinstance(size, (int, float)) else 1.75  # one number = its height, natural build
+        size = (0.348 * tall, 0.17 * tall, tall)
+    if isinstance(size, (int, float)):
+        size = (size, size, size)
+    if isinstance(size, str) or len(size) != 3:
+        return {"error": f"size must be [width, depth, height] in metres, got {size!r}"}
+    if parent_name and bpy.data.objects.get(parent_name) is None:
+        return {"error": f"parent '{parent_name}' not found"}
     bm = bmesh.new()
     sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
     segs = max(3, int(segments))
 
-    if shape == "box":
+    if shape == "figure":
+        _figure_mesh(bm, sx, sy, sz, segs)
+    elif shape == "box":
         bmesh.ops.create_cube(bm, size=1.0)
         bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts)
     elif shape == "cylinder":
@@ -658,7 +795,7 @@ def kit_create_primitive(
         segs_use = 4 if shape == "pyramid" else segs
         bmesh.ops.create_cone(
             bm, cap_ends=True, cap_tris=True, segments=segs_use,
-            radius1=sx * 0.5, radius2=0.001, depth=sz
+            radius1=sx * 0.5, radius2=0.0, depth=sz
         )
         if abs(sx - sy) > 1e-4:
             bmesh.ops.scale(bm, vec=(1.0, sy / max(sx, 1e-5), 1.0), verts=bm.verts)
@@ -669,15 +806,15 @@ def kit_create_primitive(
         bmesh.ops.create_icosphere(bm, subdivisions=min(4, max(1, segs // 4)), radius=0.5)
         bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts)
     elif shape == "capsule":
-        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=max(6, segs // 2), radius=sx * 0.5)
+        bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=max(6, segs // 2 + segs // 2 % 2), radius=sx * 0.5)
         half_cyl = max(0.0, (sz - sx) * 0.5)
+        flat = min(1.0, sz / max(sx, 1e-9))
         for v in bm.verts:
-            if v.co.z > 0:
-                v.co.z += half_cyl
-            elif v.co.z < 0:
-                v.co.z -= half_cyl
-    elif shape == "torus":
-        major_r, minor_r = sx * 0.38, sx * 0.12
+            v.co.y *= sy / max(sx, 1e-9)
+            v.co.z = v.co.z * flat + (half_cyl if v.co.z > 1e-9 else -half_cyl if v.co.z < -1e-9 else 0.0)
+    elif shape == "torus":  # size: outer width, outer depth, thickness of the tube
+        tube = sz if sz <= 0.5 * min(sx, sy) else 0.24 * min(sx, sy)
+        major_r, minor_r = (sx - tube) * 0.5, tube * 0.5
         minor_segs = max(4, segs // 2)
         rings = []
         for i in range(segs):
@@ -687,8 +824,7 @@ def kit_create_primitive(
             for j in range(minor_segs):
                 phi = 2.0 * math.pi * j / minor_segs
                 r = major_r + minor_r * math.cos(phi)
-                z = minor_r * math.sin(phi) * (sz / max(sx, 1e-5))
-                ring.append(bm.verts.new((r * ct, r * st, z)))
+                ring.append(bm.verts.new((r * ct, r * st * sy / max(sx, 1e-9), minor_r * math.sin(phi))))
             rings.append(ring)
         for i in range(segs):
             ni = (i + 1) % segs
@@ -718,22 +854,28 @@ def kit_create_primitive(
         for k in range(4):
             kn = (k + 1) % 4
             bm.faces.new((rings[2][k], rings[2][kn], v_tip))
-    elif shape == "arch":
-        arch_segs = max(6, segs)
+    elif shape == "arch":  # a gate: two legs and a half round, wall 18 percent of the width
         outer_r, inner_r, half_y = sx * 0.5, sx * 0.32, sy * 0.5
-        p_fi, p_fo, p_bi, p_bo = [], [], [], []
-        for i in range(arch_segs + 1):
-            ang = math.pi * i / arch_segs
-            ca, sa = math.cos(ang), math.sin(ang)
-            p_fi.append(bm.verts.new((inner_r * ca, -half_y, sz * 0.2 + inner_r * sa)))
-            p_fo.append(bm.verts.new((outer_r * ca, -half_y, sz * 0.2 + outer_r * sa)))
-            p_bi.append(bm.verts.new((inner_r * ca, half_y, sz * 0.2 + inner_r * sa)))
-            p_bo.append(bm.verts.new((outer_r * ca, half_y, sz * 0.2 + outer_r * sa)))
-        for i in range(arch_segs):
-            bm.faces.new((p_fi[i], p_fo[i], p_fo[i + 1], p_fi[i + 1]))
-            bm.faces.new((p_bo[i], p_bi[i], p_bi[i + 1], p_bo[i + 1]))
-            bm.faces.new((p_fo[i], p_bo[i], p_bo[i + 1], p_fo[i + 1]))
-            bm.faces.new((p_bi[i], p_fi[i], p_fi[i + 1], p_bi[i + 1]))
+        leg = max(0.0, sz - outer_r)
+        squash = min(1.0, sz / outer_r)
+        path = [(math.cos(math.pi * i / max(6, segs)), math.sin(math.pi * i / max(6, segs))) for i in range(max(6, segs) + 1)]
+
+        def outline(r):
+            pts = [(r * c, leg + r * squash * n) for c, n in path]
+            return ([(r, 0.0)] + pts + [(-r, 0.0)]) if leg > 1e-9 else pts
+
+        out_pts, in_pts = outline(outer_r), outline(inner_r)
+        fo = [bm.verts.new((x, -half_y, z)) for x, z in out_pts]
+        fi = [bm.verts.new((x, -half_y, z)) for x, z in in_pts]
+        bo = [bm.verts.new((x, half_y, z)) for x, z in out_pts]
+        bi = [bm.verts.new((x, half_y, z)) for x, z in in_pts]
+        for i in range(len(fo) - 1):
+            bm.faces.new((fi[i], fo[i], fo[i + 1], fi[i + 1]))
+            bm.faces.new((bo[i], bi[i], bi[i + 1], bo[i + 1]))
+            bm.faces.new((fo[i], bo[i], bo[i + 1], fo[i + 1]))
+            bm.faces.new((bi[i], fi[i], fi[i + 1], bi[i + 1]))
+        for i in (0, -1):  # the feet
+            bm.faces.new((fi[i], bi[i], bo[i], fo[i]) if i == 0 else (fo[i], bo[i], bi[i], fi[i]))
     elif shape == "crystal_shard":
         ring_low, ring_mid = [], []
         for i in range(segs):
@@ -749,20 +891,18 @@ def kit_create_primitive(
             bm.faces.new((ring_mid[i], ring_mid[n], v_top))
     elif shape == "starburst_glint":
         points = max(4, int(segments))
-        v_front = bm.verts.new((0.0, -sy * 0.12, 0.0))
-        v_back = bm.verts.new((0.0, sy * 0.12, 0.0))
+        half = 0.5 * sy if sy <= 0.34 * sx else 0.12 * sx  # size: width, thickness, height
+        v_front = bm.verts.new((0.0, -half, 0.0))
+        v_back = bm.verts.new((0.0, half, 0.0))
         ring = []
         for i in range(points * 2):
             ang = math.pi * i / points
-            r = (sx * 0.5) if (i % 2 == 0) else (sx * 0.12)
-            ring.append(bm.verts.new((math.cos(ang) * r, 0.0, math.sin(ang) * r)))
+            r = 0.5 if (i % 2 == 0) else 0.12
+            ring.append(bm.verts.new((math.cos(ang) * r * sx, 0.0, math.sin(ang) * r * sz)))
         for i in range(points * 2):
             n = (i + 1) % (points * 2)
             bm.faces.new((ring[i], ring[n], v_front))
             bm.faces.new((ring[n], ring[i], v_back))
-    else:
-        bmesh.ops.create_cube(bm, size=1.0)
-        bmesh.ops.scale(bm, vec=(sx, sy, sz), verts=bm.verts)
 
     if bevel_width > 0.0:
         bmesh.ops.bevel(
@@ -792,14 +932,18 @@ def kit_create_primitive(
     obj.rotation_euler = Euler([math.radians(a) for a in rotation_deg], 'XYZ')
 
     if parent_name:
-        parent = bpy.data.objects.get(parent_name)
-        if parent:
-            obj.parent = parent
+        bpy.context.view_layer.update()
+        obj.parent = bpy.data.objects[parent_name]
+        obj.matrix_parent_inverse = obj.parent.matrix_world.inverted()  # location stays a place in the world
     if bone_name:
         vg = obj.vertex_groups.new(name=bone_name)
         vg.add(list(range(len(mesh.vertices))), 1.0, 'REPLACE')
 
-    return {"object": obj.name, "shape": shape, "verts": len(mesh.vertices), "faces": len(mesh.polygons), "smooth": use_smooth}
+    out = {"object": obj.name, "shape": shape, "verts": len(mesh.vertices), "faces": len(mesh.polygons), "smooth": use_smooth,
+           "bounds_m": _world_box(obj)}
+    if obj.name != name:
+        out["warning"] = f"'{name}' exists already, this one is '{obj.name}'; mesh_transform_and_assemble(obj_name='{name}', delete=true) removes the old one"
+    return out
 
 
 mesh_create_part = kit_create_primitive
@@ -814,16 +958,16 @@ def kit_bmesh_edit(
     operation: str = "bevel",
     selector: str = "sharp",
     indices: Optional[List[int]] = None,
-    offset: float = 0.03,
+    offset: Optional[float] = None,
     segments: int = 1,
     profile: float = 0.5,
     angle_deg: float = 30.0,
     translation: Tuple[float, float, float] = (0.0, 0.0, 0.0),
     along_normal: float = 0.0,
     scale: Tuple[float, float, float] = (1.0, 1.0, 1.0),
-    thickness: float = 0.04,
+    thickness: Optional[float] = None,
     depth: float = 0.0,
-    axis: str = "Z",
+    axis: Optional[str] = None,
     taper_factor: float = 0.0,
     twist_deg: float = 0.0,
     plane_co: Tuple[float, float, float] = (0.0, 0.0, 0.5),
@@ -840,7 +984,26 @@ def kit_bmesh_edit(
         return {"error": f"Mesh object '{obj_name}' not found"}
     offset_type = str(offset_type or "OFFSET").upper()
     if offset_type not in _BEVEL_OFFSET_TYPES:
-        return {"error": f"offset_type must be one of {sorted(_BEVEL_OFFSET_TYPES)}, got '{offset_type}'"}
+        return unknown_word("offset_type", offset_type, sorted(_BEVEL_OFFSET_TYPES))
+    if operation not in _BM_OPS:
+        return unknown_word("operation", operation, _BM_OPS)
+    kind = _BM_OPS[operation]
+    words = _EDGE_SELECTORS if kind == "EDGES" else _FACE_SELECTORS
+    if kind and not indices and selector not in words:
+        if kind == "FACES" and selector == "sharp":  # the default is meant for edges
+            selector = "all"
+        else:
+            return unknown_word(f"selector for {operation}", selector, words)
+    axis = str(axis or ("X" if operation == "symmetrize" else "Z")).upper()
+    if axis.lstrip("-") not in ("X", "Y", "Z"):
+        return unknown_word("axis", axis, ("X", "Y", "Z", "-X", "-Y", "-Z"))
+    picked: Optional[int] = None
+    spans = [max(c[i] for c in obj.bound_box) - min(c[i] for c in obj.bound_box) for i in range(3)]
+    big = max(max(spans), 1e-9)  # the object's largest side: what is not given is a share of it
+    if offset is None:
+        offset = 8.0 if offset_type == "PERCENT" else 0.03 * big
+    if thickness is None:
+        thickness = 0.04 * big
 
     mesh = obj.data
     bm = bmesh.new()
@@ -852,6 +1015,7 @@ def kit_bmesh_edit(
 
     if operation == "bevel":
         edges = _select_elements_by_rule(bm, "EDGES", selector, indices, angle_deg)
+        picked = len(edges)
         if edges:
             bmesh.ops.bevel(
                 bm, geom=edges, offset=float(offset), offset_type=offset_type,
@@ -860,6 +1024,7 @@ def kit_bmesh_edit(
             )
     elif operation == "extrude":
         faces = _select_elements_by_rule(bm, "FACES", selector, indices, angle_deg)
+        picked = len(faces)
         if faces:
             avg_no = Vector((0.0, 0.0, 0.0))
             for f in faces:
@@ -879,6 +1044,7 @@ def kit_bmesh_edit(
                     v.co = center + Vector((rel.x * scale[0], rel.y * scale[1], rel.z * scale[2]))
     elif operation == "inset":
         faces = _select_elements_by_rule(bm, "FACES", selector, indices, angle_deg)
+        picked = len(faces)
         if faces:
             bmesh.ops.inset_region(
                 bm, faces=faces, thickness=float(thickness), depth=float(depth),
@@ -886,6 +1052,7 @@ def kit_bmesh_edit(
             )
     elif operation == "subdivide_edges":
         edges = _select_elements_by_rule(bm, "EDGES", selector, indices, angle_deg)
+        picked = len(edges)
         if edges:
             bmesh.ops.subdivide_edges(bm, edges=edges, cuts=max(1, int(segments)), use_grid_fill=True)
     elif operation == "bisect":
@@ -899,7 +1066,7 @@ def kit_bmesh_edit(
         if cut_edges and (clear_inner or clear_outer):
             bmesh.ops.contextual_create(bm, geom=cut_edges)
     elif operation == "taper_twist":
-        ax = {"X": 0, "Y": 1, "Z": 2}.get(axis.upper(), 2)
+        ax = "XYZ".index(axis.lstrip("-"))
         coords = [v.co[ax] for v in bm.verts]
         c_min, c_max = (min(coords), max(coords)) if coords else (0.0, 1.0)
         span = max(1e-5, c_max - c_min)
@@ -933,19 +1100,26 @@ def kit_bmesh_edit(
             ns = (s + 1) % rc if full_circle else s + 1
             for pi in range(len(pts) - 1):
                 bm.faces.new((ring_list[s][pi], ring_list[ns][pi], ring_list[ns][pi + 1], ring_list[s][pi + 1]))
-        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.0005)
+        reach = max([abs(float(c)) for p in pts for c in p] + [1e-9])
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5 * reach)  # joins the points on the axis
+        bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=1e-6 * reach)
     elif operation == "symmetrize":
         bmesh.ops.symmetrize(
             bm,
             input=list(bm.verts) + list(bm.edges) + list(bm.faces),
-            direction=f"-{axis.upper()}" if not axis.startswith("-") else axis
+            direction=axis,  # X keeps the +X half and mirrors it over, -X the other one
         )
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(mesh)
     bm.free()
     mesh.update()
-    return {"object": obj.name, "operation": operation, "verts": len(mesh.vertices), "faces": len(mesh.polygons)}
+    out = {"object": obj.name, "operation": operation, "verts": len(mesh.vertices), "faces": len(mesh.polygons)}
+    if picked is not None:
+        out["selected"] = picked
+        if not picked:
+            out["warning"] = f"nothing changed: selector '{selector}' found no {kind.lower()} on {obj.name}"
+    return out
 
 
 def kit_subd_and_loops(
@@ -964,6 +1138,10 @@ def kit_subd_and_loops(
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    if action not in _SUBD_ACTIONS:
+        return unknown_word("action", action, _SUBD_ACTIONS)
+    if not edge_indices and selector not in _EDGE_SELECTORS:
+        return unknown_word("selector", selector, _EDGE_SELECTORS)
 
     if action == "add_holding_loops":
         # Default: support loops at offset_percent of each adjacent edge, so a 10 cm prop and a
@@ -1035,7 +1213,10 @@ def kit_subd_and_loops(
     bm.to_mesh(mesh)
     bm.free()
     mesh.update()
-    return {"object": obj.name, "action": action, "edges_affected": len(edges), "faces": len(mesh.polygons)}
+    out = {"object": obj.name, "action": action, "edges_affected": len(edges), "faces": len(mesh.polygons)}
+    if not edges:
+        out["warning"] = f"nothing changed: selector '{selector}' found no edges on {obj.name}"
+    return out
 
 
 def _apply_single_modifier_depsgraph(obj, target_mod) -> int:
@@ -1118,6 +1299,8 @@ def _mod_recipe(obj, recipe: str, count: int, center, axis: str) -> List[Tuple[s
         return [("KIT_ArrayRing", "ARRAY", {"count": max(2, count), "use_relative_offset": False,
                                             "use_object_offset": True, "offset_object": emp.name})]
     if recipe == "rock":
+        tex = bpy.data.textures.get(f"TX_Rock_{obj.name}") or bpy.data.textures.new(f"TX_Rock_{obj.name}", "CLOUDS")
+        tex.noise_scale = 0.35 * loc  # bumps in the size of the rock
         return [("KIT_RockSubdiv", "SUBSURF", {"levels": 2, "render_levels": 2}),
                 ("KIT_RockDisplace", "DISPLACE", {"texture": f"TX_Rock_{obj.name}", "strength": loc * 0.12,
                                                   "mid_level": 0.5}),
@@ -1143,7 +1326,7 @@ def _mod_recipe(obj, recipe: str, count: int, center, axis: str) -> List[Tuple[s
     if recipe == "lathe":
         return [("KIT_Lathe", "SCREW", {"angle": math.radians(360.0), "steps": max(8, count if count > 2 else 32),
                                         "render_steps": max(8, count if count > 2 else 32), "axis": ax if ax in "XYZ" else "Z",
-                                        "use_merge_vertices": True})]
+                                        "use_merge_vertices": True, "merge_threshold": 1e-4 * loc})]
     if recipe == "wireframe":
         return [("KIT_Wireframe", "WIREFRAME", {"thickness": loc * 0.01})]
     return []
@@ -1151,6 +1334,16 @@ def _mod_recipe(obj, recipe: str, count: int, center, axis: str) -> List[Tuple[s
 
 _MOD_RECIPES = ("mirror_x", "smooth", "hard_surface", "shell", "array_line", "array_ring", "rock", "voxelize",
                 "lowpoly_facets", "bend", "twist", "taper", "lathe", "wireframe")
+
+
+def _hide_cutter(mod) -> Optional[str]:
+    """What cuts a hole must not show up in the picture itself."""
+    cutter = getattr(mod, "object", None) if mod.type == "BOOLEAN" and mod.operation != "UNION" else None
+    if cutter is None:
+        return None
+    cutter.display_type = "BOUNDS"
+    cutter.hide_render = True
+    return cutter.name
 
 
 def _mod_info(obj) -> List[Dict[str, Any]]:
@@ -1179,6 +1372,12 @@ def kit_modifier(
     if not obj:
         return {"error": f"Object '{obj_name}' not found"}
     action = (action or "add").lower()
+    if action == "add" and recipe:  # a recipe or a stack says by itself what is wanted
+        action = "recipe"
+    elif action == "add" and stack:
+        action = "stack"
+    if str(axis).upper().lstrip("-") not in ("X", "Y", "Z"):
+        return unknown_word("axis", axis, ("X", "Y", "Z", "-X", "-Y", "-Z"))
     settings = settings or {}
     valid_types = [e.identifier for e in bpy.types.Modifier.bl_rna.properties["type"].enum_items]
     created: List[str] = []
@@ -1203,6 +1402,11 @@ def kit_modifier(
                "unknown_settings": unknown}
         if created:
             res["created"] = created
+        cutter = _hide_cutter(mod)
+        if cutter:
+            res["cutter"] = f"{cutter} is hidden in renders now; keep it while the modifier is live"
+        elif mod.type == "BOOLEAN" and mod.operand_type == "OBJECT" and mod.object is None:
+            res["warning"] = "no cutter yet: settings={'object': <name>, 'operation': 'DIFFERENCE'}"
         if apply_now:
             res["faces"] = _apply_single_modifier_depsgraph(obj, mod)
             res["applied"] = True
@@ -1228,6 +1432,7 @@ def kit_modifier(
                 unknown = _mod_set(mod, {k: v for k, v in st.items()}, created)
             except ValueError as exc:
                 return {"error": str(exc), "added": added}
+            _hide_cutter(mod)
             added.append({"name": mod.name, "type": ty, "unknown_settings": unknown})
         if recipe in ("voxelize", "lowpoly_facets") and obj.type == "MESH":
             obj.data.polygons.foreach_set("use_smooth", [False] * len(obj.data.polygons))
@@ -1284,10 +1489,78 @@ def kit_modifier(
             "actions": ["add", "set", "apply", "apply_all", "remove", "move", "list", "stack", "recipe"]}
 
 
+def _smooth_path(points, steps: int, closed: bool) -> List[Any]:
+    """A soft curve through all points (Catmull-Rom), steps pieces between two of them."""
+    P = [Vector(p) for p in points]
+    n = len(P)
+    out = []
+    for i in range(n if closed else n - 1):
+        p1, p2 = P[i], P[(i + 1) % n]
+        p0 = P[i - 1] if (closed or i > 0) else p1 * 2 - p2
+        p3 = P[(i + 2) % n] if (closed or i + 2 < n) else p2 * 2 - p1
+        for k in range(steps):
+            t = k / steps
+            out.append(0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (3 * p1 - p0 - 3 * p2 + p3) * t ** 3))
+    return out if closed else out + [P[-1]]
+
+
+def _ring_body(points, sizes, sides: int, cyclic: bool, turn_deg: float):
+    """Points and faces of a closed body: at every point a ring [width as seen from the front, depth front to back];
+    where the way itself runs front to back (a fish, a car) [width, height]. A ring of size 0 is a tip."""
+    P = [Vector(p) for p in points]
+    n = len(P)
+    S = []
+    for s in sizes:
+        w, d = (float(s), float(s)) if isinstance(s, (int, float)) else (float(s[0]), float(s[1]))
+        S.append((max(0.0, w), max(0.0, d)))
+    step = 2 * math.pi / sides
+    unit = [(math.cos(step * (k + 0.5) + math.radians(turn_deg)), math.sin(step * (k + 0.5) + math.radians(turn_deg))) for k in range(sides)]
+    mx, my = max(abs(u[0]) for u in unit), max(abs(u[1]) for u in unit)
+    unit = [(u[0] / mx, u[1] / my) for u in unit]  # the outer size is really the size asked for
+
+    def way(i):
+        a = P[i - 1] if (i or cyclic) else P[i]
+        b = P[(i + 1) % n] if (i < n - 1 or cyclic) else P[i]
+        d1, d2 = (P[i] - a), (b - P[i])
+        t = (d1.normalized() if d1.length > 1e-12 else Vector()) + (d2.normalized() if d2.length > 1e-12 else Vector())
+        return t.normalized() if t.length > 1e-9 else Vector((0, 0, 1))
+
+    verts, rings = [], []
+    deep = Vector((0, 1, 0)) if abs(way(0).y) < 0.8 else Vector((0, 0, 1))
+    for i in range(n):
+        t = way(i)
+        deep = deep - t * deep.dot(t)  # carried along the way, so the rings never twist
+        deep = deep.normalized() if deep.length > 1e-6 else t.orthogonal().normalized()
+        wide = deep.cross(t).normalized()
+        if S[i][0] <= 1e-9 and S[i][1] <= 1e-9:
+            verts.append(P[i].copy())
+            rings.append([len(verts) - 1])
+        else:
+            rings.append([len(verts) + k for k in range(sides)])
+            verts += [P[i] + wide * (u[0] * S[i][0] / 2) + deep * (u[1] * S[i][1] / 2) for u in unit]
+    faces = []
+    pairs = list(zip(rings, rings[1:])) + ([(rings[-1], rings[0])] if cyclic else [])
+    for a, b in pairs:
+        for k in range(sides):
+            j = (k + 1) % sides
+            quad = [a[k % len(a)], a[j % len(a)], b[j % len(b)], b[k % len(b)]]
+            quad = [q for m, q in enumerate(quad) if q != quad[m - 1]]
+            if len(quad) >= 3:
+                faces.append(quad)
+    if not cyclic:
+        for ring, p in ((rings[0], P[0]), (rings[-1], P[-1])):
+            if len(ring) == 4 or len(ring) == 3:
+                faces.append(list(ring))
+            elif len(ring) > 4:
+                verts.append(p.copy())
+                faces += [[ring[k], ring[(k + 1) % len(ring)], len(verts) - 1] for k in range(len(ring))]
+    return verts, faces
+
+
 def kit_curve_tube(
     name: str,
     points: List[List[float]],
-    bevel_depth: float = 0.05,
+    bevel_depth: Optional[float] = None,
     bevel_resolution: int = 2,
     resolution_u: int = 8,
     cyclic: bool = False,
@@ -1296,10 +1569,52 @@ def kit_curve_tube(
     convert_to_mesh: bool = True,
     collection_name: Optional[str] = None,
     target_mode: str = "game_realtime",
+    smooth: bool = False,
+    sizes: Optional[List[Any]] = None,
+    sides: int = 8,
+    turn_deg: float = 0.0,
 ) -> Dict[str, Any]:
+    """A tube along world points. smooth runs a soft curve through them with resolution_u pieces in between.
+    sizes gives every point its own full width, or [width, depth]: a limb, torso, helmet, horn, boot, fish."""
+    if target_mode not in TARGET_MODES:
+        return unknown_word("target_mode", target_mode, TARGET_MODES)
+    if not isinstance(points, (list, tuple)) or len(points) < 2 or any(len(p) != 3 for p in points):
+        return {"error": "points needs at least two [x, y, z] in metres"}
+    if sizes is not None:
+        try:
+            size4 = [(float(s), float(s)) if isinstance(s, (int, float)) else (float(s[0]), float(s[1])) for s in sizes]
+        except (TypeError, ValueError, IndexError):
+            return {"error": "sizes: one width, or one [width, depth], in metres for every point"}
+        if len(size4) != len(points):
+            return {"error": f"sizes needs one entry for every point: {len(points)} points, {len(size4)} sizes"}
+        if smooth and len(points) > 2:  # the sizes follow the same soft curve
+            fine = max(2, int(resolution_u))
+            where = _smooth_path(points, fine, bool(cyclic))
+            span = _smooth_path([(w, d, 0.0) for w, d in size4], fine, bool(cyclic))
+            points, size4 = [tuple(p) for p in where], [(max(0.0, q[0]), max(0.0, q[1])) for q in span]
+        co, faces = _ring_body(points, size4, max(3, int(sides)), bool(cyclic), float(turn_deg))
+        me = bpy.data.meshes.new(name)
+        me.from_pydata([tuple(v) for v in co], [], faces)
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.to_mesh(me)
+        bm.free()
+        me.update()
+        ob = bpy.data.objects.new(name, me)
+        _get_or_create_collection(collection_name).objects.link(ob)
+        for p in me.polygons:
+            p.use_smooth = target_mode == "film_cinematic"
+        me.calc_loop_triangles()
+        return {"object": ob.name, "type": "MESH", "verts": len(me.vertices), "faces": len(me.polygons), "tris": len(me.loop_triangles),
+                "rings": len(points), "bounds_m": _world_box(ob)}
+    if smooth and len(points) > 2:
+        points = [tuple(p) for p in _smooth_path(points, max(2, int(resolution_u)), bool(cyclic))]
     curve_data = bpy.data.curves.new(name=name, type='CURVE')
     curve_data.dimensions = '3D'
-    curve_data.bevel_depth = float(bevel_depth)
+    length = sum((Vector(b) - Vector(a)).length for a, b in zip(points, points[1:]))
+    radius = float(bevel_depth) if bevel_depth is not None else max(1e-6, 0.03 * length)
+    curve_data.bevel_depth = radius
     curve_data.bevel_resolution = max(0, int(bevel_resolution))
     curve_data.resolution_u = max(2, int(resolution_u))
     curve_data.use_fill_caps = True
@@ -1329,12 +1644,110 @@ def kit_curve_tube(
         col.objects.link(mesh_obj)
         bpy.data.objects.remove(obj, do_unlink=True)
         bpy.data.curves.remove(curve_data)
+        bm = bmesh.new()
+        bm.from_mesh(new_mesh)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-3 * radius)  # Blender leaves the end caps unattached
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.to_mesh(new_mesh)
+        bm.free()
         use_smooth = (target_mode == "film_cinematic")
         for p in mesh_obj.data.polygons:
             p.use_smooth = use_smooth
-        return {"object": mesh_obj.name, "type": "MESH", "verts": len(mesh_obj.data.vertices), "faces": len(mesh_obj.data.polygons)}
+        return {"object": mesh_obj.name, "type": "MESH", "verts": len(mesh_obj.data.vertices), "faces": len(mesh_obj.data.polygons),
+                "radius_m": round(radius, 5), "bounds_m": _world_box(mesh_obj)}
 
-    return {"object": obj.name, "type": "CURVE", "points": len(points)}
+    return {"object": obj.name, "type": "CURVE", "points": len(points), "radius_m": round(radius, 5)}
+
+
+def _keyed_paths(obj) -> set:
+    """Which of location, rotation and scale the object's own keys drive."""
+    act = obj.animation_data.action if obj.animation_data else None
+    if act is None:
+        return set()
+    curves = list(getattr(act, "fcurves", None) or [])
+    for layer in getattr(act, "layers", None) or []:  # Blender 4.4+: keys live in channel bags
+        for strip in layer.strips:
+            for bag in getattr(strip, "channelbags", None) or []:
+                curves += list(bag.fcurves)
+    return {("rotation" if "rotation" in c.data_path else c.data_path) for c in curves}
+
+
+def _copy_object(obj, name: str):
+    """A full copy with its own data; its parts (children) come along under matching names."""
+    def one(src, new_name, parent):
+        dup = src.copy()
+        if src.data is not None:
+            dup.data = src.data.copy()
+            dup.data.name = new_name
+        dup.name = new_name
+        for col in src.users_collection:
+            col.objects.link(dup)
+        if parent is not None:
+            dup.parent = parent
+            dup.matrix_parent_inverse = src.matrix_parent_inverse.copy()
+        for child in src.children:
+            rest = child.name[len(src.name):] if child.name.startswith(src.name) else "_" + child.name.removeprefix("SM_")
+            one(child, new_name + rest, dup)
+        return dup
+    return one(obj, name, None if obj.parent is None else obj.parent)
+
+
+def _place_object(obj, location, move, rotation_deg, scale, size, stand_on) -> Optional[str]:
+    """Move, turn, resize and set down; everything in world metres. Returns an error text or None."""
+    keyed = _keyed_paths(obj)
+    wanted = {"location": location is not None or move is not None or stand_on is not None,
+              "rotation": rotation_deg is not None, "scale": scale is not None or size is not None}
+    stuck = sorted(k for k, v in wanted.items() if v and k in keyed)
+    if stuck:
+        return f"{obj.name} has animation keys on {', '.join(stuck)}: change the keys, or animate a parent instead"
+    if rotation_deg is not None:
+        obj.rotation_mode = "XYZ"
+        obj.rotation_euler = Euler([math.radians(float(a)) for a in rotation_deg], "XYZ")
+    if scale is not None:
+        k = (scale,) * 3 if isinstance(scale, (int, float)) else tuple(scale)
+        obj.scale = Vector([obj.scale[i] * float(k[i]) for i in range(3)])
+    if size is not None:
+        bpy.context.view_layer.update()
+        dims = list(obj.dimensions)
+        want = list(size) if not isinstance(size, (int, float)) else [None, None, size]
+        k = [float(w) / dims[i] if w is not None and dims[i] > 1e-9 else None for i, w in enumerate(want)]
+        given = [f for f in k if f is not None]
+        if not given:
+            return f"size {size!r} fits no side of {obj.name} ({[round(d, 4) for d in dims]} m)"
+        rest = given[0] if len(given) == 1 else 1.0  # one side given: the others keep the proportions
+        obj.scale = Vector([obj.scale[i] * (f if f is not None else rest) for i, f in enumerate(k)])
+    bpy.context.view_layer.update()
+    if location is not None or move is not None:
+        spot = Vector(location) if location is not None else obj.matrix_world.translation.copy()
+        world = obj.matrix_world.copy()
+        world.translation = spot + Vector(move or (0.0, 0.0, 0.0))
+        obj.matrix_world = world
+        bpy.context.view_layer.update()
+    if stand_on is not None:
+        boxes = [_world_box(o) for o in [obj, *obj.children_recursive] if o.type in ("MESH", "CURVE", "FONT", "SURFACE", "META")]
+        if not boxes:
+            return f"{obj.name} has no surface that could stand on something"
+        low = min(b["min"][2] for b in boxes)
+        if isinstance(stand_on, (int, float)):
+            top = float(stand_on)
+        else:
+            base = bpy.data.objects[stand_on]
+            top = _world_box(base)["max"][2]
+            cx = (min(b["min"][0] for b in boxes) + max(b["max"][0] for b in boxes)) / 2
+            cy = (min(b["min"][1] for b in boxes) + max(b["max"][1] for b in boxes)) / 2
+            inv = base.matrix_world.inverted()
+            origin, down = Vector((cx, cy, top + 1.0)), Vector((0.0, 0.0, -1.0))
+            try:
+                hit, spot, _, _ = base.evaluated_get(bpy.context.evaluated_depsgraph_get()).ray_cast(inv @ origin, (inv.to_3x3() @ down).normalized())
+            except RuntimeError:
+                hit = False
+            if hit:
+                top = (base.matrix_world @ spot).z
+        world = obj.matrix_world.copy()
+        world.translation.z += top - low
+        obj.matrix_world = world
+        bpy.context.view_layer.update()
+    return None
 
 
 def kit_transform_and_assemble(
@@ -1346,11 +1759,89 @@ def kit_transform_and_assemble(
     join_objects: Optional[List[str]] = None,
     assign_materials: Optional[List[str]] = None,
     target_collection: Optional[str] = None,
+    location: Optional[List[float]] = None,
+    move: Optional[List[float]] = None,
+    rotation_deg: Optional[List[float]] = None,
+    scale: Any = None,
+    size: Any = None,
+    stand_on: Any = None,
+    copy_as: Optional[str] = None,
+    parent_name: Optional[str] = None,
+    new_name: Optional[str] = None,
+    delete: Any = False,
 ) -> Dict[str, Any]:
+    """Place, resize, copy, join, tidy or delete one object. Order: delete | copy_as (the copy is changed, not the
+    original) -> rotation_deg, scale, size -> location, move, stand_on -> parent -> join -> apply -> origin -> materials."""
     obj = bpy.data.objects.get(obj_name)
-    if not obj or obj.type != 'MESH':
-        return {"error": f"Mesh object '{obj_name}' not found"}
+    if obj is None:
+        return {"error": f"Object '{obj_name}' not found"}
+    if set_origin and str(set_origin).upper() not in _ORIGINS:
+        return unknown_word("set_origin", set_origin, _ORIGINS)
+    lost = [n for n in join_objects or [] if n not in bpy.data.objects or bpy.data.objects[n].type != "MESH"]
+    if lost:
+        return {"error": f"meshes to join not found: {lost}"}
+    lost = [n for n in assign_materials or [] if n not in bpy.data.materials]
+    if lost:
+        return {"error": f"materials not found: {lost}", "valid": sorted(m.name for m in bpy.data.materials)[:40]}
+    if new_name and new_name != obj_name and new_name in bpy.data.objects and new_name not in (join_objects or []):
+        return {"error": f"new_name: '{new_name}' exists already"}
+    for what, n in (("parent", parent_name), ("stand_on", stand_on)):
+        if isinstance(n, str) and n and n not in bpy.data.objects:
+            return {"error": f"{what} '{n}' not found"}
+    if delete:
+        gone, kept = [], []
+        parts = list(obj.children_recursive) if delete == "with_children" else []
+        for child in [c for c in obj.children if c not in parts]:  # parts that stay keep their place
+            world = child.matrix_world.copy()
+            child.parent = None
+            child.matrix_world = world
+            kept.append(child.name)
+        for o in [*parts, obj]:
+            data = o.data
+            gone.append(o.name)
+            bpy.data.objects.remove(o, do_unlink=True)
+            if data is not None and getattr(data, "users", 1) == 0 and isinstance(data, bpy.types.Mesh):
+                bpy.data.meshes.remove(data)
+        return {"deleted": gone, "children_kept": kept}
 
+    notes: List[str] = []
+    if copy_as:
+        if copy_as in bpy.data.objects:
+            return {"error": f"copy_as: '{copy_as}' exists already"}
+        obj = _copy_object(obj, copy_as)
+    problem = _place_object(obj, location, move, rotation_deg, scale, size, stand_on)
+    if problem:
+        return {"error": problem}
+    if parent_name is not None:
+        bpy.context.view_layer.update()
+        world = obj.matrix_world.copy()
+        par = bpy.data.objects.get(parent_name) if parent_name else None
+        if par is not None and (par == obj or par in obj.children_recursive):
+            return {"error": f"'{parent_name}' is part of {obj.name}, it cannot be its parent"}
+        obj.parent = par
+        if par is not None:
+            obj.matrix_parent_inverse = par.matrix_world.inverted()
+        obj.matrix_world = world
+        bpy.context.view_layer.update()
+
+    if new_name and obj.type != "MESH":
+        obj.name = new_name
+    if obj.type != "MESH":
+        if join_objects or assign_materials or set_origin:
+            return {"error": f"{obj.name} is a {obj.type}: join, materials and origin work on meshes only"}
+        if target_collection:
+            col = _get_or_create_collection(target_collection)
+            for c in list(obj.users_collection):
+                c.objects.unlink(obj)
+            col.objects.link(obj)
+        return {"object": obj.name, "type": obj.type, "location": [round(v, 4) for v in obj.matrix_world.translation]}
+
+    keyed = _keyed_paths(obj)
+    if keyed & {"location", "rotation", "scale"}:
+        apply_location, apply_rotation, apply_scale = False, False, False
+        notes.append("has animation keys: transforms were left alone")
+    if obj.data.users > 1:  # linked copies must not change with this one
+        obj.data = obj.data.copy()
     mesh = obj.data
     bm = bmesh.new()
     bm.from_mesh(mesh)
@@ -1362,7 +1853,7 @@ def kit_transform_and_assemble(
         dst_deform = bm.verts.layers.deform.verify()
         for src_name in join_objects:
             src_obj = bpy.data.objects.get(src_name)
-            if not src_obj or src_obj.type != 'MESH' or src_obj == obj:
+            if src_obj == obj:
                 continue
 
             # Map source material indices into destination mesh.materials
@@ -1408,40 +1899,38 @@ def kit_transform_and_assemble(
             if old_src_mesh.users == 0:
                 bpy.data.meshes.remove(old_src_mesh)
 
-    # 2. Apply scale / rotation / location in pure BMesh
-    loc, rot, sca = obj.matrix_world.decompose()
-    mat_apply = Matrix.Identity(4)
-    if apply_location:
-        mat_apply = Matrix.Translation(loc) @ mat_apply
-        obj.location = Vector((0.0, 0.0, 0.0))
-    if apply_rotation:
-        mat_apply = mat_apply @ rot.to_matrix().to_4x4()
-        obj.rotation_euler = Euler((0.0, 0.0, 0.0), 'XYZ')
-    if apply_scale:
-        mat_sca = Matrix.Diagonal((sca.x, sca.y, sca.z, 1.0))
-        mat_apply = mat_apply @ mat_sca
-        obj.scale = Vector((1.0, 1.0, 1.0))
+    # 2. Apply scale / rotation / location to the points; what is not applied stays on the object
+    before = obj.matrix_basis.copy()
+    loc, rot, sca = before.decompose()
+    after = Matrix.Identity(4)
+    if not apply_location:
+        after = after @ Matrix.Translation(loc)
+    if not apply_rotation:
+        after = after @ rot.to_matrix().to_4x4()
+    if not apply_scale:
+        after = after @ Matrix.Diagonal((sca.x, sca.y, sca.z, 1.0))
+    if after != before:
+        bmesh.ops.transform(bm, matrix=after.inverted() @ before, verts=bm.verts, use_shapekey=mesh.shape_keys is not None)
+        obj.matrix_basis = after
+        for child in obj.children:  # parts keep their place and size
+            child.matrix_parent_inverse = after.inverted() @ before @ child.matrix_parent_inverse
 
-    if mat_apply != Matrix.Identity(4):
-        bmesh.ops.transform(bm, matrix=mat_apply, verts=bm.verts)
-
-    # 3. Set origin ("BOTTOM_CENTER" | "GEOMETRY_CENTER" | "WORLD_ORIGIN")
+    # 3. Set origin: the object moves, its surface and its parts stay where they are
     if set_origin and bm.verts:
-        xs = [v.co.x for v in bm.verts]
-        ys = [v.co.y for v in bm.verts]
-        zs = [v.co.z for v in bm.verts]
-        local_to_parent = obj.matrix_basis.to_3x3()
-        if set_origin == "BOTTOM_CENTER":
-            pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), min(zs)))
-            bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += local_to_parent @ pivot
-        elif set_origin == "GEOMETRY_CENTER":
-            pivot = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.5 * (min(zs) + max(zs))))
-            bmesh.ops.translate(bm, vec=-pivot, verts=bm.verts)
-            obj.location += local_to_parent @ pivot
-        elif set_origin == "WORLD_ORIGIN":
-            bmesh.ops.translate(bm, vec=obj.location, verts=bm.verts)
-            obj.location = Vector((0.0, 0.0, 0.0))
+        lo = Vector([min(v.co[i] for v in bm.verts) for i in range(3)])
+        hi = Vector([max(v.co[i] for v in bm.verts) for i in range(3)])
+        want = str(set_origin).upper()
+        if want == "WORLD_ORIGIN":
+            bpy.context.view_layer.update()
+            pivot = obj.matrix_world.inverted() @ Vector((0.0, 0.0, 0.0))
+        else:
+            pivot = (lo + hi) / 2
+            if want == "BOTTOM_CENTER":
+                pivot.z = lo.z
+        bmesh.ops.transform(bm, matrix=Matrix.Translation(-pivot), verts=bm.verts, use_shapekey=mesh.shape_keys is not None)
+        obj.matrix_basis = obj.matrix_basis @ Matrix.Translation(pivot)
+        for child in obj.children:
+            child.matrix_parent_inverse = Matrix.Translation(-pivot) @ child.matrix_parent_inverse
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(mesh)
@@ -1450,11 +1939,13 @@ def kit_transform_and_assemble(
 
     # 4. Bind material slots
     if assign_materials:
-        mesh.materials.clear()
+        slot_of_face = [0] * len(mesh.polygons)
+        mesh.polygons.foreach_get("material_index", slot_of_face)
+        mesh.materials.clear()  # sets every face to slot 0
         for mat_name in assign_materials:
-            mat = bpy.data.materials.get(mat_name)
-            if mat:
-                mesh.materials.append(mat)
+            mesh.materials.append(bpy.data.materials[mat_name])
+        mesh.polygons.foreach_set("material_index", [min(i, len(assign_materials) - 1) for i in slot_of_face])
+        mesh.update()
 
     # 5. Move to target collection
     if target_collection:
@@ -1464,7 +1955,13 @@ def kit_transform_and_assemble(
                 c.objects.unlink(obj)
             col.objects.link(obj)
 
-    return {"object": obj.name, "verts": len(mesh.vertices), "faces": len(mesh.polygons)}
+    if new_name:
+        obj.name = mesh.name = new_name
+    out = {"object": obj.name, "verts": len(mesh.vertices), "faces": len(mesh.polygons), "bounds_m": _world_box(obj),
+           "location": [round(v, 4) for v in obj.matrix_world.translation]}
+    if notes:
+        out["notes"] = notes
+    return out
 
 # --- target_compile.py ---
 """
@@ -1475,6 +1972,8 @@ game_realtime optimization so cages can be non-destructively restored or re-comp
 """
 import math
 import os
+import zlib
+from array import array
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -1490,14 +1989,19 @@ except ImportError:
 
 def kit_clean_and_strip_shells(
     obj_name: str,
-    weld_dist: float = 0.0005,
+    weld_dist: Optional[float] = None,
     strip_inner_shells: bool = True,
-    shell_ray_dist: float = 0.015,
-    flat_shade: bool = True,
+    shell_ray_dist: Optional[float] = None,
+    flat_shade: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    """Weld, remove hidden inner skins, faces without area and loose points. Distances are a share of the object's
+    size when not given; flat_shade None keeps the shading as it is."""
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    big, unit = _largest_side(obj), _units_per_metre(obj)
+    weld_dist = min(0.0005 * unit, 0.0005 * big) if weld_dist is None else float(weld_dist) * unit
+    shell_ray_dist = 0.015 * big if shell_ray_dist is None else float(shell_ray_dist) * unit
 
     mesh = obj.data
     orig_verts, orig_faces = len(mesh.vertices), len(mesh.polygons)
@@ -1514,7 +2018,7 @@ def kit_clean_and_strip_shells(
     stripped_shells = 0
     if strip_inner_shells:
         from mathutils.bvhtree import BVHTree
-        bvh = BVHTree.FromBMesh(bm, epsilon=1e-5)
+        bvh = BVHTree.FromBMesh(bm, epsilon=1e-7 * big)
         visited = set()
         comps = []
         for f in bm.faces:
@@ -1543,7 +2047,7 @@ def kit_clean_and_strip_shells(
                 no = f.normal
                 if no.length < 1e-6:
                     continue
-                origin = f.calc_center_median() + no * 0.0006
+                origin = f.calc_center_median() + no * (0.0006 * big)
                 loc, norm, idx, dist = bvh.ray_cast(origin, no, shell_ray_dist)
                 if loc is not None and idx not in comp_indices:
                     buried_count += 1
@@ -1554,7 +2058,7 @@ def kit_clean_and_strip_shells(
         if del_faces:
             bmesh.ops.delete(bm, geom=del_faces, context='FACES')
 
-    degen = [f for f in bm.faces if f.calc_area() < 1e-7]
+    degen = [f for f in bm.faces if f.calc_area() < 1e-9 * big * big]
     if degen:
         bmesh.ops.delete(bm, geom=degen, context='FACES')
 
@@ -1568,8 +2072,9 @@ def kit_clean_and_strip_shells(
     if "custom_normal" in mesh.attributes:
         mesh.attributes.remove(mesh.attributes["custom_normal"])
 
-    for p in mesh.polygons:
-        p.use_smooth = not bool(flat_shade)
+    if flat_shade is not None:
+        for p in mesh.polygons:
+            p.use_smooth = not bool(flat_shade)
 
     mesh.update()
     return {
@@ -1583,6 +2088,17 @@ def kit_clean_and_strip_shells(
 
 
 mesh_clean_and_strip_shells = kit_clean_and_strip_shells
+
+
+def _largest_side(obj) -> float:
+    """Largest side of the mesh in its own units, never zero."""
+    return max(max(max(c[i] for c in obj.bound_box) - min(c[i] for c in obj.bound_box) for i in range(3)), 1e-9)
+
+
+def _units_per_metre(obj) -> float:
+    """Units of the mesh in one world metre (an object can still carry a scale)."""
+    k = obj.matrix_world.to_scale()
+    return 3.0 / max(1e-9, abs(k.x) + abs(k.y) + abs(k.z))
 
 
 def _resolve_joint_positions(obj, joint_landmarks: Optional[List[List[float]]] = None) -> List[Any]:
@@ -1614,13 +2130,16 @@ def kit_optimize_quads_to_tris(
     obj_name: str,
     planar_angle_deg: float = 2.5,
     preserve_joint_quads: bool = True,
-    joint_radius: float = 0.18,
+    joint_radius: Optional[float] = None,
     triangulate_static: bool = True,
     joint_landmarks: Optional[List[List[float]]] = None,
 ) -> Dict[str, Any]:
+    """Merge flat areas and cut the rest into triangles; the quads round joints stay (joint_radius: metres,
+    default a tenth of the object's largest side)."""
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    joint_radius = 0.1 * _largest_side(obj) if joint_radius is None else float(joint_radius) * _units_per_metre(obj)
 
     mesh = obj.data
     bm = bmesh.new()
@@ -1681,9 +2200,23 @@ def kit_optimize_quads_to_tris(
 topo_optimize_quads_to_tris = kit_optimize_quads_to_tris
 
 
-def _backup_or_restore_quad_cage(obj, restore: bool = False) -> str:
+def _mesh_stamp(mesh) -> str:
+    """Short fingerprint of a mesh's points and faces, to see whether somebody changed it."""
+    co = array("f", [0.0]) * (len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    return f"{len(mesh.vertices)}:{len(mesh.polygons)}:{zlib.crc32(co.tobytes())}"
+
+
+def _backup_or_restore_quad_cage(obj, restore: bool = False, notes: Optional[List[str]] = None) -> str:
+    """The quad mesh from before the first compile is kept, so a second compile starts from it and not from triangles.
+    A mesh that was edited after the last compile is newer than that copy: then it becomes the kept one."""
     cage_name = f".kit_cage_{obj.name}"
     existing_cage = bpy.data.meshes.get(cage_name)
+    if existing_cage is not None and obj.get("kit_compiled") != _mesh_stamp(obj.data):
+        bpy.data.meshes.remove(existing_cage)
+        existing_cage = None
+        if notes is not None:
+            notes.append(f"{obj.name} was edited since the last compile: this version is the new cage")
     if restore and existing_cage is not None:
         old_mesh = obj.data
         obj.data = existing_cage.copy()
@@ -1702,19 +2235,20 @@ def _backup_or_restore_quad_cage(obj, restore: bool = False) -> str:
 def kit_compile_target(
     obj_name: str,
     target_mode: str = "game_realtime",
-    tri_budget: int = 2500,
+    tri_budget: int = 0,
     subd_levels: int = 2,
     render_levels: int = 3,
     preserve_joint_quads: bool = True,
-    joint_radius: float = 0.18,
+    joint_radius: Optional[float] = None,
     joint_landmarks: Optional[List[List[float]]] = None,
 ) -> Dict[str, Any]:
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    notes: List[str] = []
 
     if target_mode == "film_cinematic":
-        _backup_or_restore_quad_cage(obj, restore=True)
+        _backup_or_restore_quad_cage(obj, restore=True, notes=notes)
         for p in obj.data.polygons:
             p.use_smooth = True
 
@@ -1736,8 +2270,10 @@ def kit_compile_target(
         quads = sum(1 for p in obj.data.polygons if len(p.vertices) == 4)
         tris = sum(1 for p in obj.data.polygons if len(p.vertices) == 3)
         ngons = sum(1 for p in obj.data.polygons if len(p.vertices) > 4)
+        obj["kit_compiled"] = _mesh_stamp(obj.data)
         return {
             "object": obj.name,
+            **({"notes": notes} if notes else {}),
             "target_mode": "film_cinematic",
             "cage_quads": quads,
             "cage_tris": tris,
@@ -1747,12 +2283,12 @@ def kit_compile_target(
         }
 
     elif target_mode == "game_realtime":
-        cage_name = _backup_or_restore_quad_cage(obj, restore=True)
-        for m in list(obj.modifiers):
-            if m.type in ("SUBSURF", "BEVEL") and m.name.startswith("KIT_"):
+        cage_name = _backup_or_restore_quad_cage(obj, restore=True, notes=notes)
+        for m in list(obj.modifiers):  # only what the film version of this tool added; a bevel you made yourself stays
+            if m.name in ("KIT_SUBD_BEVEL", "KIT_SUBSURF"):
                 obj.modifiers.remove(m)
 
-        clean_res = kit_clean_and_strip_shells(obj.name, flat_shade=True)
+        clean_res = kit_clean_and_strip_shells(obj.name)
         opt_res = kit_optimize_quads_to_tris(
             obj.name,
             planar_angle_deg=2.5,
@@ -1762,9 +2298,17 @@ def kit_compile_target(
             joint_landmarks=joint_landmarks,
         )
         total_tris = opt_res["total_triangles"]
+        live = [m.name for m in obj.modifiers if m.type != "ARMATURE" and m.show_viewport]
+        if live:  # they are in the exported file, so they count
+            bpy.context.view_layer.update()
+            ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            total_tris = sum(len(p.vertices) - 2 for p in ev.data.polygons)
+            notes.append(f"live modifiers {live} make {total_tris} triangles; mesh_modifier(action='apply_all') before UVs and baking")
         budget_ok = (tri_budget <= 0) or (total_tris <= tri_budget)
+        obj["kit_compiled"] = _mesh_stamp(obj.data)
         return {
             "object": obj.name,
+            **({"notes": notes} if notes else {}),
             "target_mode": "game_realtime",
             "backup_cage": cage_name,
             "stripped_inner_shells": clean_res["stripped_inner_shells"],
@@ -1772,7 +2316,7 @@ def kit_compile_target(
             "tris": opt_res["tris"],
             "ngons": opt_res["ngons"],
             "total_triangles": total_tris,
-            "tri_budget": tri_budget,
+            "tri_budget": tri_budget or None,
             "pass": opt_res["ngons"] == 0 and budget_ok,
         }
 
@@ -1781,24 +2325,26 @@ def kit_compile_target(
         hp_name = f"{base_stem}_HP"
         lp_name = f"{base_stem}_LP"
 
-        hp_obj = bpy.data.objects.get(hp_name)
-        if not hp_obj:
-            hp_mesh = obj.data.copy()
-            hp_mesh.name = f"{hp_name}_Mesh"
-            hp_obj = bpy.data.objects.new(hp_name, hp_mesh)
-            hp_obj.matrix_world = obj.matrix_world.copy()
-            for c in obj.users_collection:
-                c.objects.link(hp_obj)
+        def twin(name):
+            """The _HP or _LP object, made again from the source mesh unless it was edited by hand since."""
+            tw = bpy.data.objects.get(name)
+            if tw is None:
+                tw = bpy.data.objects.new(name, obj.data.copy())
+                for c in obj.users_collection:
+                    c.objects.link(tw)
+            elif tw != obj:
+                if tw.get("kit_compiled") != _mesh_stamp(tw.data):
+                    notes.append(f"{name} was edited by hand: kept as it is, delete it to build it from {obj.name} again")
+                    return tw
+                old = tw.data
+                tw.data = obj.data.copy()
+                if old.users == 0:
+                    bpy.data.meshes.remove(old)
+            tw.data.name = f"{name}_Mesh"
+            tw.matrix_world = obj.matrix_world.copy()
+            return tw
 
-        lp_obj = bpy.data.objects.get(lp_name)
-        if not lp_obj:
-            lp_mesh = obj.data.copy()
-            lp_mesh.name = f"{lp_name}_Mesh"
-            lp_obj = bpy.data.objects.new(lp_name, lp_mesh)
-            lp_obj.matrix_world = obj.matrix_world.copy()
-            for c in obj.users_collection:
-                c.objects.link(lp_obj)
-
+        hp_obj, lp_obj = twin(hp_name), twin(lp_name)
         hp_res = kit_compile_target(hp_obj.name, target_mode="film_cinematic", subd_levels=subd_levels, render_levels=render_levels)
         lp_res = kit_compile_target(
             lp_obj.name,
@@ -1809,13 +2355,27 @@ def kit_compile_target(
             joint_landmarks=joint_landmarks,
         )
         return {
+            **({"notes": notes} if notes else {}),
             "target_mode": "dual_cage",
             "hp": hp_res,
             "lp": lp_res,
             "pass": hp_res.get("pass", False) and lp_res.get("pass", False),
         }
 
-    return {"error": f"Unknown target_mode '{target_mode}'"}
+    return unknown_word("target_mode", target_mode, TARGET_MODES)
+
+
+def _first_operator(*paths: str):
+    """The first operator of these that exists in this Blender (bpy.ops hands out a wrapper for any name)."""
+    for path in paths:
+        mod, name = path.split(".")
+        op = getattr(getattr(bpy.ops, mod, None), name, None)
+        try:
+            op.get_rna_type()
+            return op
+        except Exception:
+            continue
+    return None
 
 
 def kit_export_asset(
@@ -1849,6 +2409,10 @@ def kit_export_asset(
         "FBX": (getattr(bpy.ops.export_scene, "fbx", None), ".fbx", {"apply_scale_options": "FBX_SCALE_ALL", "add_leaf_bones": False}),
         "USD": (getattr(bpy.ops.wm, "usd_export", None), ".usd", {"selected_objects_only": True}),
         "ALEMBIC": (getattr(bpy.ops.wm, "alembic_export", None), ".abc", {"selected": True}),
+        "OBJ": (getattr(bpy.ops.wm, "obj_export", None), ".obj", {"apply_modifiers": True}),
+        "STL": (_first_operator("wm.stl_export", "export_mesh.stl"), ".stl",
+                {"apply_modifiers": True, "use_mesh_modifiers": True, "global_scale": 1000.0}),
+        "PLY": (getattr(bpy.ops.wm, "ply_export", None), ".ply", {"apply_modifiers": True}),
     }
     if fmt_u not in op_map:
         return {"error": f"Unsupported export format '{fmt}'. Valid: {sorted(op_map.keys())}", "export_ok": False}
@@ -1863,8 +2427,22 @@ def kit_export_asset(
         out_file = Path.cwd() / "blender-out" / asset_name / "export" / f"{asset_name}{ext}"
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
-    props = {p.identifier for p in op.get_rna_type().properties}
+    try:
+        props = {p.identifier for p in op.get_rna_type().properties}
+    except Exception:  # bpy.ops hands out a wrapper for any name; only a real operator has an RNA type
+        return {"error": f"Exporter operator for '{fmt_u}' is unavailable in this Blender build", "export_ok": False}
     merged_opts = dict(default_opts)
+    # Applying modifiers on export drops every shape key (faces, baked cloth) without a word, so keep them off then.
+    keyed = [n for n in objects if getattr(bpy.data.objects[n].data, "shape_keys", None)]
+    notes = []
+    if fmt_u == "STL" and "global_scale" not in (options or {}):
+        notes.append("STL has no unit: written in millimetres, as 3D printing programs expect (options={'global_scale': 1} for metres)")
+    apply_key = next((k for k in ("export_apply", "use_mesh_modifiers") if k in default_opts or k in props), None)
+    if keyed and apply_key and apply_key not in (options or {}):
+        merged_opts[apply_key] = False
+        left = sorted({m.name for n in keyed for m in bpy.data.objects[n].modifiers if m.type != "ARMATURE" and m.show_viewport})
+        notes.append(f"shape keys on {keyed[:6]}: modifiers were not applied, or the keys would be lost"
+                     + (f"; not in the file: {left[:6]} (apply them before the keys are made)" if left else ""))
     merged_opts.update(options or {})
     merged_opts["filepath"] = str(out_file)
     if "use_selection" in props:
@@ -1873,6 +2451,8 @@ def kit_export_asset(
         merged_opts["selected_objects_only"] = True
     elif "selected" in props:
         merged_opts["selected"] = True
+    elif "export_selected_objects" in props:
+        merged_opts["export_selected_objects"] = True
 
     kept = {k: v for k, v in merged_opts.items() if k in props}
     dropped = sorted(set(merged_opts.keys()) - set(kept.keys()))
@@ -1896,12 +2476,13 @@ def kit_export_asset(
         "options_dropped_unsupported": dropped,
         "blender_version": bpy.app.version_string,
         "export_ok": ok,
+        **({"notes": notes} if notes else {}),
     }
 
 # --- node_graphs.py ---
 """
 Declarative Shader, Geometry Nodes & Compositor DAG Builder, Context-Guarded UV Unwrap,
-Material Presets, and Gleam/Shimmer VFX Handlers for blender-kit v3.0.
+Map Baking and Gleam/Shimmer VFX Handlers for blender-kit.
 """
 import math
 import os
@@ -1946,6 +2527,9 @@ def _resolve_socket(sockets, name_or_alias: str):
     return None
 
 
+_UV_METHODS = ("auto_seams", "conformal", "smart_project", "cube_project", "cylinder_project", "sphere_project", "zero_bleed_facet_atlas")
+
+
 def kit_uv_unwrap(
     obj_name: str,
     method: str = "auto_seams",
@@ -1958,6 +2542,8 @@ def kit_uv_unwrap(
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    if method not in _UV_METHODS:
+        return unknown_word("method", method, _UV_METHODS)
 
     mesh = obj.data
     if not mesh.uv_layers:
@@ -2048,17 +2634,21 @@ def kit_uv_unwrap(
             bm_m.to_mesh(mesh)
             uv_area *= ratio * ratio
             measured_density = float(target_density_px_per_m)
+            out_of_bounds = sum(1 for f in bm_m.faces for l in f.loops if min(l[uv_m].uv) < -1e-3 or max(l[uv_m].uv) > 1.001)
     else:
         measured_density = 0.0
     bm_m.free()
 
+    grown = scale_to_target_density and out_of_bounds
     return {
         "object": obj.name,
+        **({"warning": f"{texture_size} px are too few for {target_density_px_per_m:g} px per metre on this object: the UVs stick out of the picture; "
+                       "take a larger texture or a lower density"} if grown else {}),
         "method": method,
         "seams_marked": seams_marked,
         "uv_layer": mesh.uv_layers.active.name if mesh.uv_layers.active else "UVMap",
         "texture_size": texture_size,
-        "target_density_px_per_m": target_density_px_per_m,
+        "target_density_px_per_m": target_density_px_per_m if scale_to_target_density else None,
         "measured_texel_density_px_per_m": round(measured_density, 2),
         "uv_area_sum": round(uv_area, 4),
         "world_area_m2": round(world_area, 4),
@@ -2066,92 +2656,265 @@ def kit_uv_unwrap(
     }
 
 
-def kit_material_preset(
-    obj_name: Optional[str] = None,
-    preset: str = "stylized_pbr",
-    base_color: Tuple[float, float, float] = (0.75, 0.25, 0.22),
-    secondary_color: Tuple[float, float, float] = (0.92, 0.78, 0.65),
-    roughness: float = 0.65,
-    metallic: float = 0.0,
-    emission_strength: float = 0.0,
-    material_name: Optional[str] = None,
-    bake_to_texture: bool = False,
-    texture_size: int = 1024,
-) -> Dict[str, Any]:
-    obj = bpy.data.objects.get(obj_name) if obj_name else None
-    if obj_name and (not obj or obj.type != 'MESH'):
-        return {"error": f"Mesh object '{obj_name}' not found"}
+_BAKE_SLOTS = {"DIFFUSE": "BaseColor", "NORMAL": "Normal", "AO": "AO", "ROUGHNESS": "Roughness", "METALLIC": "Metallic", "EMIT": "Emission"}
 
-    mat_name = material_name or (f"MAT_{obj.name}_{preset}" if obj else f"MAT_{preset}")
-    mat = bpy.data.materials.get(mat_name) or bpy.data.materials.new(name=mat_name)
+
+def _bake_show(mats, what: str):
+    """Let every material show one of its values as plain light, so it bakes without lighting or metal turning it black.
+    Returns a function that puts everything back, or None when a material has no Principled shader to read."""
+    undo = []
+
+    def restore():
+        for nt, em, out, src in reversed(undo):
+            nt.nodes.remove(em)
+            if src is not None:
+                nt.links.new(src, out.inputs["Surface"])
+
+    for mat in mats:
+        nt = mat.node_tree
+        bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        outs = [n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL']
+        out = next((n for n in outs if n.is_active_output), outs[0] if outs else None)
+        if bsdf is None or out is None:
+            restore()
+            return None
+        sock = _resolve_socket(bsdf.inputs, {"DIFFUSE": "base_color", "ROUGHNESS": "roughness", "METALLIC": "metallic", "EMIT": "emission"}[what])
+        src = out.inputs["Surface"].links[0].from_socket if out.inputs["Surface"].is_linked else None
+        em = nt.nodes.new("ShaderNodeEmission")
+        if sock.is_linked:
+            nt.links.new(sock.links[0].from_socket, em.inputs["Color"])
+        else:
+            v = sock.default_value
+            em.inputs["Color"].default_value = (v, v, v, 1.0) if isinstance(v, float) else tuple(v)
+        if what == "EMIT":
+            power = _resolve_socket(bsdf.inputs, "emission_strength")
+            if power is not None and power.is_linked:
+                nt.links.new(power.links[0].from_socket, em.inputs["Strength"])
+            else:
+                em.inputs["Strength"].default_value = float(power.default_value) if power is not None else 1.0
+        nt.links.new(em.outputs[0], out.inputs["Surface"])
+        undo.append((nt, em, out, src))
+    return restore
+
+
+def _bake_material(name: str, files: List[Dict[str, Any]]):
+    """Principled shader with the baked pictures: what every exporter understands."""
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
+    out, bsdf = nt.nodes.new("ShaderNodeOutputMaterial"), nt.nodes.new("ShaderNodeBsdfPrincipled")
+    out.location, bsdf.location = (300, 0), (0, 0)
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    for i, f in enumerate(files):
+        if f["map"] == "AO":
+            continue
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images[f["image"]]
+        tex.location = (-700, 400 - 300 * i)
+        if f["map"] == "NORMAL":
+            nm = nt.nodes.new("ShaderNodeNormalMap")
+            nm.location = (-300, 400 - 300 * i)
+            nt.links.new(tex.outputs["Color"], nm.inputs["Color"])
+            nt.links.new(nm.outputs["Normal"], _resolve_socket(bsdf.inputs, "normal"))
+            continue
+        alias = {"DIFFUSE": "base_color", "ROUGHNESS": "roughness", "METALLIC": "metallic", "EMIT": "emission"}.get(f["map"])
+        if alias:
+            nt.links.new(tex.outputs["Color"], _resolve_socket(bsdf.inputs, alias))
+        if f["map"] == "EMIT":
+            _resolve_socket(bsdf.inputs, "emission_strength").default_value = f.get("strength", 1.0)
+    return mat
 
-    out_node = nt.nodes.new("ShaderNodeOutputMaterial")
-    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
 
-    presets = {
-        "metal_steel": {"col": (0.68, 0.71, 0.75), "rough": 0.28, "metal": 0.95},
-        "gold_trim": {"col": (0.94, 0.76, 0.32), "rough": 0.22, "metal": 0.95},
-        "wood_warm": {"col": (0.45, 0.26, 0.14), "rough": 0.78, "metal": 0.0},
-        "stone_slate": {"col": (0.38, 0.40, 0.43), "rough": 0.88, "metal": 0.0},
-        "crystal_glow": {"col": base_color, "rough": 0.15, "metal": 0.1, "emit": max(2.0, float(emission_strength))},
-        "foliage_leaf": {"col": (0.22, 0.58, 0.24), "rough": 0.72, "metal": 0.0},
-    }
-    cfg = presets.get(preset, {"col": base_color, "rough": roughness, "metal": metallic, "emit": emission_strength})
+def _bake_ready(obj):
+    """Every slot needs a node material, or Blender refuses to bake."""
+    if not obj.data.materials:
+        obj.data.materials.append(None)
+    for i, mat in enumerate(obj.data.materials):
+        if mat is None:
+            mat = bpy.data.materials.new(name=f"MAT_{obj.name}_Bake")
+            obj.data.materials[i] = mat
+        if not mat.node_tree or not getattr(mat, "use_nodes", True):
+            mat.use_nodes = True
+    return list(dict.fromkeys(obj.data.materials))
 
-    _resolve_socket(bsdf.inputs, "base_color").default_value = (*cfg["col"][:3], 1.0)
-    _resolve_socket(bsdf.inputs, "roughness").default_value = float(cfg["rough"])
-    _resolve_socket(bsdf.inputs, "metallic").default_value = float(cfg["metal"])
-    if preset == "stylized_pbr" and tuple(base_color[:3]) != tuple(secondary_color[:3]):
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 6.0
-        noise.inputs["Detail"].default_value = 4.0
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].position = 0.25
-        ramp.color_ramp.elements[0].color = (*base_color[:3], 1.0)
-        ramp.color_ramp.elements[1].position = 0.78
-        ramp.color_ramp.elements[1].color = (*secondary_color[:3], 1.0)
-        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], _resolve_socket(bsdf.inputs, "base_color"))
 
-    if cfg.get("emit", 0.0) > 0.0:
-        em_col = _resolve_socket(bsdf.inputs, "emission")
-        if em_col:
-            em_col.default_value = (*cfg["col"][:3], 1.0)
-        em_str = _resolve_socket(bsdf.inputs, "emission_strength")
-        if em_str:
-            em_str.default_value = float(cfg["emit"])
+_PALETTE_PX, _PALETTE_MAX, _PALETTE_UV = 4, 256, "UV_Palette"  # pixels per colour, colours at most, name of the UV map
 
-    if obj is not None:
-        if not obj.data.materials:
-            obj.data.materials.append(mat)
-        else:
-            obj.data.materials[0] = mat
 
-    baked_info = None
-    if bake_to_texture and obj is not None:
-        baked_info = kit_bake_maps(
-            lp_obj_name=obj.name,
-            maps=["DIFFUSE", "ROUGHNESS"],
-            texture_size=int(texture_size),
-            asset_name=obj.name,
-        )
+def _bake_palette(objs, asset: str, tex_dir: Path, samples: int, apply: bool) -> Dict[str, Any]:
+    """One flat colour per face, read from the materials as they look, all in one tiny picture for all objects."""
+    import numpy as np
 
-    return {
-        "object": obj.name if obj else None,
-        "material": mat.name,
-        "preset": preset,
-        "bake_to_texture": bool(bake_to_texture),
-        "texture_size": texture_size,
-        "baked": baked_info,
-    }
+    def coded(lin):
+        lin = np.clip(lin, 0.0, 1.0)
+        return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 1e-9), 1 / 2.4) - 0.055)
+
+    sc = bpy.context.scene
+    keep = {k: getattr(sc.cycles, k) for k in ("samples", "device", "use_denoising")} if hasattr(sc, "cycles") else {}
+    engine, s2a = sc.render.engine, sc.render.bake.use_selected_to_active
+    faces: Dict[str, List[Any]] = {k: [] for k in ("DIFFUSE", "EMIT", "ROUGHNESS", "METALLIC", "AREA")}
+    clear, live = [], {}
+    try:
+        sc.render.engine = "CYCLES"
+        if keep:
+            sc.cycles.samples, sc.cycles.device, sc.cycles.use_denoising = max(1, int(samples)), "CPU", False
+        sc.render.bake.use_selected_to_active = False
+        for ob in objs:
+            me = ob.data
+            mats = _bake_ready(ob)
+            live[ob.name] = [m.name for m in ob.data.materials]
+            for m in mats:
+                b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                glassy = [_resolve_socket(b.inputs, k) for k in ("transmission",)] if b else []
+                if any(s is not None and not s.is_linked and s.default_value > 0.3 for s in glassy) and m.name not in clear:
+                    clear.append(m.name)
+            off = [m for m in ob.modifiers if m.show_render]  # colours belong to the faces of the mesh itself
+            for m in off:
+                m.show_render = False
+            me.color_attributes.new("_KIT_BAKE", "FLOAT_COLOR", "CORNER")
+            starts = np.empty(len(me.polygons), dtype=np.int64)
+            totals = np.empty(len(me.polygons), dtype=np.int64)
+            area = np.empty(len(me.polygons), dtype=np.float32)
+            me.polygons.foreach_get("loop_start", starts)
+            me.polygons.foreach_get("loop_total", totals)
+            me.polygons.foreach_get("area", area)
+            faces["AREA"].append(area)
+            try:
+                with atomic_context_guard(ob, mode="OBJECT"):
+                    for what in ("DIFFUSE", "EMIT", "ROUGHNESS", "METALLIC"):
+                        me.color_attributes.active_color = me.color_attributes["_KIT_BAKE"]
+                        put_back = _bake_show(mats, what)
+                        if put_back is None and what == "METALLIC":
+                            faces[what].append(np.zeros((len(starts), 3), dtype=np.float32))
+                            continue
+                        how: Dict[str, Any] = {"type": "EMIT" if put_back else what}
+                        if how["type"] == "DIFFUSE":
+                            how["pass_filter"] = {"COLOR"}
+                        try:
+                            bpy.ops.object.bake(target="VERTEX_COLORS", use_clear=True, **how)
+                        finally:
+                            if put_back:
+                                put_back()
+                        buf = np.empty(len(me.loops) * 4, dtype=np.float32)
+                        me.color_attributes["_KIT_BAKE"].data.foreach_get("color", buf)
+                        faces[what].append(np.add.reduceat(buf.reshape(-1, 4)[:, :3], starts, axis=0) / totals[:, None])
+            finally:
+                for m in off:
+                    m.show_render = True
+                att = me.color_attributes.get("_KIT_BAKE")
+                if att is not None:
+                    me.color_attributes.remove(att)
+    finally:
+        sc.render.engine, sc.render.bake.use_selected_to_active = engine, s2a
+        for k, v in keep.items():
+            setattr(sc.cycles, k, v)
+
+    base, emit, rough, metal = (np.concatenate(faces[k]) for k in ("DIFFUSE", "EMIT", "ROUGHNESS", "METALLIC"))
+    area = np.maximum(np.concatenate(faces["AREA"]), 1e-12)
+    peak = max(1.0, float(emit.max()))
+    look = np.concatenate([coded(base), coded(emit / peak), rough[:, :1] * 0.5, metal[:, :1] * 0.5], axis=1) * 255
+    for step in (3, 5, 8, 12, 18, 27, 40, 60, 90, 140):  # near colours become one until they fit
+        cells, which = np.unique(np.round(look / step), axis=0, return_inverse=True)
+        which = np.asarray(which).reshape(-1)
+        if len(cells) <= _PALETTE_MAX:
+            break
+    n = len(cells)
+    weight = np.bincount(which, weights=area, minlength=n)
+
+    def mean(v):
+        return np.stack([np.bincount(which, weights=area * v[:, i], minlength=n) / weight for i in range(v.shape[1])], axis=1)
+
+    side = 16
+    while (side // _PALETTE_PX) ** 2 < n:
+        side *= 2
+    row = side // _PALETTE_PX
+    files: List[Dict[str, Any]] = []
+    fixed: Dict[str, float] = {}
+    for what, val in (("DIFFUSE", coded(mean(base))), ("ROUGHNESS", mean(rough)), ("METALLIC", mean(metal)), ("EMIT", coded(mean(emit) / peak))):
+        if what in ("ROUGHNESS", "METALLIC") and float(np.ptp(val)) < 0.02:
+            fixed[what] = float(val.mean())
+            continue
+        if what == "EMIT" and float(val.max()) < 0.01:
+            continue
+        name = f"T_{asset}_{_BAKE_SLOTS[what]}"
+        old = bpy.data.images.get(name)
+        if old is not None:
+            bpy.data.images.remove(old)
+        px = np.zeros((side, side, 4), dtype=np.float32)
+        px[..., 3] = 1.0
+        for i in range(n):
+            y, x = divmod(i, row)
+            px[y * _PALETTE_PX:(y + 1) * _PALETTE_PX, x * _PALETTE_PX:(x + 1) * _PALETTE_PX, :3] = np.clip(val[i], 0, 1)
+        img = bpy.data.images.new(name=name, width=side, height=side, alpha=False)
+        img.colorspace_settings.name = "sRGB" if what in ("DIFFUSE", "EMIT") else "Non-Color"
+        img.pixels.foreach_set(px.reshape(-1))
+        img.update()
+        out_file = tex_dir / f"{name}.png"
+        img.filepath_raw, img.file_format = str(out_file), "PNG"
+        img.save()
+        try:
+            img.pack()
+        except Exception:
+            pass
+        files.append({"map": what, "image": img.name, "color_space": img.colorspace_settings.name, "path": str(out_file),
+                      "bytes": out_file.stat().st_size if out_file.exists() else 0, **({"strength": round(peak, 3)} if what == "EMIT" else {})})
+    out: Dict[str, Any] = {"objects": [o.name for o in objs], "palette": True, "colours": n, "texture_size": side, "maps": files,
+                           "pass": bool(files) and all(f["bytes"] > 0 for f in files)}
+    if clear:
+        out["warning"] = f"a palette has no see-through colours: {clear} became solid; keep such parts out and export them with their own material"
+    if not apply:
+        out["next"] = "apply=True puts the one palette material on the objects (needed before an export)"
+        return out
+    mat = _bake_material(f"MAT_{asset}_Palette", files)
+    nt = mat.node_tree
+    bsdf = next(k for k in nt.nodes if k.type == "BSDF_PRINCIPLED")
+    uv = nt.nodes.new("ShaderNodeUVMap")
+    uv.uv_map, uv.location = _PALETTE_UV, (-950, 0)
+    for k in nt.nodes:
+        if k.type == "TEX_IMAGE":
+            k.interpolation = "Closest"
+            nt.links.new(uv.outputs[0], k.inputs["Vector"])
+    for what, v in fixed.items():
+        _resolve_socket(bsdf.inputs, what.lower()).default_value = v
+    at = 0
+    for ob in objs:
+        me = ob.data
+        mine = which[at:at + len(me.polygons)]
+        at += len(me.polygons)
+        others = []
+        for lay in list(me.uv_layers):
+            if lay.name != _PALETTE_UV:
+                buf = np.empty(len(me.loops) * 2, dtype=np.float32)
+                lay.data.foreach_get("uv", buf)
+                others.append((lay.name, buf))
+        while me.uv_layers:
+            me.uv_layers.remove(me.uv_layers[0])
+        uvs = np.empty((len(me.loops), 2), dtype=np.float32)
+        for p in me.polygons:  # every face lies as a small figure in the middle of its colour
+            y, x = divmod(int(mine[p.index]), row)
+            for i, li in enumerate(p.loop_indices):
+                a = 2 * math.pi * i / p.loop_total
+                uvs[li] = ((x + 0.5 + 0.2 * math.cos(a)) / row, (y + 0.5 + 0.2 * math.sin(a)) / row)
+        for name, buf in [(_PALETTE_UV, uvs.reshape(-1)), *others]:  # the first map is the one other programs take
+            lay = me.uv_layers.new(name=name, do_init=False)
+            lay.data.foreach_set("uv", buf)
+        me.uv_layers.active_index = 0
+        me.uv_layers[0].active_render = True
+        for m in _bake_ready(ob):
+            if m is not mat:
+                m.use_fake_user = True  # the live version stays in the file
+        ob["kit_live_materials"] = live[ob.name]
+        me.materials.clear()
+        me.materials.append(mat)
+        me.polygons.foreach_set("material_index", [0] * len(me.polygons))
+        me.update()
+    out["material"], out["live_materials_kept"] = mat.name, sorted({m for v in live.values() for m in v if m != mat.name})
+    return out
 
 
 def kit_bake_maps(
-    lp_obj_name: str,
+    lp_obj_name: Any,
     hp_obj_name: Optional[str] = None,
     maps: Optional[List[str]] = None,
     texture_size: int = 1024,
@@ -2161,27 +2924,51 @@ def kit_bake_maps(
     samples: int = 16,
     asset_name: Optional[str] = None,
     output_dir: Optional[str] = None,
+    apply: bool = False,
+    palette: bool = False,
 ) -> Dict[str, Any]:
+    """Turn materials (or a detailed mesh) into pictures on the UVs of lp_obj_name.
+
+    palette=True: one flat colour per face, read from the materials, all in one tiny picture and one material; lp_obj_name
+    may then be a list of objects that share it. maps: DIFFUSE (base colour, also right for metal), ROUGHNESS, METALLIC, NORMAL, AO, EMIT. apply=True puts one
+    material made of these pictures on the object, ready for any exporter; the old materials stay in the file."""
+    if isinstance(lp_obj_name, (list, tuple)) or palette:
+        names = list(lp_obj_name) if isinstance(lp_obj_name, (list, tuple)) else [lp_obj_name]
+        missing = [n for n in names if getattr(bpy.data.objects.get(n), "type", None) != "MESH"]
+        if missing or not names:
+            return {"error": f"Mesh objects {missing} not found"}
+        if not palette:
+            return {"error": "several objects at once only with palette=True; bake detailed pictures one object at a time"}
+        if hp_obj_name:
+            return {"error": "palette=True takes flat colours; relief of a detailed mesh needs maps=[\"NORMAL\"] without palette"}
+        objs = [bpy.data.objects[n] for n in names]
+        shared = [o.name for o in objs if len(o.data.polygons) == 0]
+        if shared:
+            return {"error": f"{shared} have no faces"}
+        asset = asset_name or names[0]
+        tex_dir = Path(output_dir) if output_dir else Path(resolve_session_dir(asset)) / "textures"
+        tex_dir.mkdir(parents=True, exist_ok=True)
+        for o in objs:
+            if o.data.users > 1:  # linked copies would take the colours of the first one
+                o.data = o.data.copy()
+        return _bake_palette(objs, asset, tex_dir, int(samples), bool(apply))
     lp_obj = bpy.data.objects.get(lp_obj_name)
     if not lp_obj or lp_obj.type != 'MESH':
         return {"error": f"Low-poly mesh '{lp_obj_name}' not found"}
     hp_obj = bpy.data.objects.get(hp_obj_name) if hp_obj_name else None
     if hp_obj_name and (not hp_obj or hp_obj.type != 'MESH'):
         return {"error": f"High-poly mesh '{hp_obj_name}' not found"}
+    req_maps = [str(m).upper().replace(" ", "") for m in (maps or (["NORMAL", "AO"] if hp_obj else ["DIFFUSE", "ROUGHNESS"]))]
+    req_maps = [{"BASECOLOR": "DIFFUSE", "COLOR": "DIFFUSE", "EMISSION": "EMIT", "METAL": "METALLIC"}.get(m, m) for m in req_maps]
+    unknown = [m for m in req_maps if m not in _BAKE_SLOTS]
+    if unknown:
+        return {"error": f"unknown maps {unknown}", "maps": list(_BAKE_SLOTS)}
 
     if not lp_obj.data.uv_layers:
         kit_uv_unwrap(lp_obj.name, method="auto_seams", texture_size=int(texture_size))
 
-    if not lp_obj.data.materials:
-        mat = bpy.data.materials.new(name=f"MAT_{lp_obj.name}_Bake")
-        mat.use_nodes = True
-        lp_obj.data.materials.append(mat)
-    else:
-        mat = lp_obj.data.materials[0]
-        mat.use_nodes = True
-
-    nt = mat.node_tree
-    req_maps = [m.upper() for m in (maps or (["NORMAL", "AO"] if hp_obj else ["DIFFUSE", "ROUGHNESS"]))]
+    lp_mats = _bake_ready(lp_obj)
+    src_mats = _bake_ready(hp_obj) if hp_obj else lp_mats
     asset = asset_name or lp_obj.name
     if output_dir:
         tex_dir = Path(output_dir)
@@ -2193,6 +2980,7 @@ def kit_bake_maps(
     prev_engine = sc.render.engine
     prev_samples = getattr(sc.cycles, "samples", 64) if hasattr(sc, "cycles") else 64
     prev_device = getattr(sc.cycles, "device", "CPU") if hasattr(sc, "cycles") else "CPU"
+    prev_denoise = getattr(sc.cycles, "use_denoising", False) if hasattr(sc, "cycles") else False
     prev_s2a = sc.render.bake.use_selected_to_active
     prev_cage = sc.render.bake.cage_extrusion
     prev_ray = sc.render.bake.max_ray_distance
@@ -2203,7 +2991,7 @@ def kit_bake_maps(
         sc.render.engine = 'CYCLES'
         if hasattr(sc, "cycles"):
             sc.cycles.device = 'CPU'
-            sc.cycles.samples = max(1, int(samples))
+            sc.cycles.use_denoising = False  # a Blender built without a denoiser bakes black pictures with it
         b = sc.render.bake
         b.use_selected_to_active = bool(hp_obj is not None)
         b.cage_extrusion = float(cage_extrusion)
@@ -2215,27 +3003,65 @@ def kit_bake_maps(
         extra_sel = [hp_obj] if hp_obj is not None else None
         with atomic_context_guard(lp_obj, mode="OBJECT", extra_selected=extra_sel):
             for map_type in req_maps:
-                slot_label = {"DIFFUSE": "BaseColor", "NORMAL": "Normal", "AO": "AO", "ROUGHNESS": "Roughness", "EMIT": "Emission"}.get(map_type, map_type.title())
+                slot_label = _BAKE_SLOTS[map_type]
+                if hasattr(sc, "cycles"):  # only shadows are noisy
+                    sc.cycles.samples = max(64, int(samples)) if map_type == "AO" else max(1, int(samples))
                 img_name = f"T_{asset}_{slot_label}"
                 img = bpy.data.images.get(img_name)
                 if img is not None:
                     bpy.data.images.remove(img)
-                img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False)
                 is_color = map_type in ("DIFFUSE", "EMIT")
-                img.colorspace_settings.name = 'sRGB' if is_color else 'Non-Color'
+                img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False,
+                                          float_buffer=map_type == "EMIT")
+                img.colorspace_settings.name = 'sRGB' if is_color and map_type != "EMIT" else 'Non-Color'
 
-                tex_node = nt.nodes.new("ShaderNodeTexImage")
-                tex_node.name = f"_KIT_BAKE_{slot_label}"
-                tex_node.image = img
-                for n in nt.nodes:
-                    n.select = False
-                tex_node.select = True
-                nt.nodes.active = tex_node
+                holders = []
+                for mat in lp_mats:
+                    nt = mat.node_tree
+                    tex_node = nt.nodes.new("ShaderNodeTexImage")
+                    tex_node.name = f"_KIT_BAKE_{slot_label}"
+                    tex_node.image = img
+                    for n in nt.nodes:
+                        n.select = False
+                    tex_node.select = True
+                    holders.append((nt, tex_node, nt.nodes.active))
+                    nt.nodes.active = tex_node
 
-                bake_kwargs: Dict[str, Any] = {"type": map_type, "use_clear": True}
-                if map_type == "DIFFUSE":
+                put_back = _bake_show(src_mats, map_type) if map_type in ("DIFFUSE", "METALLIC", "EMIT") else None
+                bake_kwargs: Dict[str, Any] = {"type": "EMIT" if put_back else map_type, "use_clear": True}
+                if map_type == "METALLIC" and put_back is None:
+                    for nt, tex_node, _ in holders:
+                        nt.nodes.remove(tex_node)
+                    bpy.data.images.remove(img)
+                    continue
+                if map_type == "DIFFUSE" and put_back is None:
                     bake_kwargs["pass_filter"] = {'COLOR'}
-                bpy.ops.object.bake(**bake_kwargs)
+                try:
+                    bpy.ops.object.bake(**bake_kwargs)
+                finally:
+                    if put_back:
+                        put_back()
+                    for nt, tex_node, was in holders:
+                        nt.nodes.remove(tex_node)
+                        if was is not None:
+                            nt.nodes.active = was
+
+                row: Dict[str, Any] = {"map": map_type}
+                if map_type == "EMIT":  # lamps are brighter than a picture can hold: keep the colour, note the strength
+                    import numpy as np
+                    px = np.empty(len(img.pixels), dtype=np.float32)
+                    img.pixels.foreach_get(px)
+                    rgb = px.reshape(-1, 4)
+                    peak = max(1.0, float(rgb[:, :3].max()))
+                    lin = np.clip(rgb[:, :3] / peak, 0.0, 1.0)
+                    rgb[:, :3] = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 1e-9), 1 / 2.4) - 0.055)
+                    rgb[:, 3] = 1.0
+                    bpy.data.images.remove(img)
+                    img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False)
+                    img.colorspace_settings.name = 'sRGB'
+                    img.pixels.foreach_set(rgb.reshape(-1))
+                    img.update()
+                    row["strength"] = round(peak, 3)
 
                 out_file = tex_dir / f"{img_name}.png"
                 img.filepath_raw = str(out_file)
@@ -2245,10 +3071,9 @@ def kit_bake_maps(
                     img.pack()
                 except Exception:
                     pass
-                nt.nodes.remove(tex_node)
 
                 baked_files.append({
-                    "map": map_type,
+                    **row,
                     "image": img.name,
                     "color_space": img.colorspace_settings.name,
                     "path": str(out_file),
@@ -2259,33 +3084,60 @@ def kit_bake_maps(
         if hasattr(sc, "cycles"):
             sc.cycles.samples = prev_samples
             sc.cycles.device = prev_device
+            sc.cycles.use_denoising = prev_denoise
         sc.render.bake.use_selected_to_active = prev_s2a
         sc.render.bake.cage_extrusion = prev_cage
         sc.render.bake.max_ray_distance = prev_ray
         sc.render.bake.margin = prev_margin
 
-    return {
+    out = {
         "lp_object": lp_obj.name,
         "hp_object": hp_obj.name if hp_obj else None,
         "texture_size": int(texture_size),
         "maps": baked_files,
         "pass": bool(baked_files) and all(f["bytes"] > 0 for f in baked_files),
     }
+    if apply and out["pass"]:
+        mat = _bake_material(f"MAT_{asset}_Baked", baked_files)
+        for old in lp_mats:
+            if old is not mat:
+                old.use_fake_user = True  # the live version stays in the file
+        lp_obj["kit_live_materials"] = [m.name for m in lp_obj.data.materials if m is not None and m is not mat]
+        lp_obj.data.materials.clear()
+        lp_obj.data.materials.append(mat)
+        lp_obj.data.polygons.foreach_set("material_index", [0] * len(lp_obj.data.polygons))
+        out["material"], out["live_materials_kept"] = mat.name, list(lp_obj["kit_live_materials"])
+    elif not apply:
+        out["next"] = "apply=True puts a material made of these pictures on the object (needed before an export)"
+    return out
 
 
 def kit_add_gleam_effect(
     obj_name: Optional[str] = None,
     mode: str = "shader_sweep",
-    gleam_color: Tuple[float, float, float] = (0.85, 0.98, 1.0),
+    gleam_color: Any = (0.85, 0.98, 1.0),
     strength: float = 3.5,
     frame_start: int = 1,
     frame_end: int = 60,
     material_name: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """A band of light that runs over a surface (shader_sweep) or a star that flashes at its edge (starburst_mesh)."""
+    if mode not in ("shader_sweep", "starburst_mesh"):
+        return unknown_word("mode", mode, ("shader_sweep", "starburst_mesh"))
     obj = bpy.data.objects.get(obj_name) if obj_name else None
+    if obj_name and obj is None:
+        return {"error": f"object '{obj_name}' not found"}
+    if int(frame_end) <= int(frame_start):
+        return {"error": "frame_end must be after frame_start"}
+    try:
+        gleam_color = linear_rgb(gleam_color)
+    except ValueError as exc:
+        return {"error": str(exc)}
     if mode == "shader_sweep":
         if material_name:
-            mat = bpy.data.materials.get(material_name) or bpy.data.materials.new(name=material_name)
+            mat = bpy.data.materials.get(material_name)
+            if mat is None:
+                return {"error": f"material '{material_name}' not found", "valid": [m.name for m in obj.data.materials if m] if obj else sorted(m.name for m in bpy.data.materials)[:40]}
             mat.use_nodes = True
         elif obj is not None:
             if not obj.data.materials:
@@ -2301,15 +3153,20 @@ def kit_add_gleam_effect(
         nt = mat.node_tree
         bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
         if not bsdf:
-            bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+            return {"error": f"{mat.name} has no Principled shader to light up (a toon or cel look): use mode='starburst_mesh'"}
+        for old in [n for n in nt.nodes if n.name.startswith("GleamSweep")]:  # a second call replaces the first sweep
+            nt.nodes.remove(old)
 
         tex_coord = nt.nodes.new("ShaderNodeTexCoord")
+        tex_coord.name = "GleamSweepCoord"
         mapping = nt.nodes.new("ShaderNodeMapping")
         mapping.name = "GleamSweepMapping"
         mapping.inputs["Rotation"].default_value = (0.0, math.radians(35.0), math.radians(25.0))
 
         sep_xyz = nt.nodes.new("ShaderNodeSeparateXYZ")
+        sep_xyz.name = "GleamSweepAxis"
         ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.name = "GleamSweepBand"
         ramp.color_ramp.interpolation = 'EASE'
         ramp.color_ramp.elements[0].position = 0.42
         ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
@@ -2337,15 +3194,26 @@ def kit_add_gleam_effect(
         return {"object": obj.name if obj else None, "material": mat.name, "mode": "shader_sweep", "frames": [frame_start, frame_end]}
 
     elif mode == "starburst_mesh":
-        base_loc = tuple(obj.location + Vector((0.0, -0.5, 0.8))) if obj else (0.0, -0.5, 0.8)
-        star_prefix = obj.name if obj else (material_name or "Scene")
+        if obj is None:
+            return {"error": "starburst_mesh needs obj_name: the star sits at that object's upper front edge"}
+        bpy.context.view_layer.update()
+        corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        lo = Vector([min(c[i] for c in corners) for i in range(3)])
+        hi = Vector([max(c[i] for c in corners) for i in range(3)])
+        dims = hi - lo
+        big = max(max(dims), 1e-4)
+        name = f"FX_{obj.name}_GleamStar"
+        old = bpy.data.objects.get(name)
+        if old is not None:
+            bpy.data.objects.remove(old, do_unlink=True)
         res = kit_create_primitive(
-            name=f"FX_{star_prefix}_GleamStar",
+            name=name,
             shape="starburst_glint",
-            location=base_loc,
-            size=(0.45, 0.15, 0.45),
+            location=(hi.x - 0.18 * dims.x, lo.y - 0.06 * big, hi.z - 0.18 * dims.z),
+            size=(0.4 * big, 0.035 * big, 0.4 * big),
             segments=4,
-            parent_name=obj.name if obj else None,
+            origin_at_bottom=False,
+            parent_name=obj.name,
         )
         star_obj = bpy.data.objects.get(res["object"])
         mat = bpy.data.materials.new(name=f"MAT_{star_obj.name}")
@@ -2373,8 +3241,6 @@ def kit_add_gleam_effect(
         star_obj.keyframe_insert(data_path="scale", frame=int(frame_end))
         star_obj.keyframe_insert(data_path="rotation_euler", frame=int(frame_end))
         return {"object": star_obj.name, "mode": "starburst_mesh", "frames": [frame_start, mid_f, frame_end]}
-
-    return {"error": f"Unknown gleam mode '{mode}'"}
 
 
 surface_add_gleam_effect = kit_add_gleam_effect
@@ -2603,8 +3469,7 @@ def kit_node_graph_build(
 
 # --- rigging_anim.py ---
 """
-Declarative Armature, IK, Bone Constraints, Analytical Envelope/KDTree Weight Binding,
-and Pro Overlapping/Eased Animation Handlers for blender-kit v3.0.
+Skeletons, IK and other bone constraints, skin weights, and movement for chains of bones; bodies: body_motion.py.
 """
 import math
 from typing import Any, Dict, List, Optional
@@ -2617,17 +3482,167 @@ except ImportError:
     Vector = None
 
 
-def _point_to_segment_dist(p, a, b) -> float:
-    ab = b - a
-    len_sq = ab.length_squared
-    if len_sq < 1e-10:
-        return (p - a).length
-    t = max(0.0, min(1.0, (p - a).dot(ab) / len_sq))
-    proj = a + t * ab
-    return (p - proj).length
+# movements of kit_pro_motion; the ones for bodies live in body_motion.py, which puts its functions into _BODY_TOOLS
+_PM_TYPES = ("overlapping_wave", "floating_idle", "attack_anticipation", "walk", "run", "sneak", "idle", "jump", "sit", "wave", "poses", "fly")
+_BODY_TOOLS: Dict[str, Any] = {}
 
 
-def _bind_mesh_envelope_kdtree(mesh_obj, arm_obj, max_influences: int = 4) -> Dict[str, Any]:
+def _attach_to_armature(ob, arm) -> bool:
+    """Parent a skinned mesh to its skeleton, in place. Without it the mesh stays behind and tears when the skeleton
+    object itself moves. An empty that held the mesh keeps holding everything: it becomes the skeleton's parent."""
+    if ob.parent == arm or arm in _all_parents(ob):
+        return False
+    bpy.context.view_layer.update()
+    world = ob.matrix_world.copy()
+    holder = ob.parent
+    if holder is not None and holder.type == "EMPTY" and arm.parent is None and arm not in _all_parents(holder):
+        place = arm.matrix_world.copy()
+        arm.parent = holder
+        arm.matrix_parent_inverse = holder.matrix_world.inverted()
+        arm.matrix_world = place
+        bpy.context.view_layer.update()
+    ob.parent = arm
+    ob.parent_type = "OBJECT"
+    ob.matrix_parent_inverse = arm.matrix_world.inverted()
+    ob.matrix_world = world
+    return True
+
+
+def _all_parents(ob) -> List[Any]:
+    out = []
+    while ob.parent is not None:
+        ob = ob.parent
+        out.append(ob)
+    return out
+
+
+def _loose_parts(mesh) -> List[Any]:
+    """Vertex indices of every separate piece of a mesh."""
+    import numpy as np
+    n = len(mesh.vertices)
+    if not n or n > 300_000:
+        return [np.arange(n)]
+    root = list(range(n))
+
+    def find(a):
+        while root[a] != a:
+            root[a] = root[root[a]]
+            a = root[a]
+        return a
+
+    ends = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+    mesh.edges.foreach_get("vertices", ends)
+    for a, b in ends.reshape(-1, 2).tolist():
+        a, b = find(a), find(b)
+        if a != b:
+            root[a] = b
+    label = np.array([find(i) for i in range(n)])
+    order = np.argsort(label, kind="stable")
+    cuts = np.nonzero(np.diff(label[order]))[0] + 1
+    return np.split(order, cuts)
+
+
+def _bone_distances(points, h, t):
+    """Distance of every point to every bone (head h, tail t)."""
+    import numpy as np
+    out = np.empty((len(points), len(h)))
+    for i in range(len(h)):
+        ab = t[i] - h[i]
+        k = np.clip(((points - h[i]) @ ab) / max(1e-12, float(ab @ ab)), 0.0, 1.0)
+        out[:, i] = np.linalg.norm(points - (h[i] + k[:, None] * ab), axis=1)
+    return out
+
+
+def _rigid_parts(mesh, co, h, t, side, eps: float, size: float, names: List[str]) -> List[Any]:
+    """(vertices, bone) of the pieces that sit on one bone: a robot's forearm, a doll's thigh, a helmet, a button.
+    A closed piece with one bone inside it is solid and follows that bone; with several of a similar length inside it
+    bends (a body, an arm in one piece), unless it has no points in its middle to bend with (a robot's trunk). Pieces beside the bones follow the one most of their surface is next to, judged by points spread
+    over the surface, because a plain cylinder has vertices only at its ends. An open piece (a sleeve, a head with a neck)
+    must sit on its bone almost completely."""
+    import numpy as np
+    parts = _loose_parts(mesh)
+    if len(parts) > 4000:
+        return []
+    faces_at = np.zeros(max(1, len(mesh.edges)), dtype=np.int64)
+    if len(mesh.loops):
+        le = np.empty(len(mesh.loops), dtype=np.int64)
+        mesh.loops.foreach_get("edge_index", le)
+        faces_at = np.bincount(le, minlength=len(mesh.edges))
+    ends = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+    mesh.edges.foreach_get("vertices", ends)
+    on_rim = np.zeros(len(co), dtype=bool)
+    on_rim[ends.reshape(-1, 2)[faces_at[:len(mesh.edges)] == 1].ravel()] = True
+    mesh.calc_loop_triangles()
+    tri = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
+    mesh.loop_triangles.foreach_get("vertices", tri)
+    tri = tri.reshape(-1, 3)
+    if not len(tri):
+        return []
+    part_of = np.empty(len(co), dtype=np.int64)
+    for i, p in enumerate(parts):
+        part_of[p] = i
+    a, b, c = co[tri[:, 0]], co[tri[:, 1]], co[tri[:, 2]]
+    area = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    rng = np.random.default_rng(3)
+    spots, owner = [], []
+    tri_part = part_of[tri[:, 0]]
+    for i in range(len(parts)):
+        mine = np.nonzero(tri_part == i)[0]
+        if not len(mine) or area[mine].sum() <= 0:
+            continue
+        pick = rng.choice(mine, 80, p=area[mine] / area[mine].sum())
+        u, v = rng.random(80), rng.random(80)
+        flip = u + v > 1
+        u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
+        spots.append(a[pick] + u[:, None] * (b[pick] - a[pick]) + v[:, None] * (c[pick] - a[pick]))
+        owner.append(np.full(80, i))
+    P, owner = np.concatenate(spots), np.concatenate(owner)
+    d = _bone_distances(P, h, t)
+    where = np.where(P[:, 0] > eps, 1, np.where(P[:, 0] < -eps, -1, 0))
+    d[np.outer(where, side) == -1] = 1e9
+    near = d.argmin(axis=1)
+    for _ in range(3):
+        mids = np.array([float(np.median(d[near == i, i])) if (near == i).sum() >= 8 else 0.0 for i in range(len(h))])
+        known = mids[mids > 0]
+        thick = np.maximum(np.where(mids > 0, mids, known.min() if len(known) else 0.03 * size), 0.006 * size)
+        near = (d / thick).argmin(axis=1)
+    out = []
+    steps = np.linspace(0.05, 0.95, 10)[:, None, None]
+    along = h[None] + steps * (t - h)[None]  # ten points on every bone
+    for i in np.unique(owner):
+        votes = np.bincount(near[owner == i], minlength=len(h))
+        open_piece = bool(on_rim[parts[i]].any())
+        if not open_piece:
+            lo, hi = co[parts[i]].min(axis=0), co[parts[i]].max(axis=0)
+            pad = 0.04 * float((hi - lo).max())
+            share = ((along > lo - pad) & (along < hi + pad)).all(axis=2).mean(axis=0)
+            within = [k for k in np.nonzero(share >= 0.6)[0]]
+            feet = [k for k in within if "foot" in names[k].lower()]
+            within = [k for k in within if not (feet and "toe" in names[k].lower())]  # a shoe follows the foot
+            c = int(np.argmax(np.abs(np.sum([t[k] - h[k] for k in within], axis=0)) if within else hi - lo))  # along its bones
+            level = (co[parts[i]][:, c] - lo[c]) / max(1e-12, hi[c] - lo[c])
+            can_bend = bool(((level > 0.2) & (level < 0.8)).any())  # points in the middle; a plain box has none and would only shear
+            if within:
+                deep = {k: float(share[k] * np.linalg.norm(t[k] - h[k])) for k in within}
+                best = max(deep, key=deep.get)
+                if deep[best] >= 0.55 * sum(deep.values()):  # the wrist may lie a little inside the forearm piece
+                    out.append((parts[i], int(best)))
+                elif not can_bend:
+                    mid = (lo + hi) / 2
+                    out.append((parts[i], int(min(within, key=lambda k: np.linalg.norm((h[k] + t[k]) / 2 - mid)))))
+                continue
+            if not can_bend:
+                out.append((parts[i], int(votes.argmax())))
+                continue
+        if votes.max() >= (0.85 if open_piece else 0.55) * votes.sum():
+            out.append((parts[i], int(votes.argmax())))
+    return out
+
+
+def _bind_mesh_envelope_kdtree(mesh_obj, arm_obj, max_influences: int = 4, smooth: int = 3) -> Dict[str, Any]:
+    """Skin weights from the distance to the bones: near bones win clearly, the left leg never pulls the right one, and
+    a little smoothing along the surface gives round joints."""
+    import numpy as np
     mesh = mesh_obj.data
     deform_bones = [b for b in arm_obj.data.bones if b.use_deform]
     if not deform_bones:
@@ -2636,34 +3651,72 @@ def _bind_mesh_envelope_kdtree(mesh_obj, arm_obj, max_influences: int = 4) -> Di
     arm_mod = next((m for m in mesh_obj.modifiers if m.type == 'ARMATURE'), None)
     if not arm_mod:
         arm_mod = mesh_obj.modifiers.new(name="KIT_ARMATURE", type='ARMATURE')
+        while mesh_obj.modifiers.find(arm_mod.name) > 0:  # bend the cage first, smooth it afterwards
+            mesh_obj.modifiers.move(mesh_obj.modifiers.find(arm_mod.name), mesh_obj.modifiers.find(arm_mod.name) - 1)
     arm_mod.object = arm_obj
 
-    vg_map = {}
-    for b in deform_bones:
-        vg = mesh_obj.vertex_groups.get(b.name) or mesh_obj.vertex_groups.new(name=b.name)
-        vg_map[b.name] = vg
-
-    mat_mesh_to_arm = arm_obj.matrix_world.inverted() @ mesh_obj.matrix_world
-    segments = [(b.name, b.head_local.copy(), b.tail_local.copy()) for b in deform_bones]
+    count = len(mesh.vertices)
     max_inf = max(1, int(max_influences))
-
-    for v in mesh.vertices:
-        p_arm = mat_mesh_to_arm @ v.co
-        dists = []
-        for bname, head, tail in segments:
-            d = _point_to_segment_dist(p_arm, head, tail)
-            dists.append((d, bname))
-        dists.sort(key=lambda x: x[0])
-        chosen = dists[:max_inf]
-        raw_weights = [(1.0 / (max(d, 0.005) ** 2), bname) for d, bname in chosen]
-        total_w = sum(w for w, _ in raw_weights)
-        if total_w > 1e-8:
-            for w, bname in raw_weights:
-                norm_w = w / total_w
-                if norm_w >= 0.01:
-                    vg_map[bname].add([v.index], float(norm_w), 'REPLACE')
-
-    return {"mesh": mesh_obj.name, "bind_mode": "ENVELOPE_KDTREE", "bones_bound": len(deform_bones), "max_influences": max_inf}
+    out = {"mesh": mesh_obj.name, "bind_mode": "ENVELOPE_KDTREE", "bones_bound": len(deform_bones), "max_influences": max_inf}
+    if not count:
+        return out
+    m = np.array(arm_obj.matrix_world.inverted() @ mesh_obj.matrix_world)
+    co = np.empty(count * 3)
+    mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+    h = np.array([b.head_local[:] for b in deform_bones])
+    t = np.array([b.tail_local[:] for b in deform_bones])
+    size = max(1e-6, float(np.abs(np.concatenate([h, t])).max()))
+    eps = 0.012 * size
+    dist = _bone_distances(co, h, t)
+    side = np.where((h[:, 0] > eps) & (t[:, 0] > eps), 1, np.where((h[:, 0] < -eps) & (t[:, 0] < -eps), -1, 0))
+    vert = np.where(co[:, 0] > eps, 1, np.where(co[:, 0] < -eps, -1, 0))
+    other = np.outer(vert, side) == -1
+    if not other.all(axis=1).any():
+        dist[other] = 1e9
+    # a thick trunk reaches farther than a thin leg: measure every distance in the thickness of the part around the bone
+    thick = np.full(len(deform_bones), 0.0)
+    near = dist.argmin(axis=1)
+    for _ in range(3):
+        mids = [float(np.median(dist[near == i, i])) if (near == i).sum() >= 8 else 0.0 for i in range(len(deform_bones))]
+        known = [v for v in mids if v > 0]
+        thick = np.array([v if v > 0 else (min(known) if known else 0.03 * size) for v in mids])
+        thick = np.maximum(thick, 0.006 * size)
+        near = (dist / thick).argmin(axis=1)
+    w = 1.0 / np.maximum(dist / thick, 0.05) ** 4
+    w /= w.sum(axis=1, keepdims=True)
+    if smooth and len(mesh.edges) and count * len(deform_bones) < 8_000_000:
+        e = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+        mesh.edges.foreach_get("vertices", e)
+        e = e.reshape(-1, 2)
+        deg = np.bincount(e.ravel(), minlength=count).astype(np.float64)
+        deg[deg == 0] = 1.0
+        for _ in range(int(smooth)):
+            s = np.zeros_like(w)
+            np.add.at(s, e[:, 0], w[e[:, 1]])
+            np.add.at(s, e[:, 1], w[e[:, 0]])
+            w = 0.5 * w + 0.5 * s / deg[:, None]
+        w[other] = 0.0
+    if max_inf < w.shape[1]:
+        cut = np.partition(w, -max_inf, axis=1)[:, -max_inf][:, None]
+        w[w < cut] = 0.0
+    w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+    w[w < 0.01] = 0.0
+    w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+    stiff = _rigid_parts(mesh, co, h, t, side, eps, size, [b.name for b in deform_bones])
+    for verts, bone in stiff:
+        w[verts] = 0.0
+        w[verts, bone] = 1.0
+    if stiff:
+        out["stiff_parts"] = {deform_bones[b].name: sum(1 for _, x in stiff if x == b) for b in sorted({b for _, b in stiff})}
+    for i, b in enumerate(deform_bones):
+        vg = mesh_obj.vertex_groups.get(b.name)
+        if vg:
+            mesh_obj.vertex_groups.remove(vg)
+        vg = mesh_obj.vertex_groups.new(name=b.name)
+        for v in np.nonzero(w[:, i])[0]:
+            vg.add([int(v)], float(w[v, i]), 'REPLACE')
+    return out
 
 
 def kit_rig_build_armature(
@@ -2671,11 +3724,33 @@ def kit_rig_build_armature(
     collection_name: Optional[str] = None,
     bones: Optional[List[Dict[str, Any]]] = None,
     constraints: Optional[List[Dict[str, Any]]] = None,
-    bind_meshes: Optional[List[Dict[str, Any]]] = None,
+    bind_meshes: Optional[List[Any]] = None,
+    preset: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Make a skeleton and bind meshes to it. preset humanoid | quadruped measures the meshes of bind_meshes (front to
+    -Y, legs apart) and places the bones by itself; bones given as well replace the measured ones with the same name."""
     bones = bones or []
     constraints = constraints or []
     bind_meshes = bind_meshes or []
+    fitted: Dict[str, Any] = {}
+    names = [b["mesh_name"] if isinstance(b, dict) else str(b) for b in bind_meshes]
+    lost = [n for n in names if n not in bpy.data.objects or bpy.data.objects[n].type != 'MESH']
+    if lost:
+        return {"error": f"meshes to bind not found: {lost}"}
+    if preset:
+        fit = _BODY_TOOLS.get("fit_" + str(preset).lower())
+        if fit is None:
+            return {"error": f"unknown preset '{preset}'", "presets": sorted(k[4:] for k in _BODY_TOOLS if k.startswith("fit_"))}
+        if not names:
+            return {"error": "preset needs bind_meshes: the meshes of the figure, to measure them"}
+        old = bpy.data.objects.get(armature_name)
+        if old is not None and old.type == 'ARMATURE':  # measured anew: the old skeleton goes
+            bpy.data.objects.remove(old, do_unlink=True)
+        fitted = fit([bpy.data.objects[n] for n in names])
+        if "error" in fitted:
+            return fitted
+        own = {b["name"]: b for b in bones}
+        bones = [{**b, **own.pop(b["name"], {})} for b in fitted["bones"]] + list(own.values())
 
     arm_obj = bpy.data.objects.get(armature_name)
     if not arm_obj or arm_obj.type != 'ARMATURE':
@@ -2766,13 +3841,19 @@ def kit_rig_build_armature(
                 bound_results.append(_bind_mesh_envelope_kdtree(mobj, arm_obj, max_influences=max_inf))
         else:
             bound_results.append(_bind_mesh_envelope_kdtree(mobj, arm_obj, max_influences=max_inf))
+        _attach_to_armature(mobj, arm_obj)
 
-    return {
+    out = {
         "armature": arm_obj.name,
         "total_bones": len(arm_data.bones),
         "constraints_added": constraints_added,
         "bound_meshes": bound_results,
     }
+    if fitted:
+        arm_obj["kit_ground"] = float(min(min(b["head"][2], b["tail"][2]) for b in bones if b["name"] == "root"))
+        out.update({"preset": preset, "measured": fitted["measured"], "assumed": fitted["assumed"],
+                    "next": "look(shading='xray') from front and side: are the joints in the middle of the limbs? Move single bones with bones=[...]"})
+    return out
 
 
 def _iter_action_fcurves(act):
@@ -2789,17 +3870,41 @@ def _iter_action_fcurves(act):
 
 def kit_pro_motion(
     armature_name: str,
-    clip_name: str = "idle_loop",
+    clip_name: Optional[str] = None,
     motion_type: str = "overlapping_wave",
     frame_start: int = 1,
-    frame_end: int = 48,
+    frame_end: Optional[int] = None,
     amplitude_deg: float = 12.0,
     phase_step_rad: float = 0.65,
     set_scene_range: bool = False,
+    style: str = "normal",
+    to: Optional[List[float]] = None,
+    start: Optional[List[float]] = None,
+    poses: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    """Movement for a skeleton. Bodies with legs: walk, run, sneak (style; to = walk there), idle, jump, sit, wave, poses
+    (poses=[{"frame": 1}, {"frame": 24, "hand_R": "SM_Cup", "look_at": "SM_Cup", "lean": 15}]). Wing bones: fly. Chains of bones (tail,
+    snake, cape) and floating things: overlapping_wave, floating_idle, attack_anticipation (amplitude, phase step)."""
     arm = bpy.data.objects.get(armature_name)
     if not arm or arm.type != 'ARMATURE':
         return {"error": f"Armature '{armature_name}' not found"}
+    motion_type = str(motion_type or "overlapping_wave").strip().lower()
+    if motion_type not in _PM_TYPES:  # an unknown word once became a snake wave through every bone of a person
+        return {"error": f"unknown motion_type '{motion_type}'", "motion_types": list(_PM_TYPES)}
+    clip_name = clip_name or {"overlapping_wave": "idle_loop", "floating_idle": "idle_loop", "attack_anticipation": "Attack"}.get(
+        motion_type, motion_type.title() + ("_loop" if motion_type in ("walk", "run", "sneak", "idle", "fly") and to is None else ""))
+    if motion_type in _PM_TYPES[3:]:
+        run = _BODY_TOOLS.get("motion")
+        if run is None:
+            return {"error": "the body module is not loaded"}
+        name = clip_name if clip_name.startswith("AN_") else f"AN_{arm.name}_{clip_name}"
+        if motion_type == "fly":
+            run = lambda a, _m, nm, f0, f1, style="normal", **_k: _BODY_TOOLS["fly"](a, nm, f0, f1, style)
+        out = run(arm, motion_type, name, int(frame_start), frame_end, style=str(style or "normal").lower(), to=to, start=start, poses=poses)
+        if "frames" in out and set_scene_range:
+            bpy.context.scene.frame_start, bpy.context.scene.frame_end = out["frames"]
+        return out
+    frame_end = 48 if frame_end is None else frame_end
 
     if set_scene_range:
         bpy.context.scene.frame_start = int(frame_start)
@@ -2857,7 +3962,7 @@ def kit_pro_motion(
 
     loop_closed = all(abs(fc.evaluate(frame_start) - fc.evaluate(frame_end)) <= 1e-3 for fc in fcurves) if fcurves else False
 
-    return {
+    out = {
         "armature": arm.name,
         "action": act.name,
         "motion_type": motion_type,
@@ -2866,13 +3971,16 @@ def kit_pro_motion(
         "frames": [frame_start, frame_end],
         "loop_closed": loop_closed,
     }
+    if sum(1 for b in arm.data.bones if any(w in b.name.lower() for w in ("thigh", "upleg", "upperleg"))) >= 2:
+        out["warning"] = "this skeleton has legs and the wave goes through every bone: for a body use walk, run, idle, jump, sit, wave or poses"
+    return out
 
 
 anim_pro_motion = kit_pro_motion
 
 # --- audits.py ---
 """
-Context-Free Isolated Audit Engine for blender-kit v3.0.
+Context-Free Isolated Audit Engine for blender-kit v4.4.
 Evaluates mesh, dual-target topology (game_realtime vs film_cinematic), UV bleed,
 visual match, rig weights, and animation loop closure on explicit object lists
 without reading or mutating bpy.context.selected_objects or active_object.
@@ -2890,6 +3998,13 @@ except ImportError:
     bpy = None
     bmesh = None
     Vector = None
+
+
+# audits that live in later modules add themselves here ("scene" in film_scene.py)
+_EXTRA_AUDITS: Dict[str, Any] = {}
+_AUDIT_TYPES = ("all", "mesh", "topology", "uv", "visual_match", "rig", "anim", "naming")
+# scenery, helpers and effects have their own prefixes (config.md Naming)
+_AUDIT_NAME_PREFIXES = ("SM_", "SK_", ".kit_cage_", "GRD_", "ENV_", "SCT_", "SEA_", "SKY_", "HAIR_", "FX_", "FOG_", "REF_", "CUT_", "_KIT_", "_kit_")
 
 
 def _iter_action_fcurves_audit(act):
@@ -2934,16 +4049,17 @@ def _audit_mesh_isolated(objs: List[Any], budget: int = 0) -> Dict[str, Any]:
         total_tris += tris
         bm.free()
 
-        scale_ok = all(abs(s - 1.0) < 1e-4 for s in o.scale)
-        rot_ok = all(abs(r) < 1e-4 for r in o.rotation_euler)
-        obj_pass = (ngons == 0 and non_manifold == 0 and loose_verts == 0 and scale_ok and rot_ok)
+        scale_ok = all(abs(s - 1.0) < 1e-4 for s in o.scale) or "scale" in _keyed_paths(o)
+        rot_ok = all(abs(r) < 1e-4 for r in o.rotation_euler)  # told, not judged: a turned chair is a good chair
+        obj_pass = (ngons == 0 and non_manifold == 0 and loose_verts == 0 and scale_ok)
         rows.append({
             "object": o.name,
             "tris": tris,
             "ngons": ngons,
             "non_manifold": non_manifold,
             "loose_verts": loose_verts,
-            "transforms_applied": scale_ok and rot_ok,
+            "scale_applied": scale_ok,
+            "rotation_applied": rot_ok,
             "pass": obj_pass,
         })
 
@@ -2956,6 +4072,19 @@ def _audit_mesh_isolated(objs: List[Any], budget: int = 0) -> Dict[str, Any]:
         "objects": rows,
         "pass": all(r["pass"] for r in rows) and budget_ok,
     }
+
+
+def _stiff_verts(bm) -> set:
+    """Points whose whole surroundings hang on one single bone: armour, robot parts. Nothing bends there."""
+    lay = bm.verts.layers.deform.active
+    if lay is None:
+        return set()
+    owner = {}
+    for v in bm.verts:
+        w = {g: x for g, x in v[lay].items() if x > 0.0}
+        top = max(w, key=w.get) if w else None
+        owner[v.index] = top if top is not None and w[top] > 0.98 * sum(w.values()) else None
+    return {v.index for v in bm.verts if owner[v.index] is not None and all(owner[q.index] == owner[v.index] for f in v.link_faces for q in f.verts)}
 
 
 def _audit_topology_isolated(
@@ -2992,9 +4121,13 @@ def _audit_topology_isolated(
         if arm is not None and arm.type == "ARMATURE":
             m_to_obj = o.matrix_world.inverted() @ arm.matrix_world
             jpts = [m_to_obj @ b.head_local for b in arm.data.bones if b.parent]
+            joint_zone = 0.045 * max(max(c[i] for c in o.bound_box) - min(c[i] for c in o.bound_box) for i in range(3))  # 8 cm on a person
+            stiff = _stiff_verts(bm)
             for v in bm.verts:
-                if not v.is_boundary and len(v.link_edges) != 4:
-                    if any((v.co - jp).length <= 0.08 for jp in jpts):
+                if target_mode != "film_cinematic" and any(len(f.verts) == 3 for f in v.link_faces):
+                    continue                                    # the quad rule says nothing about a mesh of triangles: its rings count
+                if not v.is_boundary and len(v.link_edges) != 4 and v.index not in stiff:
+                    if any((v.co - jp).length <= joint_zone for jp in jpts):
                         joint_poles += 1
 
         bm.free()
@@ -3035,14 +4168,15 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
         aspect_xz = round(dx / max(dz, 1e-5), 3)
         aspect_yz = round(dy / max(dz, 1e-5), 3)
 
-        bleed_faces = 0
+        bleed_faces = painted = 0
         uv_layer = mesh.uv_layers.active
         slot_images: Dict[int, Any] = {}
         for slot_idx, mat in enumerate(mesh.materials):
             if mat and mat.use_nodes and mat.node_tree:
                 for n in mat.node_tree.nodes:
                     if n.type == "TEX_IMAGE" and n.image and n.image.size[0] > 0 and n.image.size[1] > 0:
-                        slot_images[slot_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:])
+                        small = max(n.image.size) <= 256
+                        slot_images[slot_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:] if small else None)
                         break
 
         if uv_layer and slot_images:
@@ -3052,6 +4186,9 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
                 if not img_entry:
                     continue
                 W, H, px = img_entry
+                if px is None:                                  # a drawing or a photo runs over the faces: its colours may differ
+                    painted += 1
+                    continue
                 cols = []
                 for li in poly.loop_indices:
                     uv = uv_data[li].uv
@@ -3078,6 +4215,7 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
             "aspect_yz": aspect_yz,
             "bleed_faces": bleed_faces,
             "bleed_ratio": bleed_ratio,
+            "painted_faces": painted,
             "has_custom_normals": mesh.has_custom_normals,
             "pass": (bleed_ratio <= 0.05) and aspect_ok,
         })
@@ -3088,7 +4226,7 @@ def _audit_visual_match_isolated(objs: List[Any], ref_aspect_xz: float = 0.0) ->
 def _audit_uv_isolated(
     objs: List[Any],
     texture_px: int = 1024,
-    target_density: float = 256.0,
+    target_density: float = 0.0,
     tolerance: float = 0.20,
 ) -> Dict[str, Any]:
     rows = []
@@ -3139,7 +4277,7 @@ def _audit_uv_isolated(
             "uv_area_sum": round(uv_area, 4),
             "world_area_m2": round(world_area, 4),
             "texel_density_px_per_m": round(density, 1),
-            "target_density_px_per_m": target_density,
+            "target_density_px_per_m": target_density or None,
             "out_of_bounds_uvs": out_of_bounds,
             "failed": failed,
             "pass": density_ok and bounds_ok,
@@ -3165,7 +4303,10 @@ def _audit_anim_isolated(loop_suffix: str = "_loop", root_bone: Optional[str] = 
             bad = []
             for fc in fcurves:
                 d = abs(fc.evaluate(f0) - fc.evaluate(f1))
-                if d > 1e-3:
+                if "rotation_euler" in fc.data_path:  # whole turns of a wheel end where they began
+                    d = abs((d + math.pi) % (2 * math.pi) - math.pi)
+                values = [k.co.y for k in fc.keyframe_points] or [0.0]
+                if d > 0.005 * (max(values) - min(values)) + 1e-5:  # half a percent of the movement cannot be seen
                     bad.append({"channel": f"{fc.data_path}[{fc.array_index}]", "diff": round(d, 4)})
             row["loop_open_channels"] = bad[:20]
             row["loop_closed"] = (len(fcurves) > 0) and (not bad)
@@ -3184,7 +4325,7 @@ def _audit_anim_isolated(loop_suffix: str = "_loop", root_bone: Optional[str] = 
 def _audit_naming_isolated(objs: List[Any]) -> Dict[str, Any]:
     bad = []
     for o in objs:
-        if o.type == "MESH" and not o.name.startswith(("SM_", "SK_", ".kit_cage_")):
+        if o.type == "MESH" and not o.name.startswith(_AUDIT_NAME_PREFIXES):
             bad.append({"kind": "object", "name": o.name, "expected_prefix": ["SM_", "SK_"]})
         for slot in getattr(o, "material_slots", []):
             if slot.material and not slot.material.name.startswith("MAT_"):
@@ -3233,11 +4374,21 @@ def kit_audit_run_isolated(
     ref_aspect_xz: float = 0.0,
     asset_name: str = "Scene",
     texture_px: int = 1024,
-    target_density: float = 256.0,
+    target_density: float = 0.0,
 ) -> Dict[str, Any]:
     objs = _resolve_target_meshes(target_objects)
-    atype = audit_type.lower()
+    atype = str(audit_type or "all").lower()
+    if atype not in _AUDIT_TYPES and atype not in _EXTRA_AUDITS:
+        # an unknown name once ran no check at all and still reported a pass
+        return {"error": f"unknown audit_type '{audit_type}'", "audit_types": list(_AUDIT_TYPES) + sorted(_EXTRA_AUDITS), "pass": False}
+    if target_mode not in TARGET_MODES:
+        return {**unknown_word("target_mode", target_mode, TARGET_MODES), "pass": False}
+    missing = [n for n in (target_objects or []) if n not in bpy.data.objects]
+    if missing:
+        return {"error": f"target_objects not found: {missing}", "pass": False}
     results: Dict[str, Any] = {}
+    if atype in _EXTRA_AUDITS:
+        results[atype] = _EXTRA_AUDITS[atype](target_objects)
 
     if atype in ("mesh", "all"):
         results["mesh"] = _audit_mesh_isolated(objs, budget=budget)
@@ -3284,14 +4435,14 @@ def kit_audit_run_isolated(
 # --- vision_inspect.py ---
 """
 Standalone Scene Introspection, Multi-Angle & Frame-Strip Vision (`kit_look`),
-and Lease-Gated Code Execution for blender-kit v4.3.
+and Lease-Gated Code Execution for blender-kit v4.4.
 Works across Blender 4.x and 5.x in both GUI and --background headless sessions.
 """
 import contextlib
 import io
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import bpy
@@ -3316,7 +4467,7 @@ def _eval_tri_count(obj) -> int:
 
 def kit_get_scene_info() -> Dict[str, Any]:
     sc = bpy.context.scene
-    engines = [i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
+    engines = _engine_ids()
     objs_out = []
     for o in bpy.data.objects:
         row: Dict[str, Any] = {
@@ -3407,19 +4558,170 @@ def _compute_bounds(targets: List[Any]):
         return Vector((0.0, 0.0, 0.5)), 1.0
     xs, ys, zs = [p.x for p in pts], [p.y for p in pts], [p.z for p in pts]
     center = Vector((0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)), 0.5 * (min(zs) + max(zs))))
-    radius = max(0.25, max((p - center).length for p in pts))
+    radius = max(1e-4, max((p - center).length for p in pts))  # a ring fills the picture like a house does
     return center, radius
 
 
+def _engine_ids() -> List[str]:
+    """Render engines in this Blender. The enum on RenderSettings lists only EEVEE: Workbench is built in without
+    being listed, and Cycles and add-on engines are Python classes registered at run time."""
+    out = [i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items]
+    out += [c.bl_idname for c in bpy.types.RenderEngine.__subclasses__() if getattr(c, "bl_idname", None)]
+    out.append("BLENDER_WORKBENCH")
+    return list(dict.fromkeys(out))
+
+
+def _can_denoise() -> bool:
+    """Some builds (Linux distributions) come without the denoiser and stop with an error when it is on."""
+    return bool(getattr(bpy.app.build_options, "openimagedenoise", True))
+
+
+def _needs_eevee() -> bool:
+    """Toon, cel and halftone materials use Shader to RGB, which Cycles renders black."""
+    return any(n.bl_idname == "ShaderNodeShaderToRGB" for m in bpy.data.materials if m.users and m.node_tree
+               for n in m.node_tree.nodes)
+
+
 def _pick_render_engine(shading: str) -> str:
-    available = {i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items}
-    if bpy.app.background or shading == "rendered":
-        if "CYCLES" in available:
-            return "CYCLES"
-    for cand in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_WORKBENCH", "CYCLES"):
-        if cand in available:
-            return cand
-    return next(iter(available), "CYCLES")
+    have = _engine_ids()
+    eevee = next((e for e in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT") if e in have), None)
+    if shading in ("solid", "wireframe", "xray") and "BLENDER_WORKBENCH" in have:
+        return "BLENDER_WORKBENCH"
+    if shading == "rendered":  # what the final render will use
+        now = bpy.context.scene.render.engine
+        return now if now != "BLENDER_WORKBENCH" else (eevee or now)
+    # no window: Cycles needs no graphics card, EEVEE may take minutes or fail there
+    if bpy.app.background and "CYCLES" in have and not _needs_eevee():
+        return "CYCLES"
+    return eevee or have[0]
+
+
+_LOOK_VIEWS = {
+    "front": (0.0, -1.0, 0.15), "back": (0.0, 1.0, 0.15), "right": (1.0, 0.0, 0.15), "left": (-1.0, 0.0, 0.15),
+    "top": (0.0, -0.1, 1.0), "bottom": (0.0, -0.1, -1.0), "three_quarter": (0.75, -0.85, 0.45),
+    "back_three_quarter": (-0.75, 0.85, 0.45),
+}
+_LOOK_SHADING = ("material", "rendered", "solid", "wireframe", "xray")
+_LOOK_NOT_SUBJECT = ("FOG_", "SKY_", "ENV_", "GRD_", "SEA_", "SCT_", "REF_", "CUT_", "FX_")  # set, helpers and weather
+
+
+def _only_air(ob) -> bool:
+    """Fog and smoke are a volume in a box: the quick engine would draw the box."""
+    outs = [next((n for n in s.material.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+            for s in getattr(ob, "material_slots", []) if s.material and s.material.node_tree]
+    return bool(outs) and all(o and o.inputs["Volume"].is_linked and not o.inputs["Surface"].is_linked for o in outs)
+
+
+def _look_wires(objs, radius: float, made: List[Any]) -> Optional[str]:
+    """Temporary dark wires on top of every mesh, SubD switched off, so the edge flow of the cage shows."""
+    note = None
+    for o in objs:
+        if o.type != "MESH":
+            continue
+        if len(o.data.edges) > 120000:
+            note = "meshes over 120,000 edges are drawn without wires"
+            continue
+        c = o.copy()
+        c.data = o.data.copy()
+        c.name = f"_KIT_WIRE_{o.name}"
+        bpy.context.scene.collection.objects.link(c)
+        c.matrix_world = o.matrix_world.copy()
+        for m in c.modifiers:
+            if m.type in ("SUBSURF", "MULTIRES"):
+                m.show_render = m.show_viewport = False
+                note = "SubD is off in this picture: it shows the cage"
+        n = max(1, len(o.data.edges))
+        co = [v.co for v in o.data.vertices]
+        step = max(1, n // 200)
+        mean = sum((co[e.vertices[0]] - co[e.vertices[1]]).length for e in list(o.data.edges)[::step]) / len(range(0, n, step))
+        s = max(1e-9, max(abs(v) for v in o.matrix_world.to_scale()))
+        w = c.modifiers.new("_KIT_WIRE", "WIREFRAME")
+        w.thickness = max(1e-6, min(0.010 * radius / s, 0.16 * mean))
+        w.use_replace, w.use_even_offset, w.offset = True, False, 0.0
+        c.color = (0.02, 0.03, 0.05, 1.0)
+        made.append(c)
+    return note
+
+
+def _look_bones(made: List[Any]) -> int:
+    """Temporary sticks for every deform bone: a render never shows bones, and an x-ray view needs them."""
+    import bmesh
+    n = 0
+    for arm in [o for o in bpy.context.scene.objects if o.type == "ARMATURE" and o.visible_get()]:
+        me = bpy.data.meshes.new("_KIT_BONES")
+        bm = bmesh.new()
+        for pb in arm.pose.bones:
+            h, t = pb.head, pb.tail
+            v = t - h
+            if v.length < 1e-6:
+                continue
+            r = v.length * 0.07
+            q = v.to_track_quat("Z", "Y")
+            ring = [bm.verts.new(h + q @ Vector((r * math.cos(a), r * math.sin(a), v.length * 0.12))) for a in (0, math.pi / 2, math.pi, 1.5 * math.pi)]
+            a, b = bm.verts.new(h), bm.verts.new(t)
+            for i in range(4):
+                bm.faces.new((ring[i], ring[(i + 1) % 4], b))
+                bm.faces.new((ring[(i + 1) % 4], ring[i], a))
+            n += 1
+        bm.to_mesh(me)
+        bm.free()
+        ob = bpy.data.objects.new("_KIT_BONES", me)
+        ob.color = (1.0, 0.45, 0.05, 1.0)
+        bpy.context.scene.collection.objects.link(ob)
+        ob.matrix_world = arm.matrix_world.copy()
+        made.append(ob)
+    return n
+
+
+def _look_stats(path: str) -> Tuple[Optional[Any], Dict[str, Any]]:
+    """Pixels (row 0 = top) and how bright the picture is, so a black or blown-out shot is caught without eyes."""
+    try:
+        import numpy as np
+        img = bpy.data.images.load(path, check_existing=False)
+        w, h = img.size
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        bpy.data.images.remove(img)
+    except Exception:
+        return None, {}
+    px = px.reshape(h, w, 4)[::-1]
+    lum = px[..., 0] * 0.2126 + px[..., 1] * 0.7152 + px[..., 2] * 0.0722
+    st: Dict[str, Any] = {"mean": round(float(lum.mean()), 3), "dark_pct": round(100.0 * float((lum < 0.02).mean()), 1),
+                          "clipped_pct": round(100.0 * float((lum > 0.985).mean()), 1)}
+    if st["mean"] < 0.02:
+        st["warning"] = "almost black: no light reaches this view, or something covers the camera"
+    elif st["mean"] > 0.97:
+        st["warning"] = "almost white: lower the light or the exposure"
+    elif float(lum.std()) < 0.004:
+        st["warning"] = "one flat colour: the camera may look at nothing or stand inside an object"
+    return px, st
+
+
+def _look_sheet(tiles: List[Any], path: Path) -> Optional[str]:
+    """All pictures side by side in one file, so one glance is enough."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    tiles = [t for t in tiles if t is not None]
+    if len(tiles) < 2:
+        return None
+    cols = min(len(tiles), 4)
+    rows = (len(tiles) + cols - 1) // cols
+    h, w = max(t.shape[0] for t in tiles), max(t.shape[1] for t in tiles)
+    gap = 6
+    sheet = np.ones((rows * (h + gap) - gap, cols * (w + gap) - gap, 4), dtype=np.float32)
+    for i, t in enumerate(tiles):
+        y, x = (i // cols) * (h + gap), (i % cols) * (w + gap)
+        sheet[y: y + t.shape[0], x: x + t.shape[1]] = t
+    img = bpy.data.images.new("_KIT_SHEET", width=sheet.shape[1], height=sheet.shape[0], alpha=True)
+    try:
+        img.pixels.foreach_set(np.ascontiguousarray(sheet[::-1]).ravel())
+        img.filepath_raw, img.file_format = str(path), "PNG"
+        img.save()
+    finally:
+        bpy.data.images.remove(img)
+    return str(path)
 
 
 def kit_look(
@@ -3430,122 +4732,248 @@ def kit_look(
     frame_count: int = 4,
     resolution: int = 384,
     asset_name: str = "Scene",
+    camera: Optional[str] = None,
+    frames: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
-    if target:
-        objs = [bpy.data.objects[n] for n in target if n in bpy.data.objects]
-    else:
-        objs = [o for o in bpy.context.scene.objects if o.type in ("MESH", "ARMATURE") and o.visible_get()]
+    """Pictures for checking the work.
 
-    center, radius = _compute_bounds(objs)
-    dist = radius * 2.8
-
-    view_dirs = {
-        "front": Vector((0.0, -1.0, 0.15)),
-        "back": Vector((0.0, 1.0, 0.15)),
-        "right": Vector((1.0, 0.0, 0.15)),
-        "left": Vector((-1.0, 0.0, 0.15)),
-        "top": Vector((0.0, -0.1, 1.0)),
-        "three_quarter": Vector((0.75, -0.85, 0.45)),
-    }
-
+    mode "angles": views around the target, or through cameras (views may hold camera names, and "camera" for the
+    active one). "frames": one view over time (camera= to look through a shot). "shots": a storyboard, frame_count
+    pictures of every shot camera on the timeline. shading: material (quick, lit), rendered (the scene's own
+    engine), solid, wireframe (edge flow), xray (bones show through)."""
+    mode = str(mode or "angles").lower()
+    shading = str(shading or "material").lower()
+    if mode not in ("angles", "frames", "shots"):
+        return {"error": f"mode must be angles, frames or shots, not '{mode}'"}
+    if shading not in _LOOK_SHADING:
+        return {"error": f"shading must be one of {list(_LOOK_SHADING)}, not '{shading}'"}
     sc = bpy.context.scene
+    missing = [n for n in (target or []) if n not in bpy.data.objects]
+    if missing:
+        return {"error": f"target objects not found: {missing}"}
+
+    def camera_named(n: str):
+        if n.lower() == "camera":
+            return sc.camera
+        ob = bpy.data.objects.get(n)
+        return ob if ob is not None and ob.type == "CAMERA" else None
+
+    # work out every picture first, so a wrong name fails before anything renders
+    jobs: List[Dict[str, Any]] = []
+    if mode == "shots":
+        marks = sorted((m.frame, m.camera) for m in sc.timeline_markers if m.camera is not None) if any(
+            m.camera for m in sc.timeline_markers) else []
+        if not marks:
+            return {"error": "no shots: make them with camera_shot, which puts a camera marker on the timeline"}
+        for i, (f0, cam) in enumerate(marks):
+            f1 = (marks[i + 1][0] - 1) if i + 1 < len(marks) else max(f0, sc.frame_end)
+            n = 1 if frame_count == 4 else max(1, int(frame_count))
+            for k in range(n):
+                f = (f0 + f1) // 2 if n == 1 else round(f0 + (f1 - f0) * k / (n - 1))
+                jobs.append({"cam": cam, "frame": int(f), "label": f"{cam.name}_f{int(f):04d}"})
+    elif mode == "frames":
+        cam = camera_named(camera) if camera else None
+        if camera and cam is None:
+            return {"error": f"camera '{camera}' not found"}
+        f0, f1 = sc.frame_start, max(sc.frame_start + 1, sc.frame_end)
+        cnt = max(2, int(frame_count))
+        for f in (frames or [int(round(f0 + (f1 - f0) * i / (cnt - 1))) for i in range(cnt)]):
+            jobs.append({"cam": cam, "active": str(camera or "").lower() == "camera", "dir": _LOOK_VIEWS["three_quarter"],
+                         "frame": int(f), "label": f"f{int(f):04d}"})
+    else:
+        for v in ([camera] if camera and not views else views or ["front", "three_quarter"]):
+            if str(v).lower() in _LOOK_VIEWS:
+                jobs.append({"cam": None, "dir": _LOOK_VIEWS[str(v).lower()], "label": str(v).lower()})
+                continue
+            cam = camera_named(str(v))
+            if cam is None:
+                cams = [o.name for o in sc.objects if o.type == "CAMERA"]
+                return {"error": f"unknown view '{v}'", "views": list(_LOOK_VIEWS) + ["camera"], "cameras": cams}
+            jobs.append({"cam": cam, "label": cam.name})
+
+    if target:
+        objs = [bpy.data.objects[n] for n in target]
+    else:
+        solid = [o for o in sc.objects if o.type in ("MESH", "ARMATURE", "CURVE", "CURVES", "FONT") and o.visible_get()]
+        objs = [o for o in solid if not o.name.startswith(_LOOK_NOT_SUBJECT)] or solid
+    center, radius = _compute_bounds(objs)
+    if mode == "frames" and any(j["cam"] is None and not j["active"] for j in jobs):  # keep the whole way in the picture
+        now, balls = sc.frame_current, []
+        for j in jobs:
+            sc.frame_set(j["frame"])
+            balls.append(_compute_bounds(objs))
+        sc.frame_set(now)
+        lo = Vector([min(c[i] - s for c, s in balls) for i in range(3)])
+        hi = Vector([max(c[i] + s for c, s in balls) for i in range(3)])
+        center = (lo + hi) / 2
+        radius = max((c - center).length + s for c, s in balls)
+    dist = radius * 2.8
     screens_dir = Path(resolve_session_dir(asset_name)) / "screens"
     screens_dir.mkdir(parents=True, exist_ok=True)
 
-    prev_cam = sc.camera
-    prev_engine = sc.render.engine
-    prev_rx = sc.render.resolution_x
-    prev_ry = sc.render.resolution_y
-    prev_pct = sc.render.resolution_percentage
-    prev_fp = sc.render.filepath
-    prev_fmt = sc.render.image_settings.file_format
-    prev_frame = sc.frame_current
-    prev_samples = getattr(sc.cycles, "samples", 32) if hasattr(sc, "cycles") else 32
-    prev_device = getattr(sc.cycles, "device", "CPU") if hasattr(sc, "cycles") else "CPU"
+    r = sc.render
+    keep = {k: getattr(r, k) for k in ("engine", "resolution_x", "resolution_y", "resolution_percentage", "filepath", "film_transparent")}
+    img_set = r.image_settings
+    keep_media = getattr(img_set, "media_type", None)
+    keep_fmt = img_set.file_format
+    prev_cam, prev_frame = sc.camera, sc.frame_current
+    marks_on = [(m, m.camera) for m in sc.timeline_markers if m.camera is not None]
+    cyc = getattr(sc, "cycles", None)
+    keep_cyc = {k: getattr(cyc, k) for k in ("samples", "device", "use_denoising") if cyc is not None and hasattr(cyc, k)}
+    shade = sc.display.shading
+    keep_shade = {k: getattr(shade, k) for k in ("type", "light", "color_type", "show_xray", "xray_alpha", "show_cavity") if hasattr(shade, k)}
+    ev = getattr(sc, "eevee", None)
+    keep_ev = {k: getattr(ev, k) for k in ("taa_render_samples",) if ev is not None and hasattr(ev, k)}
+    aspect = max(1, r.resolution_x) / max(1, r.resolution_y)
+    side = max(128, int(resolution))
 
     cam_data = bpy.data.cameras.new("_KIT_LOOK_CAM")
     cam_data.lens = 50.0
+    cam_data.clip_start, cam_data.clip_end = max(1e-4, dist * 0.005), dist * 20.0 + 100.0
     cam_obj = bpy.data.objects.new("_KIT_LOOK_CAM", cam_data)
     sc.collection.objects.link(cam_obj)
-
-    tmp_light = None
-    has_light = any(o.type == "LIGHT" for o in sc.objects)
-    if not has_light:
-        ldata = bpy.data.lights.new("_KIT_LOOK_SUN", type="SUN")
-        ldata.energy = 2.5
-        tmp_light = bpy.data.objects.new("_KIT_LOOK_SUN", ldata)
-        tmp_light.location = center + Vector((dist, -dist, dist * 1.4))
-        tmp_light.rotation_euler = (center - tmp_light.location).to_track_quat("-Z", "Y").to_euler()
-        sc.collection.objects.link(tmp_light)
-
+    temps: List[Any] = []
+    notes: List[str] = []
+    hidden: List[Any] = []
+    recolored: List[Any] = []
     captured: List[Dict[str, Any]] = []
+    tiles: List[Any] = []
+    engine_use = _pick_render_engine(shading)
+    workbench = engine_use == "BLENDER_WORKBENCH"
     try:
-        sc.camera = cam_obj
-        engine_use = _pick_render_engine(shading)
-        try:
-            sc.render.engine = engine_use
-        except Exception:
-            if "CYCLES" in {i.identifier for i in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items}:
-                sc.render.engine = "CYCLES"
-        if sc.render.engine == "CYCLES" and hasattr(sc, "cycles"):
-            sc.cycles.device = "CPU"
-            sc.cycles.samples = 4 if shading != "rendered" else 16
-        sc.render.resolution_x = max(128, int(resolution))
-        sc.render.resolution_y = max(128, int(resolution))
-        sc.render.resolution_percentage = 100
-        sc.render.image_settings.file_format = "PNG"
-
-        def _aim_and_render(direction: Vector, label: str):
-            d = direction.normalized()
-            cam_obj.location = center + d * dist
-            cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat("-Z", "Y").to_euler()
-            out_path = screens_dir / f"look_{mode}_{label}.png"
-            sc.render.filepath = str(out_path)
-            bpy.ops.render.render(write_still=True)
-            captured.append({
-                "label": label,
-                "path": str(out_path),
-                "bytes": out_path.stat().st_size if out_path.exists() else 0,
-            })
-
-        if mode == "frames":
-            f0, f1 = sc.frame_start, max(sc.frame_start + 1, sc.frame_end)
-            cnt = max(2, int(frame_count))
-            for i in range(cnt):
-                f = int(round(f0 + (f1 - f0) * i / (cnt - 1)))
-                sc.frame_set(f)
-                _aim_and_render(view_dirs["three_quarter"], f"f{f:04d}")
-        else:
-            req_views = views or ["front", "three_quarter"]
-            for vname in req_views:
-                vec = view_dirs.get(vname.lower(), view_dirs["three_quarter"])
-                _aim_and_render(vec, vname.lower())
+        if not workbench and not any(o.type == "LIGHT" and o.visible_get() for o in sc.objects):
+            ld = bpy.data.lights.new("_KIT_LOOK_SUN", type="SUN")
+            ld.energy = 2.5
+            sun = bpy.data.objects.new("_KIT_LOOK_SUN", ld)
+            at = center + Vector((dist, -dist, dist * 1.4))
+            sun.location, sun.rotation_euler = at, (center - at).to_track_quat("-Z", "Y").to_euler()
+            sc.collection.objects.link(sun)
+            temps.append(sun)
+            notes.append("the scene has no light: a temporary sun lit this picture")
+        r.engine = engine_use
+        if engine_use == "CYCLES" and cyc is not None:
+            if shading != "rendered" or bpy.app.background:
+                cyc.device = "CPU"
+            cyc.samples = min(cyc.samples, 48) if shading == "rendered" else 8
+            cyc.use_denoising = _can_denoise()
+        elif shading == "rendered" and "taa_render_samples" in keep_ev:
+            ev.taa_render_samples = min(ev.taa_render_samples, 32)
+        elif "taa_render_samples" in keep_ev:
+            ev.taa_render_samples = 16
+        if workbench:
+            shade.light = "STUDIO"
+            meshes = [o for o in objs if o.type == "MESH"]
+            if shading == "wireframe":
+                shade.color_type = "OBJECT"
+                for o in meshes:
+                    recolored.append((o, tuple(o.color)))
+                    o.color = (0.72, 0.74, 0.77, 1.0)
+                    for m in o.modifiers:
+                        if m.type in ("SUBSURF", "MULTIRES") and m.show_render:
+                            m.show_render = False
+                            hidden.append(m)
+                n = _look_wires(meshes, radius, temps)
+                if n:
+                    notes.append(n)
+            elif shading == "xray":
+                shade.color_type = "OBJECT"
+                shade.show_xray, shade.xray_alpha = True, 0.35
+                for o in meshes:
+                    recolored.append((o, tuple(o.color)))
+                    o.color = (0.55, 0.62, 0.72, 1.0)
+                if not _look_bones(temps):
+                    notes.append("no armature in the scene: only the mesh is see-through")
+            else:
+                shade.color_type = "SINGLE"
+                shade.show_cavity = True
+        r.resolution_percentage = 100
+        if keep_media is not None:
+            img_set.media_type = "IMAGE"
+        img_set.file_format = "PNG"
+        if shading != "rendered":  # fog hides what a checking picture is for
+            for o in sc.objects:
+                if (o.name.startswith("FOG_") or workbench and _only_air(o)) and not o.hide_render:
+                    o.hide_render = True
+                    hidden.append(o)
+        for job in jobs:  # "the active camera" is the one of the shot at that frame
+            if job.get("active"):
+                before = [c for m, c in sorted(marks_on, key=lambda x: x[0].frame) if m.frame <= job["frame"]]
+                job["cam"] = before[-1] if before else prev_cam
+        for m, _ in marks_on:  # a camera marker would switch this picture back to the shot
+            m.camera = None
+        for job in jobs:
+            if "frame" in job:
+                sc.frame_set(job["frame"])
+                if shading == "xray" and temps:  # bones move, so draw them again
+                    for t in [t for t in temps if t.name.startswith("_KIT_BONES")]:
+                        temps.remove(t)
+                        me = t.data
+                        bpy.data.objects.remove(t, do_unlink=True)
+                        bpy.data.meshes.remove(me)
+                    _look_bones(temps)
+            cam = job["cam"]
+            if cam is not None:
+                sc.camera = cam
+                r.resolution_x, r.resolution_y = (side, max(16, round(side / aspect))) if aspect >= 1 else (max(16, round(side * aspect)), side)
+            else:
+                d = Vector(job["dir"]).normalized()
+                cam_obj.location = center + d * dist
+                cam_obj.rotation_euler = (center - cam_obj.location).to_track_quat("-Z", "Y").to_euler()
+                sc.camera = cam_obj
+                r.resolution_x = r.resolution_y = side
+            path = screens_dir / f"look_{mode}_{shading}_{job['label']}.png"
+            r.filepath = str(path)
+            try:
+                bpy.ops.render.render(write_still=True)
+            except RuntimeError as exc:
+                if cyc is None or "enois" not in str(exc):
+                    raise
+                cyc.use_denoising = False
+                bpy.ops.render.render(write_still=True)
+            px, st = _look_stats(str(path)) if path.exists() else (None, {"warning": "no file was written"})
+            tiles.append(px)
+            row = {"label": job["label"], "path": str(path), "bytes": path.stat().st_size if path.exists() else 0, "brightness": st}
+            if "frame" in job:
+                row["frame"] = job["frame"]
+            captured.append(row)
+        sheet = _look_sheet(tiles, screens_dir / f"look_{mode}_{shading}_sheet.png")
     finally:
-        sc.camera = prev_cam
-        sc.render.engine = prev_engine
-        sc.render.resolution_x = prev_rx
-        sc.render.resolution_y = prev_ry
-        sc.render.resolution_percentage = prev_pct
-        sc.render.filepath = prev_fp
-        sc.render.image_settings.file_format = prev_fmt
-        sc.frame_set(prev_frame)
-        if hasattr(sc, "cycles"):
-            sc.cycles.samples = prev_samples
-            sc.cycles.device = prev_device
+        for o, col in recolored:
+            o.color = col
+        for m in hidden:
+            if hasattr(m, "show_render"):
+                m.show_render = True
+            else:
+                m.hide_render = False
+        for m, c in marks_on:
+            m.camera = c
+        for t in temps:
+            data = t.data
+            store = bpy.data.lights if t.type == "LIGHT" else bpy.data.meshes
+            bpy.data.objects.remove(t, do_unlink=True)
+            store.remove(data)
         bpy.data.objects.remove(cam_obj, do_unlink=True)
         bpy.data.cameras.remove(cam_data)
-        if tmp_light is not None:
-            ld = tmp_light.data
-            bpy.data.objects.remove(tmp_light, do_unlink=True)
-            bpy.data.lights.remove(ld)
+        for k, v in keep.items():
+            setattr(r, k, v)
+        if keep_media is not None:
+            img_set.media_type = keep_media
+        img_set.file_format = keep_fmt
+        for holder, vals in ((cyc, keep_cyc), (shade, keep_shade), (ev, keep_ev)):
+            for k, v in vals.items():
+                setattr(holder, k, v)
+        sc.frame_set(prev_frame)
+        sc.camera = prev_cam
 
-    return {
-        "mode": mode,
-        "shading": shading,
-        "engine_used": engine_use,
-        "images": captured,
+    out = {
+        "mode": mode, "shading": shading, "engine_used": engine_use, "images": captured,
         "pass": bool(captured) and all(c["bytes"] > 0 for c in captured),
     }
+    if sheet:
+        out["sheet"] = sheet
+    if notes:
+        out["notes"] = notes
+    return out
 
 
 def kit_execute_code(code: str) -> Dict[str, Any]:
@@ -3557,7 +4985,7 @@ def kit_execute_code(code: str) -> Dict[str, Any]:
 
 # --- ai_extensions.py ---
 """
-Optional Meshy AI (API v2) & Tripo AI (API v3) 3D Generation Extensions for blender-kit v4.3.
+Optional Meshy AI (API v2) & Tripo AI (API v3) 3D Generation Extensions for blender-kit v4.4.
 Both providers are DISABLED by default and require explicit user opt-in + API key
 (via Blender Add-on Sidebar/Preferences or MESHY_API_KEY / TRIPO_API_KEY env vars).
 Uses Python stdlib urllib only (zero third-party dependencies inside Blender).
@@ -3584,7 +5012,7 @@ MESHY_API_BASE = "https://api.meshy.ai/openapi"
 MESHY_DEFAULT_MODEL = "latest"
 MESHY_DEFAULT_TEXTURE_MODEL = "meshy-7"
 TRIPO_DEFAULT_MODEL = "v3.1-20260211"
-_USER_AGENT = "blender-kit-mcp/4.3.0"
+_USER_AGENT = "blender-kit-mcp/4.4.0"
 # Image types Tripo V3 file objects accept (its docs: webp, png, jpeg/jpg, bmp, tiff).
 _IMAGE_TYPES = {".png": "png", ".jpg": "jpg", ".jpeg": "jpg", ".webp": "webp", ".bmp": "bmp", ".tif": "tiff", ".tiff": "tiff"}
 
@@ -4008,13 +5436,14 @@ def kit_generate_3d_import(
 
 # --- reference_match.py ---
 """
-Reference matching for blender-kit v4.3: build an object that matches its reference pictures.
+Reference matching for blender-kit v4.4: build an object that matches its reference pictures.
 
   kit_ref_measure            picture -> subject mask, metres per pixel, landmarks (one view per call)
   kit_ref_setup              image empties + matching ortho cameras for the measured views
-  kit_mesh_from_silhouettes  blockout = intersection of the extruded side, front and top outlines
+  kit_mesh_from_silhouettes  blockout = the side, front and top outlines extruded and intersected (holes stay
+                             open), or, for a round object, the outline turned around the vertical axis
   kit_loft_sections          clean quad cage lofted through cross-sections of a source mesh
-  kit_render_mask_compare    silhouette IoU per view against the reference masks, with a diff image
+  kit_render_mask_compare    silhouette IoU per view against the reference masks, closed holes, a diff image
 For AI meshes, made only when the user asks for Tripo or Meshy:
   kit_reduce_to_budget       decimate to a triangle budget, with an outline check
   kit_material_recolor       hue / tint / replace colours, or split faces into paintable parts by colour
@@ -4081,7 +5510,12 @@ def _rm_load_meta(asset_name: str) -> Dict[str, Any]:
     p = _rm_ref_dir(asset_name) / "ref_match.json"
     if p.is_file():
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            meta = json.loads(p.read_text(encoding="utf-8"))
+            for info in meta.get("views", {}).values():         # the session folder is renamed when the .blend is saved under a name
+                for key in ("image", "mask"):
+                    if info.get(key) and not Path(info[key]).is_file() and (p.parent / Path(info[key]).name).is_file():
+                        info[key] = str(p.parent / Path(info[key]).name)
+            return meta
         except (OSError, ValueError):
             pass
     return {"asset": asset_name, "views": {}, "dims_given": {}}
@@ -4131,12 +5565,13 @@ def _rm_read_mask(path: str):
 def _rm_subject_mask(rgba, bg_distance: float):
     rgb, alpha = rgba[..., :3], rgba[..., 3]
     if float(alpha.min()) < 0.99:
-        return alpha > 0.5, "alpha"
+        return alpha > 0.5, "alpha", None
     k = max(2, min(rgb.shape[0], rgb.shape[1]) // 50)
     corners = np.concatenate([rgb[:k, :k].reshape(-1, 3), rgb[:k, -k:].reshape(-1, 3),
                               rgb[-k:, :k].reshape(-1, 3), rgb[-k:, -k:].reshape(-1, 3)])
     bg = np.median(corners, axis=0)
-    return np.linalg.norm(rgb - bg, axis=2) > float(bg_distance), "background_colour"
+    dist = np.linalg.norm(rgb - bg, axis=2)
+    return dist > float(bg_distance), "background_colour", dist
 
 
 def _rm_polygon_mask(points, h: int, w: int):
@@ -4170,7 +5605,7 @@ def _rm_downsample(arr, f: int):
 
 
 def _rm_fill_holes(mask):
-    """Subject plus every enclosed gap (windows, line-art interiors): background is what the border reaches."""
+    """Subject plus every enclosed gap: background is only what the border of the picture reaches."""
     bg = ~mask
     reach = np.zeros_like(mask)
     reach[0, :], reach[-1, :], reach[:, 0], reach[:, -1] = bg[0, :], bg[-1, :], bg[:, 0], bg[:, -1]
@@ -4186,6 +5621,50 @@ def _rm_fill_holes(mask):
         if np.array_equal(reach, prev):
             break
     return ~reach
+
+
+def _rm_holes(mask, min_px: int = 1):
+    """Enclosed gaps of a mask (background the border cannot reach), as a list of bool masks, largest first."""
+    label, sizes = _rm_components(_rm_fill_holes(mask) & ~mask)
+    order = sorted((i for i in range(1, len(sizes)) if sizes[i] >= min_px), key=lambda i: -sizes[i])
+    return [label == i for i in order]
+
+
+def _rm_resolve_holes(mask, mode: str, source: str, bg_dist=None):
+    """Decide which enclosed gaps are real openings (a mug handle, the space between chair slats) and which
+    only look like background (line art, a white highlight). Returns (mask, kept, filled, why, the larger closed ones)."""
+    filled = _rm_fill_holes(mask)
+    subject = float(filled.sum())
+    if subject <= 0 or mode == "fill":
+        return filled, [], int((filled & ~mask).sum() > 0), "holes='fill'" if mode == "fill" else "empty", []
+    noise = max(9.0, 0.0008 * subject)
+    holes = _rm_holes(mask)
+    if mode == "auto" and source == "background_colour" and holes and float(mask.sum()) < 0.35 * subject:
+        return filled, [], len(holes), "line art: the inside is mostly background colour", []
+    out = filled.copy()
+    kept, dropped, closed = [], 0, []
+    for hole in holes:
+        real = float(hole.sum()) >= noise
+        if real and mode == "auto" and bg_dist is not None:
+            # a real opening shows plain background; a highlight or a printed area is near it but not flat
+            real = float(np.percentile(bg_dist[hole], 80)) <= 0.03
+            if not real:
+                closed.append(hole)
+        if real:
+            out &= ~hole
+            kept.append(hole)
+        else:
+            dropped += 1
+    return out, kept, dropped, "see-through gaps kept" if kept else "no plain see-through gap found", closed
+
+
+def _rm_mirror_iou(mask) -> float:
+    """How well a mask matches its own left-right mirror about the middle of its bounding box (1 = symmetric)."""
+    xs = np.flatnonzero(mask.any(axis=0))
+    if xs.size == 0:
+        return 0.0
+    crop = mask[:, xs.min(): xs.max() + 1]
+    return _rm_iou(crop, crop[:, ::-1])
 
 
 def _rm_components(mask):
@@ -4220,7 +5699,7 @@ def _rm_largest_component(mask):
 
 
 def _rm_keep_significant(mask, frac: float = 0.02):
-    """Drop specks and labels: keep every component of at least frac x the largest (body, tyres, mirrors)."""
+    """Drop specks and labels: keep every separate piece of at least frac x the largest one."""
     label, sizes = _rm_components(mask)
     if len(sizes) < 2:
         return mask.copy()
@@ -4315,10 +5794,57 @@ def _rm_polygon_from_mask(mask, tol: float):
 
 
 # ---------------------------------------------------------------- view mapping
-def _rm_px_to_world(view: str, x: float, y: float, m: float, anchor) -> Tuple[float, float, float]:
+def _rm_axes(view: str, turn_deg: float = 0.0):
+    """Camera rotation, way to the camera, picture right and picture up of a view. turn_deg: the object stands turned
+    a little in the picture; positive = what lies on the right in the picture is nearer."""
+    rot, toward, right, up = _RM_VIEWS[view][:4]
+    if not turn_deg:
+        return rot, toward, right, up
+    c, s = math.cos(math.radians(turn_deg)), math.sin(math.radians(turn_deg))
+    return ((rot[0], rot[1], rot[2] + turn_deg), tuple(toward[i] * c + right[i] * s for i in range(3)),
+            tuple(right[i] * c - toward[i] * s for i in range(3)), up)
+
+
+def _rm_px_to_world(view: str, x: float, y: float, m: float, anchor, turn_deg: float = 0.0) -> Tuple[float, float, float]:
+    """On the plane through the middle of the object; a turned picture shows widths shortened."""
     _, _, right, up, _, _ = _RM_VIEWS[view]
-    u, v = (x - anchor[0]) * m, (anchor[1] - y) * m
+    u, v = (x - anchor[0]) * m / math.cos(math.radians(turn_deg)), (anchor[1] - y) * m
     return tuple(right[i] * u + up[i] * v for i in range(3))
+
+
+def _rm_source_px_to_world(view: str, meta_view: Dict[str, Any], x: float, y: float) -> Tuple[float, float, float]:
+    """A place in the picture as the user has it -> world metres, for a view that ref_measure has read."""
+    f = float(meta_view["downsample"])
+    x, y = float(x) / f, float(y) / f
+    ww, hh = meta_view["work_size"]
+    for _ in range(int(meta_view["quarter_turns"]) % 4):
+        x, y, ww, hh = y, ww - x, hh, ww
+    if meta_view["flipped"]:
+        x = ww - x
+    return _rm_px_to_world(view, x - meta_view["crop_px"][0], y - meta_view["crop_px"][1], meta_view["m_per_px"], meta_view["anchor_px"],
+                           meta_view.get("turn_deg", 0.0))
+
+
+def _rm_px_to_source(meta_view: Dict[str, Any], x: float, y: float) -> Tuple[float, float]:
+    """A place in the cut-out picture -> pixels of the picture as the user has it (the way back of _rm_source_px_to_world)."""
+    if "crop_px" not in meta_view:
+        return float(x), float(y)
+    turns = int(meta_view["quarter_turns"]) % 4
+    sizes = [tuple(meta_view["work_size"])]
+    for _ in range(turns):
+        sizes.append((sizes[-1][1], sizes[-1][0]))
+    x, y = float(x) + meta_view["crop_px"][0], float(y) + meta_view["crop_px"][1]
+    if meta_view["flipped"]:
+        x = sizes[-1][0] - x
+    for k in range(turns, 0, -1):
+        x, y = sizes[k - 1][0] - y, x
+    f = float(meta_view["downsample"])
+    return x * f, y * f
+
+
+def _rm_box_to_source(meta_view: Dict[str, Any], box) -> List[float]:
+    a, b = _rm_px_to_source(meta_view, *box[:2]), _rm_px_to_source(meta_view, *box[2:])
+    return [round(v, 1) for v in (min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))]
 
 
 def _rm_world_to_px(view: str, co, m: float, anchor) -> Tuple[float, float]:
@@ -4378,12 +5904,12 @@ def _rm_bvh(objs):
     return BVHTree.FromPolygons(co.tolist(), tri.tolist(), all_triangles=True), co
 
 
-def _rm_silhouette(bvh, co, view: str, w: int, h: int, m: float, anchor, f: int = 1):
+def _rm_silhouette(bvh, co, view: str, w: int, h: int, m: float, anchor, f: int = 1, turn_deg: float = 0.0):
     """Bool mask (row 0 = top) of a w x h grid whose pixels are f reference pixels, from ray casts."""
     out = np.zeros((h, w), dtype=bool)
     if bvh is None or len(co) == 0:
         return out
-    _, toward, right, up, _, _ = _RM_VIEWS[view]
+    _, toward, right, up = _rm_axes(view, turn_deg)
     T, R, U = Vector(toward), Vector(right), Vector(up)
     far = float(np.abs(co).max()) * 4.0 + 10.0
     u = co @ np.array(right)
@@ -4405,6 +5931,22 @@ def _rm_silhouette(bvh, co, view: str, w: int, h: int, m: float, anchor, f: int 
 
 def _rm_iou(a, b) -> float:
     return float((a & b).sum()) / float(max(1, (a | b).sum()))
+
+
+def _rm_grow(co, view: str, info, f: float, w: int, h: int):
+    """Room for a model that reaches beyond the cut-out picture, so that this counts as a mistake too:
+    grid pixels left, top, right, below (at most one picture size) and the measurements that fit the larger frame."""
+    _, _, right, up = _rm_axes(view, info.get("turn_deg", 0.0))
+    co = np.asarray(co, np.float64).reshape(-1, 3)
+    if not len(co):
+        return [0, 0, 0, 0], info
+    m, (ax, ay) = float(info["m_per_px"]), info["anchor_px"]
+    x, y = (ax + co @ np.array(right) / m) / f, (ay - co @ np.array(up) / m) / f
+    add = [min(max(w, h), max(0, int(math.ceil(v)))) for v in (-x.min(), -y.min(), x.max() - w, y.max() - h)]
+    if any(add):
+        crop = info.get("crop_px", [0, 0])
+        info = {**info, "anchor_px": [ax + add[0] * f, ay + add[1] * f], "crop_px": [crop[0] - add[0] * f, crop[1] - add[1] * f]}
+    return add, info
 
 
 def _rm_where(view: str, err) -> Optional[str]:
@@ -4464,6 +6006,187 @@ def _rm_prism(name: str, poly_uv, view: str, lo: float, hi: float, col):
     return ob
 
 
+def _rm_region_polys(mask, tol: float):
+    """Outline polygons (pixel units) of every separate piece and of every gap in it."""
+    label, sizes = _rm_components(mask)
+    big = max(sizes) if len(sizes) > 1 else 0
+    outers, gaps = [], []
+    for i in range(1, len(sizes)):
+        if sizes[i] < max(9, 0.002 * big):
+            continue
+        poly = _rm_polygon_from_mask(label == i, tol)
+        if poly is not None:
+            outers.append(poly)
+    for hole in _rm_holes(mask, max(9, int(0.0008 * mask.sum()))):
+        poly = _rm_polygon_from_mask(hole, tol)
+        if poly is not None:
+            gaps.append(poly)
+    return outers, gaps
+
+
+def _rm_even_odd(px: float, py: float, polys) -> bool:
+    inside = False
+    for P in polys:
+        n = len(P)
+        for i in range(n):
+            x1, y1 = P[i]
+            x2, y2 = P[(i + 1) % n]
+            if (y1 > py) != (y2 > py) and px < x1 + (py - y1) * (x2 - x1) / (y2 - y1):
+                inside = not inside
+    return inside
+
+
+def _rm_prism_region(name: str, polys_uv, view: str, lo: float, hi: float, col):
+    """Extrude a region given by several outlines (outer edges and gaps, even-odd) into one closed mesh."""
+    from mathutils.geometry import delaunay_2d_cdt
+    _, toward, right, up, _, _ = _RM_VIEWS[view]
+    R, U, T = Vector(right), Vector(up), Vector(toward)
+    pts, edges = [], []
+    for P in polys_uv:
+        base = len(pts)
+        pts += [Vector((float(u), float(v))) for u, v in P]
+        edges += [(base + i, base + (i + 1) % len(P)) for i in range(len(P))]
+    vs, _, tris, *_ = delaunay_2d_cdt(pts, edges, [], 1, 1e-7, False)
+    keep = []
+    for t in tris:
+        c = (vs[t[0]] + vs[t[1]] + vs[t[2]]) / 3.0
+        if _rm_even_odd(c.x, c.y, polys_uv):
+            keep.append(tuple(t))
+    used = sorted({i for t in keep for i in t})
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    a = {i: bm.verts.new(R * vs[i].x + U * vs[i].y + T * lo) for i in used}
+    b = {i: bm.verts.new(R * vs[i].x + U * vs[i].y + T * hi) for i in used}
+    count = defaultdict(int)
+    for t in keep:
+        bm.faces.new([a[i] for i in reversed(t)])
+        bm.faces.new([b[i] for i in t])
+        for i in range(3):
+            count[frozenset((t[i], t[(i + 1) % 3]))] += 1
+    for t in keep:
+        for i in range(3):
+            p, q = t[i], t[(i + 1) % 3]
+            if count[frozenset((p, q))] == 1:
+                bm.faces.new((a[p], a[q], b[q], b[p]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    col.objects.link(ob)
+    return ob
+
+
+def _rm_cutout_polygon(view: str, c: Dict[str, Any], segments: int = 48):
+    """A cutout as (u, v) metres in its view: circle {center, radius}, box {center, size, angle_deg} or
+    polygon {points}; centre and points are world [x, y, z]."""
+    _, _, right, up, _, _ = _RM_VIEWS[view]
+
+    def uv(co):
+        return (sum(right[i] * float(co[i]) for i in range(3)), sum(up[i] * float(co[i]) for i in range(3)))
+
+    if c.get("points"):
+        return [uv(q) for q in c["points"]]
+    cu, cv = uv(c.get("center", (0, 0, 0)))
+    if c.get("size"):
+        size = c["size"]
+        hw, hh = float(size[0]) / 2.0, float(size[1] if len(size) > 1 else size[0]) / 2.0
+        ang = math.radians(float(c.get("angle_deg", 0.0)))
+        ca, sa = math.cos(ang), math.sin(ang)
+        return [(cu + x * ca - y * sa, cv + x * sa + y * ca) for x, y in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))]
+    r = float(c.get("radius", 0.0))
+    if r <= 0:
+        return []
+    return [(cu + r * math.cos(2 * math.pi * i / segments), cv + r * math.sin(2 * math.pi * i / segments))
+            for i in range(segments)]
+
+
+def _rm_symmetric_flag(value: Any) -> Optional[bool]:
+    """True / False as given, None for "auto"."""
+    if isinstance(value, str):
+        low = value.strip().lower()
+        return True if low in ("true", "yes", "1", "on") else False if low in ("false", "no", "0", "off") else None
+    return None if value is None else bool(value)
+
+
+def _rm_is_round(meta: Dict[str, Any]) -> Tuple[bool, str]:
+    """Is this a turned object (vase, lamp, bottle)? Needs a TOP view that is a full circle and an upright view
+    that mirrors onto itself without gaps."""
+    views = meta.get("views", {})
+    top = views.get("TOP")
+    upright = [v for v in ("FRONT", "SIDE") if v in views]
+    if not top or not upright:
+        return False, "no TOP view plus an upright view to judge by"
+    ext = top["extent_m"]
+    if abs(ext["width"] - ext["length"]) > 0.03 * max(ext["width"], ext["length"]):
+        return False, "the top outline is not a circle"
+    mask = _rm_read_mask(top["mask"])
+    x0, y0, x1, y1 = top["bbox_px"]
+    yy, xx = np.mgrid[0:mask.shape[0], 0:mask.shape[1]]
+    circle = (((xx - (x0 + x1) / 2.0) / ((x1 - x0 + 1) / 2.0)) ** 2 + ((yy - (y0 + y1) / 2.0) / ((y1 - y0 + 1) / 2.0)) ** 2) <= 1.0
+    fit = _rm_iou(_rm_fill_holes(mask), circle)
+    if fit < 0.97:
+        return False, f"the top outline is not a circle (fit {fit:.2f})"
+    for v in upright:
+        if views[v].get("holes") or views[v].get("mirror_iou", 0.0) < 0.97:
+            return False, f"the {v} outline has gaps or is not symmetric"
+    return True, f"the top outline is a circle (fit {fit:.2f}) and the {upright[0]} outline mirrors onto itself"
+
+
+def _rm_turned_mesh(name: str, path, segments: int, wall: Optional[float], col):
+    """Turn a half profile (radius, height), top centre to bottom centre, around the vertical axis: quads all
+    round, flat ends closed with a quad grid, pointed ends with a fan. wall makes it hollow and open on top."""
+    P = [(max(0.0, float(r)), float(z)) for r, z in path]
+    rmax = max(r for r, _ in P)
+    eps = 1e-4 * max(rmax, 1e-6)
+    pole_top, pole_bot = P[0], P[-1]
+    ring_pts = [q for q in P if q[0] > eps]
+    if len(ring_pts) < 2:
+        return None
+    seg = max(8, int(round(segments / 8.0)) * 8)
+    if wall:
+        # keep the outside from the rim down, then add the inside from the floor up to the rim
+        zs = [z for _, z in ring_pts]
+        ztop, zbot = max(zs), min(zs)
+        wall = min(float(wall), 0.45 * rmax, 0.45 * (ztop - zbot))
+        i_rim = max(range(len(ring_pts)), key=lambda i: (ring_pts[i][1] > ztop - 0.25 * wall, ring_pts[i][0]))
+        outer = ring_pts[i_rim:]
+        inner = []
+        for r, z in outer:
+            if z > zbot + wall and r - wall > eps:
+                inner.append((r - wall, z))
+        if len(inner) < 1:
+            return None
+        inner.append((inner[-1][0], zbot + wall))
+        inner[0] = (inner[0][0], outer[0][1])
+        ring_pts = inner[::-1] + outer
+        pole_top = (0.0, zbot + wall)
+        pole_bot = (0.0, P[-1][1])
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    rings = []
+    for r, z in ring_pts:
+        rings.append([bm.verts.new((r * math.sin(2 * math.pi * j / seg), -r * math.cos(2 * math.pi * j / seg), z))
+                      for j in range(seg)])
+    for r0, r1 in zip(rings[:-1], rings[1:]):
+        for j in range(seg):
+            bm.faces.new((r0[j], r1[j], r1[(j + 1) % seg], r0[(j + 1) % seg]))
+    for ring, pole, first in ((rings[0], pole_top, ring_pts[0]), (rings[-1], pole_bot, ring_pts[-1])):
+        if abs(pole[1] - first[1]) <= 0.02 * max(first[0], eps):
+            _rm_coons_cap(bm, ring, seg // 4, seg // 4)
+        else:
+            tip = bm.verts.new((0.0, 0.0, pole[1]))
+            for j in range(seg):
+                bm.faces.new((ring[j], ring[(j + 1) % seg], tip))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(me)
+    bm.free()
+    for poly in me.polygons:
+        poly.use_smooth = True
+    ob = bpy.data.objects.new(name, me)
+    col.objects.link(ob)
+    return ob
+
+
 def _rm_remove_object(ob) -> None:
     me = ob.data if ob.type == 'MESH' else None
     bpy.data.objects.remove(ob, do_unlink=True)
@@ -4485,8 +6208,20 @@ def kit_ref_measure(
     landmarks_px: Optional[Dict[str, Any]] = None,
     bg_distance: float = 0.08,
     max_px: int = 1024,
+    holes: str = "auto",
+    holes_px: Optional[List[List[List[float]]]] = None,
+    axis_px: Optional[float] = None,
+    turn_deg: float = 0.0,
+    pairs_px: Optional[Dict[str, List[List[float]]]] = None,
 ) -> Dict[str, Any]:
-    """Subject mask, metres per pixel and landmarks for one orthographic reference view."""
+    """Subject mask, metres per pixel and landmarks for one orthographic reference view.
+
+    turn_deg: the object stands turned a little in the picture (positive: its side on the right is nearer). pairs_px,
+    front view: the same point left and right, {"shoulder": [[x, y], [x, y]]}; with turn_deg they give half width and depth.
+    axis_px is the picture column of the subject's own middle line, for things that hold or carry something on one
+    side (a figure with a spear); without it the middle of the whole outline is X = 0. holes decides what happens to gaps enclosed by the subject: "auto" keeps the ones that show plain
+    background (a handle, the space between slats) and fills line art and highlights, "keep" keeps them all,
+    "fill" fills them all. holes_px adds openings by hand, as outlines in picture pixels."""
     if bpy is None or np is None:
         return {"error": "ref_measure needs Blender's Python with numpy"}
     view = str(view or "").upper()
@@ -4495,7 +6230,15 @@ def kit_ref_measure(
     facing_key = str(facing or next(iter(_RM_FACING[view]))).lower()
     if facing_key not in _RM_FACING[view]:
         return {"error": f"facing for {view} must be one of {list(_RM_FACING[view])} (where the front points in the picture)"}
+    holes = str(holes or "auto").lower()
+    if holes not in ("auto", "keep", "fill"):
+        return {"error": "holes must be auto, keep or fill"}
     turns, flip = _RM_FACING[view][facing_key]
+    turn_deg = float(turn_deg or 0.0)
+    if turn_deg and (view == "TOP" or abs(turn_deg) > 45):
+        return {"error": "turn_deg is for side and front pictures that are turned a little, up to 45 degrees"}
+    if pairs_px and view != "FRONT":
+        return {"error": "pairs_px needs the front view: the same point on the left and on the right"}
     if not image_path and not mask_path:
         return {"error": "give image_path (and optionally mask_path or polygon_px)"}
 
@@ -4515,20 +6258,30 @@ def kit_ref_measure(
     f = max(1, int(math.ceil(max(W, H) / float(max(64, int(max_px))))))
     Wd, Hd = W // f, H // f
 
+    bg_dist = None
     if polygon_px:
         mask_d = _rm_polygon_mask([(p[0] / f, p[1] / f) for p in polygon_px], Hd, Wd)
         source = "polygon"
     else:
         if mask is None:
-            mask, source = _rm_subject_mask(rgba, bg_distance)
+            mask, source, bg_dist = _rm_subject_mask(rgba, bg_distance)
+            bg_dist = _rm_downsample(bg_dist, f) if bg_dist is not None else None
         mask_d = _rm_downsample(mask, f) >= 0.5 if f > 1 else mask.copy()
+    mask_d = _rm_keep_significant(np.ascontiguousarray(mask_d))
+    mask_d, kept, n_filled, why, closed = _rm_resolve_holes(mask_d, holes, source, bg_dist)
+    for pts in (holes_px or []):
+        gap = _rm_polygon_mask([(p[0] / f, p[1] / f) for p in pts], Hd, Wd) & mask_d
+        if gap.any():
+            mask_d &= ~gap
+            kept.append(gap)
+    n_kept = len(kept)
     rgba_d = _rm_downsample(rgba, f) if rgba is not None else np.dstack([mask_d.astype(np.float32)] * 3 + [np.ones(mask_d.shape, np.float32)])
 
     rgba_o = np.rot90(rgba_d, k=turns)
     mask_o = np.rot90(mask_d, k=turns)
     if flip:
         rgba_o, mask_o = rgba_o[:, ::-1], mask_o[:, ::-1]
-    mask_o = _rm_keep_significant(_rm_fill_holes(np.ascontiguousarray(mask_o)))
+    mask_o = np.ascontiguousarray(mask_o)
     ys, xs = np.nonzero(mask_o)
     if ys.size == 0:
         return {"error": "no subject found: pass polygon_px (outline points) or mask_path, or lower bg_distance"}
@@ -4568,6 +6321,32 @@ def kit_ref_measure(
         anchor = (pad + bw / 2.0, pad + bh / 2.0)
     else:
         anchor = (pad + bw / 2.0, pad + bh * 1.0)
+    turn_size = [Wd, Hd]
+    if axis_px is not None:
+        if turns % 2:
+            return {"error": "axis_px works for upright pictures (facing down or up, left or right in a side view)"}
+        col = float(axis_px) / f
+        col = Wd - col if turns % 4 == 2 else col
+        anchor = ((Wd - col if flip else col) - (x0 - pad), anchor[1])
+
+    pairs, spread = {}, 0.0
+    if pairs_px:
+        try:
+            rows = {k: ((float(a[0]) + float(b[0])) / 2 / f - (x0 - pad), abs(float(b[0]) - float(a[0])) / 2 / f, (float(a[1]) + float(b[1])) / 2 / f - (y0 - pad))
+                    for k, (a, b) in pairs_px.items()}
+        except (TypeError, ValueError, IndexError):
+            return {"error": 'pairs_px: {"name": [[x, y] on the left, [x, y] on the right]} in picture pixels'}
+        mids = [r[0] for r in rows.values()]
+        spread = max(mids) - min(mids)
+        if axis_px is None:  # the middle of the figure is where most pairs have theirs
+            anchor = (sorted(mids)[len(mids) // 2], anchor[1])
+        tr = math.radians(turn_deg)
+        for k, (mid, half, y) in rows.items():
+            pairs[k] = {"x": round(half * m / math.cos(tr), 4), "z": round((anchor[1] - y) * m, 4)}
+            if turn_deg:
+                pairs[k]["y"] = round((mid - anchor[0]) * m / math.sin(tr), 4)
+            else:
+                pairs[k]["middle_off_px"] = round((mid - anchor[0]) * f, 1)
 
     marks: Dict[str, Any] = {}
     for name, val in (landmarks_px or {}).items():
@@ -4584,7 +6363,7 @@ def kit_ref_measure(
         if flip:
             x = ww - x
         cx, cy = x - (x0 - pad), y - (y0 - pad)
-        marks[name] = {"world": [round(c, 4) for c in _rm_px_to_world(view, cx, cy, m, anchor)],
+        marks[name] = {"world": [round(c, 4) for c in _rm_px_to_world(view, cx, cy, m, anchor, turn_deg)],
                        "px": [round(cx, 2), round(cy, 2)]}
 
     rdir = _rm_ref_dir(asset_name)
@@ -4596,15 +6375,36 @@ def kit_ref_measure(
     meta["views"][view] = {
         "image": img_path, "mask": mask_file, "size": [cw, ch], "m_per_px": m, "anchor_px": list(anchor),
         "bbox_px": [pad, pad, pad + bw - 1, pad + bh - 1], "extent_m": extent, "scale_from": scale_key,
-        "facing": facing_key, "mask_source": source, "source_image": str(image_path or mask_path),
-        "downsample": f, "landmarks": marks,
+        "facing": facing_key, "turn_deg": turn_deg, "mask_source": source, "source_image": str(image_path or mask_path),
+        "downsample": f, "crop_px": [x0 - pad, y0 - pad], "work_size": turn_size, "quarter_turns": turns, "flipped": flip, "landmarks": marks, "holes": n_kept, "holes_mode": holes, "mirror_iou": round(_rm_mirror_iou(cmask), 4),
     }
     meta_path = _rm_save_meta(asset_name, meta)
+    where, where_closed = ([_rm_where(view, h[y0: y1 + 1, x0: x1 + 1]) for h in
+                            (np.rot90(k, k=turns)[:, ::-1] if flip else np.rot90(k, k=turns) for k in gaps[:8])] for gaps in (kept, closed))
+    ask = None
+    if n_kept and holes == "auto":
+        ask = (f"{n_kept} gap(s) kept open at {', '.join(str(x) for x in where)}. An opening you can reach through (a "
+               "handle, slats, spokes)? Fine. Glass, a window or white paint? Measure again with holes='fill'.")
+    elif closed and not holes_px:
+        ask = (f"{len(closed)} larger gap(s) at {', '.join(dict.fromkeys(str(x) for x in where_closed))} were closed, because their colour is not quite the background's "
+               "(a glow, a shadow, white parts). Can you see through them? holes='keep', or holes_px for some of them.")
+    more: Dict[str, Any] = {}
+    if turn_deg:
+        more["turn_deg"] = turn_deg
+    if pairs:
+        more["pairs"] = pairs
+        if not turn_deg and spread > 0.012 * bw:
+            more["turned"] = (f"the middles of the pairs lie up to {spread * f:.1f} pixels apart: the object stands turned a little in this picture. Measure again "
+                              "with turn_deg (8 to 15 is usual; positive when parts at the back lie further right) until the depths y of the pairs make sense")
     return {
-        "view": view, "mask_source": source, "size_px": [cw, ch], "m_per_px": round(m, 6),
+        "view": view, "mask_source": source, "size_px": [cw, ch], "m_per_px": round(m, 6), **more,
         "extent_m": extent, "scale_from": scale_key, "checks": checks, "landmarks": marks,
+        "holes": {"kept": n_kept, "kept_at": where, "filled": n_filled, "why": why, **({"decide": ask} if ask else {})},
+        "mirror_iou": meta["views"][view]["mirror_iou"],
         "image": img_path, "mask": mask_file, "meta": meta_path,
-        "note": "Check the mask image: white must be exactly the object. If not, pass polygon_px or mask_path.",
+        "note": "Look at the mask image: white must be exactly the object, and black inside it only where you can "
+                "see through it. Wrong outline: pass polygon_px or mask_path. Wrong gaps: holes='fill' or 'keep', "
+                "or holes_px.",
     }
 
 
@@ -4628,7 +6428,7 @@ def kit_ref_setup(
     made = []
     for view in have:
         info = meta["views"][view]
-        rot, toward, right, up, _, _ = _RM_VIEWS[view]
+        rot, toward, right, up = _rm_axes(view, info.get("turn_deg", 0.0))
         w, h = info["size"]
         m = float(info["m_per_px"])
         ax, ay = info["anchor_px"]
@@ -4670,9 +6470,10 @@ def kit_ref_setup(
 
 
 # ---------------------------------------------------------------- 3. silhouette blockout
-def _rm_fill_arch(mask, cx: float, r: float) -> None:
-    """Fill a wheel-arch notch in a side mask, in place: in the columns under the arch, the body runs down to a
-    straight sill line drawn between the body bottoms just outside the arch, and nothing hangs below it."""
+def _rm_fill_notch(mask, cx: float, r: float) -> None:
+    """Fill a notch in the lower edge of a mask, in place (a wheel arch, the gap under a bridge or a bench): in
+    the columns of the notch the body runs down to a straight line drawn between the lower edges just outside it,
+    and nothing hangs below that line."""
     h, w = mask.shape
     c0, c1 = max(0, int(math.floor(cx - r))), min(w - 1, int(math.ceil(cx + r)))
 
@@ -4696,11 +6497,11 @@ def _rm_fill_arch(mask, cx: float, r: float) -> None:
     right = right or left
     for col in range(c0, c1 + 1):
         t = 0.0 if right[0] == left[0] else (col - left[0]) / float(right[0] - left[0])
-        sill = int(round(left[1] + t * (right[1] - left[1])))
+        low = int(round(left[1] + t * (right[1] - left[1])))
         rows = np.flatnonzero(mask[:, col])
-        top = int(rows.min()) if rows.size else sill
-        mask[top:sill + 1, col] = True
-        mask[sill + 1:, col] = False
+        top = int(rows.min()) if rows.size else low
+        mask[top:low + 1, col] = True
+        mask[low + 1:, col] = False
 
 
 def kit_mesh_from_silhouettes(
@@ -4709,16 +6510,27 @@ def kit_mesh_from_silhouettes(
     views: Optional[List[str]] = None,
     simplify_px: float = 1.0,
     cutouts: Optional[List[Dict[str, Any]]] = None,
-    wheels: Optional[List[Dict[str, Any]]] = None,
-    symmetric: bool = True,
+    round_parts: Optional[List[Dict[str, Any]]] = None,
+    symmetric: Any = "auto",
     collection: Optional[str] = None,
     fill_cutouts: bool = False,
+    method: str = "auto",
+    segments: int = 32,
+    wall_m: Optional[float] = None,
+    wheels: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Blockout that matches the outlines by construction: extrude each view's outline and intersect them.
+    """Blockout that matches the outlines by construction.
 
-    cutouts are SIDE circles (centre in world metres, radius), usually wheel arches: they are cut out of the
-    side outline. With fill_cutouts=True they are filled instead, up to a straight sill line, which gives an
-    arch-free body to loft a smooth cage from (mesh_loft_sections then cuts the arches back in)."""
+    method "hull" extrudes each view's outline (every separate piece, with its gaps left open) and intersects
+    them; "revolve" turns the FRONT or SIDE outline around the vertical axis, for vases, lamps, bottles, cups
+    (wall_m makes it hollow and open on top); "auto" picks revolve when the top outline is a full circle.
+    symmetric "auto" mirrors the result across X only when the FRONT and TOP outlines mirror onto themselves.
+
+    cutouts change an outline before it is extruded: circle {"center", "radius"}, box {"center", "size",
+    "angle_deg"} or polygon {"points"}, each with "view" (SIDE by default). They are cut out; with
+    fill_cutouts=True they are filled instead, notches in the lower edge up to a straight line, which gives a
+    plain body to loft a smooth cage from (mesh_loft_sections then cuts them back in).
+    round_parts adds cylinders: wheels, knobs, legs, lenses (see _rm_round_parts)."""
     if bpy is None or np is None:
         return {"error": "mesh_from_silhouettes needs Blender's Python with numpy"}
     meta = _rm_load_meta(asset_name)
@@ -4726,108 +6538,209 @@ def kit_mesh_from_silhouettes(
     have = [v for v in _RM_ORDER if v in want and v in meta["views"]]
     if not have:
         return {"error": "no measured views: run ref_measure first"}
+    tilted = [v for v in have if meta["views"][v].get("turn_deg")]
+    have = [v for v in have if v not in tilted]
+    if not have:
+        return {"error": f"the {tilted[0]} picture shows the object turned by {meta['views'][tilted[0]]['turn_deg']} degrees, so its outline is no straight view",
+                "next": "trace the parts with mesh_from_outline(points_px=..., at=<depth>), or measure a straight picture"}
+    method = str(method or "auto").lower()
+    if method not in ("auto", "hull", "revolve"):
+        return {"error": "method must be auto, hull or revolve"}
+    for c in (cutouts or []):
+        cv = str(c.get("view", "SIDE")).upper()
+        if cv not in _RM_VIEWS or not _rm_cutout_polygon(cv, c):
+            return {"error": f"cutout {c} needs view SIDE|FRONT|TOP and a radius, a size [a, b] or points"}
     ext = _rm_extents(meta)
-    L = ext.get("length")
-    W = ext.get("width") or (0.45 * L if L else None)
-    Hh = ext.get("height")
-    if not (L and Hh):
-        return {"error": "need the length and height (measure SIDE, or FRONT and TOP)"}
-    pad = 0.05 * max(L, W, Hh)
-    depth = {"SIDE": (-W / 2 - pad, W / 2 + pad), "FRONT": (-L / 2 - pad, L / 2 + pad), "TOP": (-pad, Hh + pad)}
+    L, W, Hh = ext.get("length"), ext.get("width"), ext.get("height")
+    round_ok, round_why = _rm_is_round(meta)
+    turn = method == "revolve" or (method == "auto" and round_ok and not cutouts)
+    if turn and Hh and (W or L):
+        W, L = W or L, L or W  # a turned object is as deep as it is wide
+    if not Hh or not (L or W):
+        return {"error": "need the height and one more size (measure SIDE or FRONT)"}
+    assumed = {}
+    if not W:
+        W = assumed["width"] = round(0.45 * L if L > Hh else L, 4)
+    if not L:
+        L = assumed["length"] = round(0.45 * W if W > Hh else W, 4)
+    if assumed:
+        # say it instead of building a wrong depth in silence
+        k = next(iter(assumed))
+        assumed["warning"] = (f"the {k} is a guess: no measured view shows it. Pass {k}_m to ref_measure or measure "
+                              f"{'FRONT or TOP' if k == 'width' else 'SIDE or TOP'}")
     col = _get_or_create_collection(collection or f"COL_{asset_name}")
     name = name or f"SM_{asset_name}_Blockout"
-    prisms, outlines = [], {}
-    for view in have:
+
+    if turn:
+        view = next((v for v in ("FRONT", "SIDE") if v in have), None)
+        if view is None:
+            return {"error": "revolve needs a FRONT or SIDE view"}
         info = meta["views"][view]
-        m = float(info["m_per_px"])
-        anchor = info["anchor_px"]
-        try:
-            mask = _rm_read_mask(info["mask"])
-        except (ValueError, RuntimeError) as exc:
-            return {"error": f"{view} mask unreadable: {exc}"}
-        if fill_cutouts:
-            mask = _rm_largest_component(_rm_fill_holes(mask))
-        for c in (cutouts or []):
-            if str(c.get("view", "SIDE")).upper() != view:
-                continue
-            cx, cy = _rm_world_to_px(view, c.get("center", (0, 0, 0)), m, anchor)
-            r = float(c.get("radius", 0.0)) / m
-            if fill_cutouts:
-                _rm_fill_arch(mask, cx, r)
-            else:
-                yy, xx = np.mgrid[0:mask.shape[0], 0:mask.shape[1]]
-                mask &= ((xx + 0.5 - cx) ** 2 + (yy + 0.5 - cy) ** 2) > r * r
-        mask = _rm_largest_component(_rm_fill_holes(mask))
-        poly = _rm_polygon_from_mask(mask, float(simplify_px))
+        m, anchor = float(info["m_per_px"]), info["anchor_px"]
+        poly = _rm_polygon_from_mask(_rm_largest_component(_rm_fill_holes(_rm_read_mask(info["mask"]))), float(simplify_px))
         if poly is None:
             return {"error": f"{view}: outline not found"}
-        uv = [((x - anchor[0]) * m, (anchor[1] - y) * m) for x, y in poly]
-        outlines[view] = len(uv)
-        lo, hi = depth[view]
-        prisms.append(_rm_prism(f"_kit_hull_{view.lower()}", uv, view, lo, hi, col))
+        loop = np.asarray([((x - anchor[0]) * m, (anchor[1] - y) * m) for x, y in poly])
+        path = _rm_half_ring(loop, 0, as_path=True)
+        base = _rm_turned_mesh("_kit_turned", path, int(segments), wall_m, col) if path is not None else None
+        if base is None:
+            return {"error": f"{view}: no half profile to turn (does the outline cross its own middle?)"}
+        used, outlines, solver, is_sym = [view], {view: len(path)}, None, True
+    else:
+        pad = 0.05 * max(L, W, Hh)
+        half = {"SIDE": (-W / 2, W / 2), "FRONT": (-L / 2, L / 2), "TOP": (0.0, Hh)}
+        prisms, outlines, flags = [], {}, {}
+        for view in have:
+            info = meta["views"][view]
+            m = float(info["m_per_px"])
+            anchor = info["anchor_px"]
+            try:
+                mask = _rm_read_mask(info["mask"])
+            except (ValueError, RuntimeError) as exc:
+                return {"error": f"{view} mask unreadable: {exc}"}
+            if fill_cutouts:
+                mask = _rm_largest_component(_rm_fill_holes(mask))
+            for c in (cutouts or []):
+                if str(c.get("view", "SIDE")).upper() != view:
+                    continue
+                pts = [(anchor[0] + u / m, anchor[1] - v / m) for u, v in _rm_cutout_polygon(view, c)]
+                area = _rm_polygon_mask(pts, *mask.shape)
+                if not fill_cutouts:
+                    mask &= ~area
+                    continue
+                xs = [q[0] for q in pts]
+                rows = np.flatnonzero(area.any(axis=1))
+                below = mask[min(mask.shape[0] - 1, int(rows.max()) + 2), int(sum(xs) / len(xs))] if rows.size else False
+                if below:  # an opening inside the body, not a notch in its lower edge
+                    mask |= area
+                else:
+                    _rm_fill_notch(mask, (min(xs) + max(xs)) / 2.0, (max(xs) - min(xs)) / 2.0)
+            outers, gaps = _rm_region_polys(mask, float(simplify_px))
+            if not outers:
+                return {"error": f"{view}: outline not found"}
+            if view != "SIDE":
+                flags[view] = _rm_mirror_iou(mask)
+            uv = [[((x - anchor[0]) * m, (anchor[1] - y) * m) for x, y in poly] for poly in outers + gaps]
+            outlines[view] = sum(len(q) for q in uv)
+            others = [v for v in have if v != view]
+            lo, hi = half[view]
+            if others:  # another view cuts this depth, so reach past it
+                lo, hi = lo - pad, hi + pad
+            if len(uv) == 1:
+                prisms.append(_rm_prism(f"_kit_hull_{view.lower()}", uv[0], view, lo, hi, col))
+            else:
+                prisms.append(_rm_prism_region(f"_kit_hull_{view.lower()}", uv, view, lo, hi, col))
+        is_sym = _rm_symmetric_flag(symmetric)
+        if is_sym is None:
+            is_sym = all(v >= 0.97 for v in flags.values())
 
-    base = prisms[0]
-    solver = _rm_bool_solver()
-    for other in prisms[1:]:
-        mod = base.modifiers.new(f"KIT_HULL_{other.name}", 'BOOLEAN')
-        mod.operation = 'INTERSECT'
-        mod.object = other
-        mod.solver = solver
-    _rm_apply_all(base)
-    for other in prisms[1:]:
-        _rm_remove_object(other)
+        base = prisms[0]
+        solvers = [x for x in ("MANIFOLD", "EXACT") if x in bpy.types.BooleanModifier.bl_rna.properties["solver"].enum_items.keys()]
+        plain = base.data.copy()
+        solver = None
+        for solver in solvers or [_rm_bool_solver()]:
+            last = base.data
+            base.data = plain.copy()
+            if last.users == 0:
+                bpy.data.meshes.remove(last)
+            for other in prisms[1:]:
+                mod = base.modifiers.new(f"KIT_HULL_{other.name}", 'BOOLEAN')
+                mod.operation = 'INTERSECT'
+                mod.object = other
+                mod.solver = solver
+            _rm_apply_all(base)
+            size = _rm_world_arrays([base])[0]
+            # a solver that refuses its input hands back nothing or the uncut prism, so check the size
+            if len(prisms) == 1 or (len(size) and all(np.ptp(size, axis=0)[i] <= d + pad for i, d in enumerate((W, L, Hh)))):
+                break
+        bpy.data.meshes.remove(plain)
+        for other in prisms[1:]:
+            _rm_remove_object(other)
+        if not len(base.data.polygons):
+            _rm_remove_object(base)
+            return {"error": "the outlines do not overlap: check each view's size, facing and mask"}
+        used = have
+        bm = bmesh.new()
+        bm.from_mesh(base.data)
+        if is_sym and len(bm.verts):
+            bmesh.ops.bisect_plane(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces), dist=1e-6,
+                                   plane_co=(0, 0, 0), plane_no=(1, 0, 0), clear_inner=True)
+            bmesh.ops.mirror(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces), axis='X', merge_dist=1e-5)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.to_mesh(base.data)
+        bm.free()
 
-    bm = bmesh.new()
-    bm.from_mesh(base.data)
-    if symmetric and len(bm.verts):
-        bmesh.ops.bisect_plane(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces), dist=1e-6,
-                               plane_co=(0, 0, 0), plane_no=(1, 0, 0), clear_inner=True)
-        bmesh.ops.mirror(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces), axis='X', merge_dist=1e-5)
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    bm.to_mesh(base.data)
-    bm.free()
     old = bpy.data.objects.get(name)
     if old and old != base:
         _rm_remove_object(old)
     base.name = name
     base.data.name = name
+    parts = _rm_round_parts(asset_name, list(round_parts or []), list(wheels or []), W, col)
 
-    made_wheels = []
-    for i, wd in enumerate(wheels or []):
+    bpy.context.view_layer.update()
+    dims = base.dimensions
+    out = {
+        "object": base.name, "method": "revolve" if turn else "hull", "views_used": used, "outline_points": outlines,
+        "symmetric": is_sym, "verts": len(base.data.vertices), "faces": len(base.data.polygons),
+        "tris": _rm_tri_count(base), "dimensions_m": [round(dims.x, 4), round(dims.y, 4), round(dims.z, 4)],
+        "expected_m": [round(W, 4), round(L, 4), round(Hh, 4)], "round_parts": parts,
+        "next": "render_mask_compare against every view, then build the clean mesh over this blockout",
+    }
+    if solver:
+        out["boolean_solver"] = solver
+    if assumed:
+        out["assumed"] = assumed
+    if method == "auto":
+        out["method_why"] = round_why if turn else f"hull: {round_why}. Round object? pass method='revolve'"
+    return out
+
+
+def _rm_round_parts(asset_name: str, parts, wheels, width: float, col) -> List[str]:
+    """Cylinders placed by measured numbers: {"name", "axis": X|Y|Z, "center": [x, y, z], "radius", "length",
+    "mirror": true, "segments"}. wheels is the short form for pairs on the X axis: {"y", "z", "radius", "width",
+    "track"}."""
+    todo = []
+    for i, wd in enumerate(wheels):
         r = float(wd.get("radius", 0.33))
         wdt = float(wd.get("width", 0.22))
         y, z = float(wd.get("y", 0.0)), float(wd.get("z", r))
         if isinstance(wd.get("x"), (int, float)):
             xs = [float(wd["x"])]
         else:
-            half = float(wd["track"]) / 2.0 if wd.get("track") else W / 2 - wdt / 2 - 0.02 * W
+            half = float(wd["track"]) / 2.0 if wd.get("track") else width / 2 - wdt / 2 - 0.02 * width
             xs = [half, -half]
         for x in xs:
-            wn = f"SM_{asset_name}_Wheel_{i + 1}{'L' if x < 0 else 'R'}"
-            old = bpy.data.objects.get(wn)
-            if old:
-                _rm_remove_object(old)
-            me = bpy.data.meshes.new(wn)
-            bmw = bmesh.new()
-            bmesh.ops.create_cone(bmw, cap_ends=True, cap_tris=False, segments=int(wd.get("segments", 24)),
-                                  radius1=r, radius2=r, depth=wdt)
-            bmesh.ops.rotate(bmw, verts=bmw.verts, cent=(0, 0, 0), matrix=Matrix.Rotation(math.radians(90), 3, 'Y'))
-            bmw.to_mesh(me)
-            bmw.free()
-            ob = bpy.data.objects.new(wn, me)
-            ob.location = (x, y, z)
-            col.objects.link(ob)
-            made_wheels.append(ob.name)
-
-    dims = base.dimensions
-    return {
-        "object": base.name, "views_used": have, "outline_points": outlines, "boolean_solver": solver,
-        "verts": len(base.data.vertices), "faces": len(base.data.polygons), "tris": _rm_tri_count(base),
-        "dimensions_m": [round(dims.x, 4), round(dims.y, 4), round(dims.z, 4)],
-        "expected_m": [round(W, 4), round(L, 4), round(Hh, 4)], "wheels": made_wheels,
-        "next": "render_mask_compare, then mesh_loft_sections for a clean quad cage over this blockout",
-    }
+            todo.append((f"SM_{asset_name}_Wheel_{i + 1}{'L' if x < 0 else 'R'}", "X", (x, y, z), r, wdt, int(wd.get("segments", 24))))
+    for i, pt in enumerate(parts):
+        cen = [float(v) for v in pt.get("center", (0.0, 0.0, 0.0))]
+        r = float(pt.get("radius", 0.05))
+        depth = float(pt.get("length", pt.get("width", r)))
+        axis = str(pt.get("axis", "X")).upper()
+        label = str(pt.get("name") or f"Round_{i + 1}")
+        seg = int(pt.get("segments", 24))
+        both = bool(pt.get("mirror", False)) and abs(cen[0]) > 1e-6
+        todo.append((f"SM_{asset_name}_{label}{('R' if cen[0] > 0 else 'L') if both else ''}", axis, tuple(cen), r, depth, seg))
+        if both:
+            todo.append((f"SM_{asset_name}_{label}{'L' if cen[0] > 0 else 'R'}", axis, (-cen[0], cen[1], cen[2]), r, depth, seg))
+    made = []
+    for wn, axis, loc, r, depth, seg in todo:
+        old = bpy.data.objects.get(wn)
+        if old:
+            _rm_remove_object(old)
+        me = bpy.data.meshes.new(wn)
+        bmw = bmesh.new()
+        bmesh.ops.create_cone(bmw, cap_ends=True, cap_tris=False, segments=max(6, seg), radius1=r, radius2=r, depth=depth)
+        if axis in ("X", "Y"):
+            rot = Matrix.Rotation(math.radians(90), 3, 'Y' if axis == "X" else 'X')
+            bmesh.ops.rotate(bmw, verts=bmw.verts, cent=(0, 0, 0), matrix=rot)
+        bmw.to_mesh(me)
+        bmw.free()
+        ob = bpy.data.objects.new(wn, me)
+        ob.location = loc
+        col.objects.link(ob)
+        made.append(ob.name)
+    return made
 
 
 # ---------------------------------------------------------------- 4. loft cage
@@ -4894,6 +6807,34 @@ def _rm_resample(poly, n: int, closed: bool):
     return np.stack([np.interp(ts, s, P[:, 0]), np.interp(ts, s, P[:, 1])], axis=1)
 
 
+def _rm_aligned_ring(loop, n: int):
+    """Full ring for a section without mirror symmetry: always the same way round, always starting on top of the
+    section's own middle, so the rows of neighbouring sections line up instead of twisting."""
+    nxt = np.roll(loop, -1, axis=0)
+    cross = loop[:, 0] * nxt[:, 1] - nxt[:, 0] * loop[:, 1]
+    area = 0.5 * float(cross.sum())
+    if area > 0:  # clockwise seen from +axis: from the top toward +a, like the half rings
+        loop = loop[::-1]
+        nxt = np.roll(loop, -1, axis=0)
+        cross = loop[:, 0] * nxt[:, 1] - nxt[:, 0] * loop[:, 1]
+        area = -area
+    mid = float(((loop[:, 0] + nxt[:, 0]) * cross).sum() / (6.0 * area)) if abs(area) > 1e-12 else float(loop[:, 0].mean())
+    best = None
+    for i in range(len(loop)):
+        a0, b0 = loop[i]
+        a1, b1 = nxt[i]
+        if (a0 - mid) * (a1 - mid) <= 0 and a0 != a1:
+            t = (mid - a0) / (a1 - a0)
+            b = float(b0 + t * (b1 - b0))
+            if best is None or b > best[0]:
+                best = (b, i)
+    if best is None:
+        start = np.roll(loop, -int(np.argmax(loop[:, 1])), axis=0)
+    else:
+        start = np.vstack([[mid, best[0]], np.roll(loop, -(best[1] + 1), axis=0)])
+    return _rm_resample(start, n, closed=True)
+
+
 def _rm_half_ring(loop, n_half: int, as_path: bool = False):
     """Points from the top centre (a = 0) down the +a side to the bottom centre, n_half + 1 of them."""
     K = len(loop)
@@ -4927,8 +6868,8 @@ def _rm_half_ring(loop, n_half: int, as_path: bool = False):
 
 
 def _rm_half_ring_features(loop, n_half: int):
-    """Half ring with a vertex on the roof corner and on the sill corner of every section (the points
-    furthest out diagonally), so edge loops run along those body lines; roof, side and floor are each
+    """Half ring with a vertex on the upper corner and on the lower corner of every section (the points
+    furthest out diagonally), so edge loops run along those body lines; top, side and floor are each
     sampled by arc length."""
     path = _rm_half_ring(loop, n_half, as_path=True)
     if path is None or len(path) < 5:
@@ -4952,7 +6893,7 @@ def _rm_half_ring_features(loop, n_half: int):
 def _rm_half_ring_rows(loop, n_half: int):
     """Like _rm_half_ring, but every side point sits at a fixed share of the section height, so rows of
     vertices line up from station to station and the edge loops flow along the body (cosine-spaced:
-    denser near the roof and the floor)."""
+    denser near the top and the floor)."""
     K = len(loop)
     xs = []
     for i in range(K):
@@ -5007,6 +6948,18 @@ def _rm_coons_cap(bm, ring, a: int, b: int):
             bm.faces.new((G[i][j], G[i + 1][j], G[i + 1][j + 1], G[i][j + 1]))
 
 
+def _rm_mesh_mirrors(co, tri, samples: int = 400) -> bool:
+    """Does the mesh match its own mirror across X = 0? (95 % of sampled vertices within 1 % of its size.)"""
+    bvh = BVHTree.FromPolygons(co.tolist(), tri.tolist(), all_triangles=True)
+    size = float(np.ptp(co, axis=0).max())
+    pick = co[np.linspace(0, len(co) - 1, min(samples, len(co))).astype(int)]
+    hit = 0
+    for p in pick:
+        d = bvh.find_nearest(Vector((-p[0], p[1], p[2])))[3]
+        hit += d is not None and d <= 0.01 * size
+    return hit >= 0.95 * len(pick)
+
+
 def _rm_fit_cage(ob, src, levels: int, iterations: int) -> Optional[Dict[str, float]]:
     """Inverse subdivision fit: move cage vertices until their limit positions sit on the source surface.
     Subdivided meshes list the cage's own vertices first, at their limit positions."""
@@ -5050,7 +7003,7 @@ def kit_loft_sections(
     stations: int = 24,
     ring_points: int = 16,
     axis: str = "Y",
-    symmetric: bool = True,
+    symmetric: Any = "auto",
     cap_ends: bool = True,
     subd_levels: int = 2,
     shrinkwrap: str = "fit",
@@ -5058,15 +7011,19 @@ def kit_loft_sections(
     fit_iterations: int = 4,
     ring_layout: str = "features",
     cutouts: Optional[List[Dict[str, Any]]] = None,
-    crease_sill_edge: bool = True,
+    crease_lower_edge: bool = True,
 ) -> Dict[str, Any]:
     """All-quad cage lofted through cross-sections (sliced from source_obj, or given), capped with quad grids.
 
+    For one smooth body without branches or see-through gaps: a hull, a torso, a limb, a bottle, a car body.
+    Loft other shapes part by part.
+
     shrinkwrap="fit" (default) moves the cage so its subdivided surface passes through the source surface:
     smooth, and as close to the outlines as the source. "after_subd" / "cage" add a live Shrinkwrap modifier
-    after / before the SubD; "none" keeps the plain loft. cutouts (SIDE circles: centre in world metres and
-    radius, as in mesh_from_silhouettes) become wheel-arch cutters on a live Boolean after the SubD, so loft a
-    source built without them: the rows stay even and the arches stay round."""
+    after / before the SubD; "none" keeps the plain loft. cutouts (the same circles, boxes and polygons as in
+    mesh_from_silhouettes, any view) become cutters on live Booleans after the SubD, so loft a source built
+    without them: the rows stay even and the openings stay clean. symmetric "auto" mirrors across X only when
+    the source does."""
     if bpy is None or np is None:
         return {"error": "mesh_loft_sections needs Blender's Python with numpy"}
     ai = {"X": 0, "Y": 1, "Z": 2}.get(str(axis).upper())
@@ -5077,6 +7034,10 @@ def kit_loft_sections(
     layout = str(ring_layout).lower()
     if layout not in ("features", "rows", "arc"):
         return {"error": "ring_layout must be features, rows or arc"}
+    if str(shrinkwrap or "none").lower() not in ("fit", "after_subd", "cage", "none"):
+        return unknown_word("shrinkwrap", shrinkwrap, ("fit", "after_subd", "cage", "none"))
+    sym = _rm_symmetric_flag(symmetric)
+    branched = 0
     src = bpy.data.objects.get(source_obj) if source_obj else None
     if source_obj and (src is None or src.type != 'MESH'):
         return {"error": f"source mesh '{source_obj}' not found"}
@@ -5092,6 +7053,8 @@ def kit_loft_sections(
         co, tri = _rm_world_arrays([src])
         if len(tri) == 0:
             return {"error": "source mesh has no faces"}
+        if sym is None:
+            sym = oth[0] == 0 and _rm_mesh_mirrors(co, tri)
         lo, hi = float(co[:, ai].min()), float(co[:, ai].max())
         eps = 0.004 * (hi - lo)
         k = max(3, int(stations))
@@ -5104,8 +7067,10 @@ def kit_loft_sections(
                 continue
             areas = [abs(0.5 * float(np.sum(L[:, 0] * np.roll(L[:, 1], -1) - np.roll(L[:, 0], -1) * L[:, 1]))) for L in loops]
             loop = loops[int(np.argmax(areas))]
+            if len(areas) > 1 and sorted(areas)[-2] > 0.03 * max(areas):
+                branched += 1
             ring = None
-            if symmetric:
+            if sym:
                 if layout == "rows":
                     half = _rm_half_ring_rows(loop, n // 2)
                 elif layout == "arc":
@@ -5118,8 +7083,7 @@ def kit_loft_sections(
                     left = half[1:-1][::-1] * np.array([-1.0, 1.0])
                     ring = np.vstack([half, left])
             if ring is None:
-                top = int(np.argmax(loop[:, 1]))
-                ring = _rm_resample(np.roll(loop, -top, axis=0), n, closed=True)
+                ring = _rm_aligned_ring(loop, n)
             rings2d.append((p, ring))
     else:
         return {"error": "give source_obj or sections"}
@@ -5140,20 +7104,20 @@ def kit_loft_sections(
         for j in range(n):
             bm.faces.new((r0[j], r0[(j + 1) % n], r1[(j + 1) % n], r1[j]))
     creased = 0
-    if layout == "features" and symmetric and int(crease_sill_edge) and len(rings) > 1:
-        # crease the sill line (where the side meets the floor) so the fitted floor does not sag below it
+    if layout == "features" and sym and int(crease_lower_edge) and len(rings) > 1:
+        # crease the lower corner line (where the side meets the floor) so the fitted floor does not sag below it
         n_half = n // 2
         floor = max(1, int(round(n_half / 4.0)))
-        i_sill = n_half - floor
+        i_low = n_half - floor
         crease = bm.edges.layers.float.get("crease_edge") or bm.edges.layers.float.new("crease_edge")
         for r0, r1 in zip(rings[:-1], rings[1:]):
-            for j in (i_sill, (n - i_sill) % n):
+            for j in (i_low, (n - i_low) % n):
                 e = bm.edges.get((r0[j], r1[j]))
                 if e is not None:
                     e[crease] = 1.0
                     creased += 1
-        for ring in (rings[0], rings[-1]):  # and the floor edge of each end, where the bumper meets the floor
-            for j in range(i_sill, n - i_sill):
+        for ring in (rings[0], rings[-1]):  # and the floor edge of each end
+            for j in range(i_low, n - i_low):
                 e = bm.edges.get((ring[j], ring[(j + 1) % n]))
                 if e is not None:
                     e[crease] = 1.0
@@ -5200,28 +7164,21 @@ def kit_loft_sections(
         add_wrap()
     cutters = []
     for i, c in enumerate(cutouts or []):
-        if str(c.get("view", "SIDE")).upper() != "SIDE":
+        view = str(c.get("view", "SIDE")).upper()
+        outline = _rm_cutout_polygon(view, c) if view in _RM_VIEWS else []
+        if not outline:
             continue
-        cen, r = c.get("center", (0, 0, 0)), float(c.get("radius", 0.0))
-        if r <= 0:
-            continue
-        span = 4.0 * max(ob.dimensions) + 1.0
+        toward = Vector(_RM_VIEWS[view][1])
+        reach = 2.0 * max(ob.dimensions) + 0.5 + max(abs(v) for v in ob.location)
+        mid = 0.5 * float(sum((Vector(q).dot(toward) for q in (co.min(axis=0), co.max(axis=0))))) if src is not None else 0.0
         cn = f"CUT_{ob.name}_{i + 1}"
         old = bpy.data.objects.get(cn)
         if old:
             _rm_remove_object(old)
-        cme = bpy.data.meshes.new(cn)
-        cbm = bmesh.new()
-        bmesh.ops.create_cone(cbm, cap_ends=True, cap_tris=False, segments=48, radius1=r, radius2=r, depth=span)
-        bmesh.ops.rotate(cbm, verts=cbm.verts, cent=(0, 0, 0), matrix=Matrix.Rotation(math.radians(90), 3, 'Y'))
-        cbm.to_mesh(cme)
-        cbm.free()
-        cut = bpy.data.objects.new(cn, cme)
-        cut.location = (0.0, float(cen[1]), float(cen[2]))
+        cut = _rm_prism(cn, outline, view, mid - reach, mid + reach, target_col)
         cut.display_type = 'WIRE'
         cut.hide_render = True
-        target_col.objects.link(cut)
-        bmod = ob.modifiers.new(f"KIT_ARCH_{i + 1}", 'BOOLEAN')
+        bmod = ob.modifiers.new(f"KIT_CUT_{i + 1}", 'BOOLEAN')
         bmod.operation = 'DIFFERENCE'
         bmod.object = cut
         bmod.solver = _rm_bool_solver()
@@ -5230,8 +7187,11 @@ def kit_loft_sections(
     return {
         "object": ob.name, "stations": len(rings), "ring_points": n, "verts": len(me.vertices), "cutters": cutters, "creased_edges": creased,
         "faces": len(me.polygons), "quads_pct": round(100.0 * quads / max(1, len(me.polygons)), 1),
-        "modifiers": [m.type for m in ob.modifiers], "fit_error_m": fit_err,
-        "note": "Hide the source blockout before comparing; compare this cage with render_mask_compare.",
+        "modifiers": [m.type for m in ob.modifiers], "fit_error_m": fit_err, "symmetric": bool(sym),
+        "branched_sections": branched,
+        "note": ("Hide the source blockout before comparing; compare this cage with render_mask_compare."
+                 + (f" {branched} of {len(rings)} sections hold more than one outline: the source branches or has gaps "
+                    "there, and a loft keeps only the biggest one, so build it in parts." if branched else "")),
     }
 
 
@@ -5244,7 +7204,8 @@ def kit_render_mask_compare(
     max_px: int = 640,
     save_diff: bool = True,
 ) -> Dict[str, Any]:
-    """Silhouette IoU of the model against each reference mask, where it sticks out or falls short, and a diff image."""
+    """Silhouette IoU of the model against each reference mask, where it sticks out or falls short, which
+    see-through gaps are closed, and a diff image."""
     if bpy is None or np is None:
         return {"error": "render_mask_compare needs Blender's Python with numpy"}
     meta = _rm_load_meta(asset_name)
@@ -5272,11 +7233,17 @@ def kit_render_mask_compare(
         h0, w0 = ref.shape
         f = max(1, int(math.ceil(max(w0, h0) / float(max(64, int(max_px))))))
         refd = _rm_downsample(ref, f) >= 0.5 if f > 1 else ref
+        add, info = _rm_grow(co, view, info, f, refd.shape[1], refd.shape[0])
+        refd = np.pad(refd, ((add[1], add[3]), (add[0], add[2])))
         h, w = refd.shape
-        sil = _rm_silhouette(bvh, co, view, w, h, float(info["m_per_px"]), info["anchor_px"], f)
+        sil = _rm_silhouette(bvh, co, view, w, h, float(info["m_per_px"]), info["anchor_px"], f, info.get("turn_deg", 0.0))
         iou = _rm_iou(refd, sil)
         extra, miss = sil & ~refd, refd & ~sil
-        rec = {"iou": round(iou, 4), "gate": g.get(view, 0.88), "pass": iou >= g.get(view, 0.88),
+        # a closed gap (a filled mug handle) barely moves the IoU, but the eye sees it at once
+        closed = [_rm_where(view, gap) for gap in _rm_holes(refd, max(6, int(0.003 * refd.sum())))
+                  if float((gap & sil).sum()) > 0.5 * float(gap.sum())]
+        rec = {"iou": round(iou, 4), "gate": g.get(view, 0.88), "pass": iou >= g.get(view, 0.88) and not closed,
+               "gaps_closed": closed,
                "extra_px": int(extra.sum()), "missing_px": int(miss.sum()),
                "extra_where": _rm_where(view, extra), "missing_where": _rm_where(view, miss),
                "grid_px": [w, h]}
@@ -5300,6 +7267,9 @@ def kit_render_mask_compare(
         if r["extra_where"]:
             parts.append(f"shrink at {r['extra_where']}")
         hint = f"{worst} is furthest below its gate: " + " and ".join(parts)
+        shut = {v: r2["gaps_closed"] for v, r2 in out.items() if r2["gaps_closed"]}
+        if shut:
+            hint = f"open the see-through gaps the reference shows: {shut}. " + (hint if r["iou"] < r["gate"] else "")
     return {"views": out, "pass": ok, "objects": [o.name for o in objs], "fix_first": hint,
             "legend": "diff images: grey = match, red = model sticks out, blue = reference not covered"}
 
@@ -5453,9 +7423,10 @@ def kit_material_recolor(
         return {"error": "mode must be hsv, tint, replace or split_by_color"}
     rgb = None
     if color is not None:
-        if len(color) < 3:
-            return {"error": "color is [r, g, b] in 0..1 (display values)"}
-        rgb = [_rm_srgb_to_linear(max(0.0, min(1.0, float(c)))) for c in color[:3]]
+        try:
+            rgb = [_rm_srgb_to_linear(max(0.0, min(1.0, c))) for c in display_rgb(color)]
+        except ValueError as exc:
+            return {"error": str(exc)}
     if mode in ("tint", "replace") and rgb is None:
         return {"error": f"mode '{mode}' needs color [r, g, b]"}
 
@@ -5561,16 +7532,3852 @@ def kit_material_recolor(
         return {"error": "no material with a Principled BSDF matched"}
     return {"object": ob.name, "mode": mode, "materials": changed}
 
+# --- picture_trace.py ---
+"""
+Reading shapes and colours straight from a picture, for blender-kit v4.4.
+
+  kit_ref_trace       splits a measured picture into its coloured regions and writes the corners of each one
+
+A region keeps one number (P1, P2 ...); mesh_from_outline(trace=[...]) builds plates from them, so nobody has to read
+pixel positions off a picture by eye. For a part of several colours mesh_from_outline(points_px=[...], snap_px=6) takes
+rough corners and follows the visible edges between them.
+"""
+import json
+import math
+import zlib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import bpy
+    from mathutils import Vector
+except ImportError:
+    bpy = None
+    Vector = None
+
+_PT_SHADES = ("merge", "keep")
+
+
+# ---------------------------------------------------------------- colour and picture helpers
+def _pt_lab(rgb):
+    """Display (sRGB) values -> CIE Lab, where equal distances look equally different."""
+    c = np.clip(rgb, 0, 1)
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    xyz = lin @ np.array([[0.4124, 0.2126, 0.0193], [0.3576, 0.7152, 0.1192], [0.1805, 0.0722, 0.9505]], dtype=lin.dtype) / np.array([0.95047, 1.0, 1.08883], dtype=lin.dtype)
+    f = np.where(xyz > 0.008856, np.cbrt(np.maximum(xyz, 1e-9)), 7.787 * xyz + 16 / 116)
+    return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], axis=-1)
+
+
+def _pt_hex(c) -> str:
+    return "#" + "".join(f"{int(round(255 * min(1.0, max(0.0, float(v))))):02X}" for v in c[:3])
+
+
+def _pt_zoom(a, f: int):
+    """Enlarge by a whole number with a cubic curve (h, w, c)."""
+    if f == 1:
+        return a
+    for ax in (0, 1):
+        n = a.shape[ax]
+        x = (np.arange(n * f) + 0.5) / f - 0.5
+        i = np.floor(x).astype(int)
+        t = (x - i).astype(a.dtype)
+        w = [((-0.5 * t + 1.0) * t - 0.5) * t, (1.5 * t - 2.5) * t * t + 1.0, ((-1.5 * t + 2.0) * t + 0.5) * t, (0.5 * t - 0.5) * t * t]
+        shape = [1] * a.ndim
+        shape[ax] = -1
+        a = sum(np.take(a, np.clip(i + k - 1, 0, n - 1), axis=ax) * w[k].reshape(shape) for k in range(4))
+    return a
+
+
+def _pt_calm(rgb, r: int = 2, tol: float = 0.09):
+    """Remove noise and picture compression without softening borders between colours."""
+    h, w, _ = rgb.shape
+    p = np.pad(rgb, ((r, r), (r, r), (0, 0)), mode="edge")
+    total, weight = np.zeros_like(rgb), np.zeros((h, w, 1), rgb.dtype)
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            q = p[r + dy:r + dy + h, r + dx:r + dx + w]
+            k = np.exp(-((q - rgb) ** 2).sum(axis=2, keepdims=True) / (2 * tol * tol) - (dx * dx + dy * dy) / (2.0 * r * r)).astype(rgb.dtype)
+            total += q * k
+            weight += k
+    return total / weight
+
+
+def _pt_box(a, r: int):
+    """Mean over a square of 2r+1 pixels."""
+    if r < 1:
+        return a
+    for ax in (0, 1):
+        n = a.shape[ax]
+        pad = [(0, 0)] * a.ndim
+        pad[ax] = (r + 1, r)
+        c = np.cumsum(np.pad(a, pad, mode="edge"), axis=ax, dtype=np.float64)
+        a = ((np.take(c, range(2 * r + 1, 2 * r + 1 + n), axis=ax) - np.take(c, range(0, n), axis=ax)) / (2 * r + 1)).astype(np.float32)
+    return a
+
+
+def _pt_family(a, b) -> bool:
+    """Two Lab colours that are the same paint in light and shadow."""
+    ca, cb = math.hypot(a[1], a[2]), math.hypot(b[1], b[2])
+    if ca < 11 and cb < 11:
+        return abs(a[0] - b[0]) < 45
+    if ca >= 11 and cb >= 11:
+        turn = abs((math.atan2(a[2], a[1]) - math.atan2(b[2], b[1]) + math.pi) % (2 * math.pi) - math.pi)
+        return math.degrees(turn) < 14 and abs(a[0] - b[0]) < 45
+    return math.dist(a, b) < 9
+
+
+def _pt_colours(lab, k: int, merge: float):
+    """k-means in Lab, then colours closer than merge become one. Returns the centres."""
+    rng = np.random.RandomState(7)
+    x = lab[rng.choice(len(lab), min(len(lab), 14000), replace=False)].astype(np.float64)
+    c = [x[rng.randint(len(x))]]
+    d = ((x - c[0]) ** 2).sum(axis=1)
+    for _ in range(k - 1):
+        if d.max() < 9:
+            break
+        c.append(x[rng.choice(len(x), p=d / d.sum())])
+        d = np.minimum(d, ((x - c[-1]) ** 2).sum(axis=1))
+    c = np.array(c)
+    for _ in range(25):
+        near = ((x[:, None] - c[None]) ** 2).sum(axis=2).argmin(axis=1)
+        new = np.array([x[near == i].mean(axis=0) if (near == i).any() else c[i] for i in range(len(c))])
+        if np.abs(new - c).max() < 0.05:
+            break
+        c = new
+    size = np.bincount(near, minlength=len(c)).astype(float)
+    c, size = [v for v, s in zip(c, size) if s], [s for s in size if s]
+    while len(c) > 1:
+        pairs = [(math.dist(c[i], c[j]), i, j) for i in range(len(c)) for j in range(i + 1, len(c))]
+        dist, i, j = min(pairs)
+        if dist >= merge:
+            break
+        c[i] = (c[i] * size[i] + c[j] * size[j]) / (size[i] + size[j])
+        size[i] += size[j]
+        del c[j], size[j]
+    return np.array(c)
+
+
+def _pt_rare(lab, centres, least: int, most: int = 8):
+    """Colours only a few pixels have (the dark of a face, an eye) drown in the big groups: add them, the largest first."""
+    for _ in range(most):
+        near = _pt_assign(lab, centres)
+        far = lab[((lab - centres[near]) ** 2).sum(axis=1) > 13.0 ** 2]
+        if len(far) < least:
+            break
+        c = _pt_colours(far, 4, 9.0)
+        got = _pt_assign(far, c)
+        near = ((far - c[got]) ** 2).sum(axis=1) < 11.0 ** 2
+        size = np.bincount(got[near], minlength=len(c))
+        if size.max() < least:
+            break
+        centres = np.vstack([centres, c[int(size.argmax())]])
+    return centres
+
+
+def _pt_paints(centres, size) -> List[int]:
+    """Which colours are one material in light and shadow: for every colour the number of the biggest one of its paint."""
+    paint = list(range(len(centres)))
+    order = np.argsort(-np.asarray(size)).tolist()
+    for a in order:
+        for b in order:
+            if a != b and paint[b] == b and paint[a] == a and _pt_family(centres[a], centres[b]):
+                paint[b] = a
+
+    def top(i):
+        return i if paint[i] == i else top(paint[i])
+    return [top(i) for i in range(len(centres))]
+
+
+def _pt_strong(centres, size):
+    """For every colour the full tone of its paint: the haze of a yellow light is yellow, only weaker."""
+    paint, out = _pt_paints(centres, size), np.array(centres, dtype=float)
+    for p in set(paint):
+        mine = [i for i in range(len(centres)) if paint[i] == p]
+        big = [i for i in mine if size[i] >= 0.06 * sum(size[j] for j in mine)] or mine
+        chroma = lambda i: math.hypot(centres[i][1], centres[i][2])
+        best = max(big, key=chroma) if chroma(p) >= 11 else max(big, key=lambda i: size[i])
+        out[mine] = centres[best]
+    return out
+
+
+def _pt_assign(lab, centres):
+    out = np.empty(len(lab), np.int32)
+    for i in range(0, len(lab), 200000):
+        out[i:i + 200000] = ((lab[i:i + 200000, None] - centres[None].astype(lab.dtype)) ** 2).sum(axis=2).argmin(axis=1)
+    return out
+
+
+def _pt_air(rgba, mask):
+    """Lab colour of the plain background round the subject, or None when there is no plain one."""
+    edge = np.zeros_like(mask)
+    edge[:3], edge[-3:], edge[:, :3], edge[:, -3:] = True, True, True, True
+    px = rgba[(edge | ~mask) & (rgba[..., 3] > 0.5)][:, :3]
+    if len(px) < 40:
+        return None
+    lab = _pt_lab(px.astype(np.float64))
+    mid = np.median(lab, axis=0)
+    return mid if float(np.percentile(np.abs(lab - mid).max(axis=1), 70)) < 6 else None
+
+
+def _pt_slope(lab, zoom: int):
+    """How fast the colour changes, in Lab units per pixel of the original picture."""
+    p = np.pad(lab, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    dx, dy = p[1:-1, 2:] - p[1:-1, :-2], p[2:, 1:-1] - p[:-2, 1:-1]
+    return np.sqrt((dx * dx + dy * dy).sum(axis=2)) * 0.5 * zoom
+
+
+def _pt_grow(label, slope, levels):
+    """Numbered cores grow over the soft seams between them; they meet where the colour changes fastest."""
+    free = label < -1
+    for top in levels:
+        for _ in range(60):
+            open_ = free & (slope <= top)
+            if not open_.any():
+                break
+            p = np.pad(label, 1, constant_values=-9)
+            new, hit = label.copy(), np.zeros_like(free)
+            for q in (p[1:-1, :-2], p[1:-1, 2:], p[:-2, 1:-1], p[2:, 1:-1]):
+                take = open_ & ~hit & (q >= -1)
+                new[take] = q[take]
+                hit |= take
+            if not hit.any():
+                break
+            label = new
+            free &= ~hit
+    return label
+
+
+def _pt_pale_paint(lab, inside, air, slope, fill: bool, least: int):
+    """Areas nearly as pale as the background that are paint all the same (a white rocket on a light ground): even, with a
+    colour of their own and an edge all round. A real opening shows the background itself; the haze of a glow fades out."""
+    ids, n = _pt_patches((inside & (((lab - air) ** 2).sum(axis=2) < 11.0 ** 2)).astype(np.int32))
+    size = np.bincount(ids.ravel(), minlength=n)
+    first = np.zeros(n, np.int64)
+    first[ids.ravel()[::-1]] = np.arange(ids.size)[::-1]
+    pale = (((lab - air) ** 2).sum(axis=2) < 11.0 ** 2) & inside
+    out = []
+    for i in np.flatnonzero((size >= least) & pale.ravel()[first]).tolist():
+        here = ids == i
+        own = np.median(lab[here], axis=0)
+        even = float((((lab[here] - own) ** 2).sum(axis=1) < 2.6 ** 2).mean())
+        if not fill and (math.dist(own, air) < 3.0 or even < 0.8):
+            continue
+        rim = (_pt_box(here.astype(np.float32), 2) > 0) & ~here
+        if fill or (rim.any() and np.percentile(slope[rim], 20) >= 12.0):
+            out.append((here, own))
+    return out
+
+
+def _pt_details(lab, label, centres, air, reach: int):
+    """Things too small to have a flat middle (an eye, a thin line, a rivet) are swallowed when the flat areas grow. Find
+    them again: pixels whose colour is clearly another one, and no mixture of the colours that meet around them."""
+    own = np.where((label >= 0)[..., None], centres[np.maximum(label, 0)], lab).astype(np.float32)
+    ys, xs = np.nonzero(((lab - own) ** 2).sum(axis=2) > 17.0 ** 2)
+    if not len(ys):
+        return label
+    p, a = lab[ys, xs], own[ys, xs]
+    d_own = np.sqrt(((p - a) ** 2).sum(axis=1))
+    mixed = np.zeros(len(ys), bool)
+    for j in range(-1 if air is not None else 0, len(centres)):
+        near = _pt_box((label == j).astype(np.float32), reach)[ys, xs] > 0.02
+        if not near.any():
+            continue
+        ab = (np.asarray(air if j < 0 else centres[j], np.float32) - a)
+        ll = (ab ** 2).sum(axis=1)
+        t = np.clip(((p - a) * ab).sum(axis=1) / np.maximum(ll, 1e-6), 0, 1)
+        off = np.sqrt(((p - a - ab * t[:, None]) ** 2).sum(axis=1))
+        mixed |= near & (ll > 1.0) & (t < 0.8) & (off < 9.0 + 0.12 * np.sqrt(ll))      # more than 0.8 is the other colour itself
+    best = _pt_assign(p, centres)
+    d_new = np.sqrt(((p - centres[best]) ** 2).sum(axis=1))
+    good = ~mixed & (d_new < 0.62 * d_own)
+    out = label.copy()
+    out[ys[good], xs[good]] = best[good]
+    return out
+
+
+def _pt_reach(seed, way):
+    """All pixels of way that are connected with seed."""
+    ids, n = _pt_patches((way | seed).astype(np.int32))
+    hit = np.zeros(n, bool)
+    hit[np.unique(ids[seed])] = True
+    return hit[ids] & way
+
+
+# ---------------------------------------------------------------- regions
+def _pt_patches(lab):
+    """Connected areas of one label (4 neighbours): number per pixel, count."""
+    h, w = lab.shape
+    start = np.ones((h, w), bool)
+    start[:, 1:] = lab[:, 1:] != lab[:, :-1]
+    run = np.cumsum(start.ravel()).reshape(h, w) - 1
+    n = int(run[-1, -1]) + 1
+    same = lab[1:] == lab[:-1]
+    pairs = np.unique(np.stack([run[:-1][same], run[1:][same]], axis=1), axis=0)
+    root = list(range(n))
+
+    def find(i):
+        while root[i] != i:
+            root[i] = root[root[i]]
+            i = root[i]
+        return i
+    for a, b in pairs.tolist():
+        a, b = find(a), find(b)
+        if a != b:
+            root[max(a, b)] = min(a, b)
+    ids = np.array([find(i) for i in range(n)])
+    _, ids = np.unique(ids, return_inverse=True)
+    return ids[run], int(ids.max()) + 1
+
+
+def _pt_borders(ids):
+    """{(a, b): length of the border between two patches}, a < b."""
+    out: Dict[Tuple[int, int], int] = {}
+    for p, q in ((ids[:, :-1], ids[:, 1:]), (ids[:-1], ids[1:])):
+        d = p != q
+        if d.any():
+            pair, n = np.unique(np.stack([np.minimum(p[d], q[d]), np.maximum(p[d], q[d])], axis=1), axis=0, return_counts=True)
+            for (a, b), k in zip(pair.tolist(), n.tolist()):
+                out[(a, b)] = out.get((a, b), 0) + k
+    return out
+
+
+def _pt_absorb(lab, smallest: float, thinnest: float):
+    """Specks and hair-thin seams between two colours go to the neighbour they touch most."""
+    for _ in range(12):
+        ids, n = _pt_patches(lab)
+        area = np.bincount(ids.ravel(), minlength=n)
+        first = np.zeros(n, np.int64)
+        first[ids.ravel()[::-1]] = np.arange(ids.size)[::-1]
+        kind = lab.ravel()[first]
+        touch: Dict[int, List[Tuple[int, int]]] = {}
+        for (a, b), k in _pt_borders(ids).items():
+            touch.setdefault(a, []).append((k, b))
+            touch.setdefault(b, []).append((k, a))
+        round_ = np.array([sum(k for k, _ in touch.get(i, [])) for i in range(n)])
+        weak = [i for i in np.argsort(area).tolist() if kind[i] >= 0 and (area[i] < smallest or (round_[i] and 2.0 * area[i] / round_[i] < thinnest)) and touch.get(i)]
+        if not weak:
+            return lab
+        new, moved = kind.copy(), 0
+        taken = set()
+        for i in weak:
+            k, j = max(touch[i], key=lambda q: (kind[q[1]] >= 0, q[0]))   # rather to a colour than to the background
+            if j in taken:                                      # its neighbour moves itself in this round
+                continue
+            if kind[j] < 0 and area[i] >= smallest:             # a thin part that stands alone in the air stays
+                continue
+            new[i] = kind[j]
+            taken.add(i)
+            moved += 1
+        if not moved:
+            return lab
+        lab = new[ids]
+    return lab
+
+
+def _pt_soften(lab, n: int, r: int):
+    """Every pixel takes the colour that rules around it: smooth borders, no speckles."""
+    best, out = np.full(lab.shape, -1.0, np.float32), np.zeros_like(lab)
+    for c in range(-1, n):
+        m = _pt_box(_pt_box((lab == c).astype(np.float32), r), max(1, r - 1))
+        win = m > best
+        best[win], out[win] = m[win], c
+    return out
+
+
+def _pt_scissors(slope, pts, reach: float, rim=None):
+    """The way between marked points that keeps to visible edges, never further than reach pixels from the straight line.
+    rim: the outline of the whole subject; where it runs within reach it wins over the lines inside."""
+    import heapq
+    h, w = slope.shape
+    cost = 1.0 / (0.6 + np.minimum(slope, 40.0))
+    if rim is not None:
+        cost = np.where(rim, 0.006, cost)
+    way: List[Tuple[int, int]] = []
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        a = (min(h - 1, max(0, int(round(y0)))), min(w - 1, max(0, int(round(x0)))))
+        b = (min(h - 1, max(0, int(round(y1)))), min(w - 1, max(0, int(round(x1)))))
+        dy, dx = b[0] - a[0], b[1] - a[1]
+        ln = max(1.0, math.hypot(dy, dx))
+        best, came, todo = {a: 0.0}, {}, [(0.0, a)]
+        while todo:
+            d, c = heapq.heappop(todo)
+            if c == b:
+                break
+            if d > best.get(c, 1e18):
+                continue
+            for sy, sx in ((0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                n = (c[0] + sy, c[1] + sx)
+                if not (0 <= n[0] < h and 0 <= n[1] < w):
+                    continue
+                off = abs((n[0] - a[0]) * dx - (n[1] - a[1]) * dy) / ln
+                along = ((n[0] - a[0]) * dy + (n[1] - a[1]) * dx) / ln
+                if off > reach or along < -reach or along > ln + reach:
+                    continue
+                e = d + (float(cost[n]) + 0.02 + 0.004 * off) * (1.4142 if sy and sx else 1.0)
+                if e < best.get(n, 1e18):
+                    best[n], came[n] = e, c
+                    heapq.heappush(todo, (e, n))
+        step, back = b, [b]
+        while step != a and step in came:
+            step = came[step]
+            back.append(step)
+        way += back[::-1] if back[-1] == a else [a, b]
+    return way
+
+
+_PT_SLOPES: Dict[Any, Any] = {}
+
+
+def _pt_slope_of(info):
+    """The edges of a measured picture (kept, because every part of a figure asks for them), their enlargement, the calm
+    picture and the outline of the subject."""
+    path = Path(info["image"])
+    solid = path.parent / f"trace_{str(info.get('view', '')).lower()}_mask.png"
+    solid = solid if solid.is_file() else Path(info["mask"])
+    key = (str(path), path.stat().st_mtime_ns, solid.stat().st_mtime_ns)
+    if key not in _PT_SLOPES:
+        rgba = _rm_read_rgba(str(path))
+        h, w = rgba.shape[:2]
+        zoom = max(1, min(4, int(round(1300.0 / max(h, w)))))
+        rgb = rgba[..., :3] * rgba[..., 3:4] + (1 - rgba[..., 3:4])
+        calm = _pt_calm(_pt_calm(rgb.astype(np.float32), 2, 0.09), 1, 0.05)
+        _PT_SLOPES.clear()
+        mask = np.repeat(np.repeat(_rm_read_mask(str(solid)), zoom, axis=0), zoom, axis=1)
+        soft = _pt_box(mask.astype(np.float32), zoom)
+        rim = np.abs(soft - 0.5) < 0.5 / max(1, zoom)           # a line one or two pixels wide along its outline
+        _PT_SLOPES[key] = (_pt_slope(_pt_lab(np.clip(_pt_zoom(calm, zoom), 0, 1)), zoom), zoom, calm, rim)
+    return _PT_SLOPES[key]
+
+
+def _pt_trim(q, knees, reach: int, closed: bool):
+    """Take out the small detours to rough corners that lie beside the edge: there and back on nearly the same way."""
+    n = len(q)
+    keep = np.ones(n, bool)
+    most = min(int(2.2 * reach), n // 4 if closed else n - 1)
+    for k in knees:
+        i, j = np.arange(0, most + 1), np.arange(0, most + 1)
+        if not closed:
+            i, j = i[i <= k], j[k + j < n]
+        a, b = q[(k - i) % n], q[(k + j) % n]
+        near = np.argwhere(((a[:, None] - b[None]) ** 2).sum(axis=2) <= 2.3)
+        i, j = near[near.sum(axis=1).argmax()]
+        if i + j > 2:
+            keep[np.arange(k - i + 1, k + j) % n] = False
+    return q[keep]
+
+
+def _pt_snap(info, pts, reach: float, straight: Sequence[int], tol: float):
+    """Rough corners round a part -> the exact outline: every side follows the visible edge beside it.
+    Sides named in straight (side i runs from corner i to the next) stay as they are, with both their corners: there the
+    picture hides the part, or two parts of one colour touch."""
+    slope, zoom, _, rim = _pt_slope_of(info)
+    h, w = slope.shape
+    n = len(pts)
+    free = {int(i) % n for i in straight}
+    r = max(1, int(round(reach * zoom)))
+    R = int(math.ceil(1.42 * r))                                # two sides that are r off put their corner 1.42 r off
+    near = np.array([[dy, dx] for dy in range(-R, R + 1) for dx in range(-R, R + 1) if dy * dy + dx * dx <= R * R])
+    far = np.hypot(near[:, 0], near[:, 1]) / R
+    P = []
+    for i, (x, y) in enumerate(pts):
+        X, Y = x * zoom, y * zoom
+        if i not in free and (i - 1) % n not in free:           # the corner itself moves onto the edge
+            q = near + (int(Y), int(X))
+            ok = (q[:, 0] >= 0) & (q[:, 0] < h) & (q[:, 1] >= 0) & (q[:, 1] < w)
+            if ok.any():
+                cy, cx = np.clip(q[:, 0], 0, h - 1), np.clip(q[:, 1], 0, w - 1)
+                score = np.where(ok, np.minimum(slope[cy, cx], 30) / 30 + 0.8 * rim[cy, cx] - 0.75 * far, -9)
+                q = near[far * R <= max(1.0, 0.75 * zoom)] + q[int(score.argmax())]     # and from there to the middle of the edge
+                cy, cx = np.clip(q[:, 0], 0, h - 1), np.clip(q[:, 1], 0, w - 1)
+                k = int((slope[cy, cx] * (1.0 + rim[cy, cx])).argmax())
+                Y, X = cy[k] + 0.5, cx[k] + 0.5
+        P.append((X, Y))
+    weak, runs = [], []
+    for i in range(n):
+        a, b = P[i], P[(i + 1) % n]
+        if i in free:
+            runs.append((True, [a, b]))
+            continue
+        way = _pt_scissors(slope, [a, b], r, rim)
+        if np.median([max(slope[c], 40.0 * rim[c]) for c in way]) < 4.0:
+            weak.append(i)
+        runs.append((False, [(c[1] + 0.5, c[0] + 0.5) for c in way]))
+    start = next((i for i in range(n) if runs[i][0]), None)
+    if start is not None:
+        runs = runs[start:] + runs[:start]
+    chains, cur, knees = [], [], []
+    for fixed, way in runs:
+        if fixed:
+            if cur:
+                chains.append((False, cur, knees))
+            chains.append((True, way, []))
+            cur, knees = [], []
+        elif cur:
+            knees = knees + [len(cur) - 1]
+            cur = cur + way[1:]
+        else:
+            cur = list(way)
+    if cur:
+        chains.append((False, cur, knees))
+    out: List[Tuple[float, float]] = []
+    whole = len(chains) == 1 and not chains[0][0]
+    for fixed, way, knees in chains:
+        if fixed:
+            out.append(way[0])
+            continue
+        q = np.array(way, np.float64)
+        if whole and math.dist(q[0], q[-1]) < 1e-6:
+            q, knees = q[:-1], [0] + knees
+        q = _pt_trim(q, knees, R, whole)
+        if len(q) > 6:                                          # the way runs along pixels: round its steps off
+            f = np.pad(q, ((2, 2), (0, 0)), mode="wrap" if whole else "edge")
+            f = (f[:-4] + f[1:-3] * 2 + f[2:-2] * 3 + f[3:-1] * 2 + f[4:]) / 9
+            q = f if whole else np.vstack([q[:1], f[1:-1], q[-1:]])
+        if whole:                                               # a closed outline starts at its farthest point: surely a corner
+            k = int(np.hypot(*(q - q.mean(axis=0)).T).argmax())
+            q = np.vstack([q[k:], q[:k + 1]])
+        fine = _pt_few(q, whole, tol * zoom, (1.5 + tol) * zoom)
+        out += [tuple(c) for c in fine[:-1]]
+    out = [(x / zoom, y / zoom) for x, y in out]
+    return [q for i, q in enumerate(out) if math.dist(q, out[i - 1]) > 0.2], weak
+
+
+# ---------------------------------------------------------------- borders shared by neighbours
+def _pt_line(p, tol: float):
+    """Straight pieces of an open line: indices of the points that stay (Douglas-Peucker)."""
+    keep, todo = {0, len(p) - 1}, [(0, len(p) - 1)]
+    while todo:
+        i, j = todo.pop()
+        if j - i < 2:
+            continue
+        d = p[j] - p[i]
+        ln = math.hypot(d[0], d[1])
+        m = p[i + 1:j] - p[i]
+        q = np.abs(m[:, 0] * d[1] - m[:, 1] * d[0]) / ln if ln > 1e-9 else np.hypot(m[:, 0], m[:, 1])
+        k = int(q.argmax())
+        if q[k] > tol:
+            keep.add(i + 1 + k)
+            todo += [(i, i + 1 + k), (i + 1 + k, j)]
+    return sorted(keep)
+
+
+def _pt_sharpen(p, idx, closed: bool, reach: float):
+    """Corners where the straight pieces really meet: a line through the points of every piece, then their crossings."""
+    fits = []
+    for a, b in zip(idx, idx[1:]):
+        n = b - a
+        cut = max(1, int(round(n * 0.18)))
+        q = p[a + cut:b + 1 - cut] if n >= 6 else p[a:b + 1]
+        c = q.mean(axis=0)
+        if n >= 6:
+            _, _, v = np.linalg.svd(q - c, full_matrices=False)
+            d = v[0]
+        else:
+            d = p[b] - p[a]
+            d = d / max(math.hypot(d[0], d[1]), 1e-9)
+        fits.append((c, d))
+    out = [p[i].copy() for i in idx]
+    last = len(idx) - 1
+
+    def cross(k, f, g):
+        (c0, d0), (c1, d1) = f, g
+        det = d0[0] * d1[1] - d0[1] * d1[0]
+        if abs(det) < 0.17:                                     # nearly one straight line: only move the point onto it
+            t = (out[k] - c0) @ d0
+            q = c0 + d0 * t
+        else:
+            r = c1 - c0
+            q = c0 + d0 * ((r[0] * d1[1] - r[1] * d1[0]) / det)
+        if math.hypot(*(q - p[idx[k]])) <= reach:
+            out[k] = q
+    for k in range(1, last):
+        cross(k, fits[k - 1], fits[k])
+    if closed and len(fits) > 2:
+        cross(0, fits[-1], fits[0])
+        out[-1] = out[0].copy()
+    return np.array(out)
+
+
+def _pt_corners(q, closed: bool, reach: float):
+    """Soft pixels cut every sharp corner off with a tiny slanted side: put the corner back where the two long sides meet."""
+    p = [np.asarray(c, np.float64) for c in (q[:-1] if closed else q)]
+    i = 0
+    while i < len(p) and len(p) > 3:
+        n = len(p)
+        if closed:
+            a, b, c, d = p[(i - 1) % n], p[i], p[(i + 1) % n], p[(i + 2) % n]
+        elif 1 <= i <= n - 3:
+            a, b, c, d = p[i - 1], p[i], p[i + 1], p[i + 2]
+        else:
+            i += 1
+            continue
+        u, m, v = b - a, c - b, d - c
+        lu, lm, lv = math.hypot(*u), math.hypot(*m), math.hypot(*v)
+        if 1e-9 < lm <= 1.6 * reach and min(lu, lv) > max(1.6 * lm, 0.8 * reach):
+            u, v = u / lu, v / lv
+            det, t1, t2 = u[0] * v[1] - u[1] * v[0], u[0] * m[1] - u[1] * m[0], m[0] * v[1] - m[1] * v[0]
+            if abs(det) > 0.42 and t1 * t2 > 0:                 # both turns the same way, at least 25 degrees together
+                r = d - a
+                x = a + u * ((r[0] * v[1] - r[1] * v[0]) / det)
+                if math.hypot(*(x - (b + c) / 2)) <= 1.25 * reach:
+                    p[i] = x
+                    del p[(i + 1) % n]
+                    i = max(0, i - 1)
+                    continue
+        i += 1
+    return np.array(p + [p[0]] if closed else p)
+
+
+def _pt_piece(p, a, b, loose=True):
+    """The straight line that stands for the points a..b of a border: place, direction, largest distance.
+    A bend is shared out evenly to both sides of the line, so one line can stand for a longer piece of it."""
+    n = b - a
+    chord = p[b] - p[a]
+    ln = math.hypot(chord[0], chord[1])
+    if n < 4 or not loose:
+        d = chord / ln if ln > 1e-9 else np.array([1.0, 0.0])
+        m = p[a:b + 1] - p[a]
+        return p[a] + chord * 0.5, d, float(np.abs(m[:, 0] * d[1] - m[:, 1] * d[0]).max()) if ln > 1e-9 else float(np.hypot(m[:, 0], m[:, 1]).max())
+    cut = min(n // 8, 6)                                        # the ends belong to the corners
+    q = p[a + cut:b + 1 - cut]
+    c = q.mean(axis=0)
+    x = q - c
+    ang = 0.5 * math.atan2(2 * float(x[:, 0] @ x[:, 1]), float(x[:, 0] @ x[:, 0] - x[:, 1] @ x[:, 1]))
+    d = np.array([math.cos(ang), math.sin(ang)])
+    if d @ chord < 0:
+        d = -d
+    t, s = x @ d, x[:, 1] * d[0] - x[:, 0] * d[1]
+    span = float(t.max() - t.min())
+    if ln < 0.9 * span:                                         # there and back again: a tip, not a line
+        return c, d, 1e9
+    u = (t / max(1e-9, 0.5 * span)) ** 2
+    u = u - u.mean()
+    shift = float(u @ s) / max(1e-9, float(u @ u)) / 6.0
+    return c + np.array([-d[1], d[0]]) * shift, d, float(np.abs(s - shift).max())
+
+
+def _pt_away(p, q):
+    """How far the points p lie from the line through the corners q."""
+    a, d = q[:-1], q[1:] - q[:-1]
+    ll = np.maximum((d ** 2).sum(axis=1), 1e-12)
+    best = np.full(len(p), 1e18)
+    for k in range(len(a)):
+        r = p - a[k]
+        t = np.clip((r @ d[k]) / ll[k], 0, 1)
+        best = np.minimum(best, ((r - t[:, None] * d[k]) ** 2).sum(axis=1))
+    return np.sqrt(best)
+
+
+def _pt_few(p, closed: bool, tol: float, reach: float):
+    """A border with as few corners as the tolerance allows; the corners sit where its straight pieces meet."""
+    idx = _pt_line(p, tol)
+    if closed and len(idx) < 4:                                 # never less than a triangle
+        idx = sorted(set(np.linspace(0, len(p) - 1, 5).astype(int).tolist()))
+    old = _pt_corners(_pt_sharpen(p, idx, closed, reach), closed, reach)
+    least = 5 if closed else 3
+    loose = lambda a, b: closed or (a > 0 and b < len(p) - 1)   # both ends of an open border stay where they are
+    e = [None] * len(idx)
+    for k in range(1, len(idx) - 1):
+        e[k] = _pt_piece(p, idx[k - 1], idx[k + 1], loose(idx[k - 1], idx[k + 1]))[2]
+    while len(idx) >= least:
+        k = min(range(1, len(idx) - 1), key=lambda i: e[i])
+        if e[k] > tol:
+            break
+        del idx[k], e[k]
+        for i in (k - 1, k):
+            if 1 <= i < len(idx) - 1:
+                e[i] = _pt_piece(p, idx[i - 1], idx[i + 1], loose(idx[i - 1], idx[i + 1]))[2]
+    fits = [_pt_piece(p, a, b, loose(a, b)) for a, b in zip(idx, idx[1:])]
+    out = [p[i].copy() for i in idx]
+
+    def meet(k, f, g):
+        (c0, d0, _), (c1, d1, _) = f, g
+        det = d0[0] * d1[1] - d0[1] * d1[0]
+        here = p[idx[k]]
+        if abs(det) > 0.02:
+            r = c1 - c0
+            q = c0 + d0 * ((r[0] * d1[1] - r[1] * d1[0]) / det)
+            if math.hypot(*(q - here)) <= reach:
+                out[k] = q
+                return
+        if abs(det) < 0.17:
+            out[k] = 0.5 * (c0 + d0 * ((here - c0) @ d0) + c1 + d1 * ((here - c1) @ d1))
+    for k in range(1, len(idx) - 1):
+        meet(k, fits[k - 1], fits[k])
+    if closed and len(fits) > 2:
+        meet(0, fits[-1], fits[0])
+        out[-1] = out[0].copy()
+    new = _pt_corners(np.array(out), closed, reach)
+    if len(new) < len(old) and _pt_away(p, new).max() <= max(1.35 * tol, _pt_away(p, old).max()):
+        return new
+    return old
+
+
+def _pt_arcs(ids, tol: float, reach: float):
+    """The borders between patches as a net: arcs from junction to junction, each simplified once, so neighbours share it."""
+    g = np.pad(ids, 1, constant_values=-1)
+    h, w = g.shape
+    edges: Dict[int, List[Tuple[int, int, int]]] = {}
+    key = lambda y, x: y * (w + 1) + x
+
+    def add(ys, xs, up):
+        for y, x in zip(ys.tolist(), xs.tolist()):
+            if up:                                              # between (y, x) and (y, x + 1): a vertical piece, going down
+                a, b, left, right = key(y, x + 1), key(y + 1, x + 1), int(g[y, x + 1]), int(g[y, x])
+            else:                                               # between (y, x) and (y + 1, x): a horizontal piece, going right
+                a, b, left, right = key(y + 1, x), key(y + 1, x + 1), int(g[y, x]), int(g[y + 1, x])
+            edges.setdefault(a, []).append((b, left, right))
+            edges.setdefault(b, []).append((a, right, left))
+    add(*np.nonzero(g[:, 1:] != g[:, :-1]), True)
+    add(*np.nonzero(g[1:] != g[:-1]), False)
+    knots = {v for v, e in edges.items() if len(e) != 2}
+    done, arcs = set(), []
+
+    def walk(a, step):
+        chain, (b, left, right) = [a], step
+        done.add((a, b))
+        done.add((b, a))
+        while True:
+            chain.append(b)
+            if b in knots or b == chain[0]:
+                return chain, left, right
+            nxt = next((e for e in edges[b] if (b, e[0]) not in done), None)
+            if nxt is None:
+                return chain, left, right
+            done.add((b, nxt[0]))
+            done.add((nxt[0], b))
+            b = nxt[0]
+    for a in sorted(knots):
+        for e in edges[a]:
+            if (a, e[0]) not in done:
+                arcs.append(walk(a, e))
+    for a in sorted(edges):
+        for e in edges[a]:
+            if (a, e[0]) not in done:
+                arcs.append(walk(a, e))
+    out = []
+    for chain, left, right in arcs:
+        p = np.array([(v % (w + 1) - 1.0, v // (w + 1) - 1.0) for v in chain])     # x, y in pixels of the picture, corner = whole number
+        closed = chain[0] == chain[-1]
+        if closed:                                              # start at a real corner: the point furthest from the middle
+            q = p[:-1]
+            k = int(((q - q.mean(axis=0)) ** 2).sum(axis=1).argmax())
+            p = np.vstack([q[k:], q[:k + 1]])
+        s = p.copy()
+        if len(p) > 4:                                          # the staircase of the pixels becomes a line
+            for _ in range(2):
+                m = s.copy()
+                m[1:-1] = (s[:-2] + 2 * s[1:-1] + s[2:]) / 4
+                s = m
+        q = _pt_few(s, closed, tol, reach)
+        q[0], q[-1] = (q[0], q[0]) if closed else (p[0], p[-1])
+        out.append({"start": chain[0] if not closed else ("loop", len(out)), "end": chain[-1] if not closed else ("loop", len(out)), "points": q, "left": left, "right": right})
+    return out
+
+
+def _pt_loops(arcs, n: int):
+    """Outlines of every patch from the shared arcs: lists of (n x 2) points, the patch on the left (y down)."""
+    by: List[List[Any]] = [[] for _ in range(n)]
+    for a in arcs:
+        if a["left"] >= 0:
+            by[a["left"]].append((a["start"], a["end"], a["points"]))
+        if a["right"] >= 0:
+            by[a["right"]].append((a["end"], a["start"], a["points"][::-1]))
+    out = []
+    for mine in by:
+        starts: Dict[Any, List[int]] = {}
+        for i, (s, _, _) in enumerate(mine):
+            starts.setdefault(s, []).append(i)
+        used, loops = set(), []
+        for i in range(len(mine)):
+            if i in used:
+                continue
+            loop, cur = [], i
+            while cur is not None and cur not in used:
+                used.add(cur)
+                s, e, p = mine[cur]
+                loop.append(p[:-1])
+                if e == mine[i][0]:
+                    break
+                ways = [j for j in starts.get(e, []) if j not in used]
+                if not ways:
+                    break
+                if len(ways) > 1:                               # the patch touches itself in a point: take the tightest turn
+                    d0 = p[-1] - p[-2]
+                    turn = lambda j: (math.atan2(*(mine[j][2][1] - mine[j][2][0])[::-1]) - math.atan2(d0[1], d0[0]) + math.pi) % (2 * math.pi)
+                    ways.sort(key=turn, reverse=True)
+                cur = ways[0]
+            q = np.vstack(loop)
+            if len(q) >= 3:
+                loops.append(q)
+        out.append(loops)
+    return out
+
+
+def _pt_area(p) -> float:
+    x, y = p[:, 0], p[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y))
+
+
+# ---------------------------------------------------------------- numbers on the overview picture
+_PT_FONT = {"0": ("111", "101", "101", "101", "111"), "1": ("010", "110", "010", "010", "111"), "2": ("111", "001", "111", "100", "111"), "3": ("111", "001", "111", "001", "111"),
+            "4": ("101", "101", "111", "001", "001"), "5": ("111", "100", "111", "001", "111"), "6": ("111", "100", "111", "101", "111"), "7": ("111", "001", "010", "010", "010"),
+            "8": ("111", "101", "111", "101", "111"), "9": ("111", "101", "111", "001", "111")}
+
+
+def _pt_number(img, x: int, y: int, text: str, s: int) -> None:
+    """A small number, white on black, its middle at x, y."""
+    w, h = (4 * len(text) - 1) * s, 5 * s
+    x0, y0 = int(x - w / 2), int(y - h / 2)
+    H, W = img.shape[:2]
+    x0, y0 = max(s, min(W - w - s, x0)), max(s, min(H - h - s, y0))
+    img[y0 - s:y0 + h + s, x0 - s:x0 + w + s, :3] = 0.0
+    for i, ch in enumerate(text):
+        for r, row in enumerate(_PT_FONT[ch]):
+            for c, bit in enumerate(row):
+                if bit == "1":
+                    a, b = y0 + r * s, x0 + (4 * i + c) * s
+                    img[a:a + s, b:b + s, :3] = 1.0
+
+
+def _pt_middle(mask) -> Tuple[int, int]:
+    """A point well inside a patch (not simply its centre: that can lie outside a bow)."""
+    ys, xs = np.nonzero(mask)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    m = np.pad(mask[y0:y1, x0:x1], 2).astype(np.float32)
+    r = max(1, int(min(m.shape) // 8))
+    b = _pt_box(_pt_box(m, r), r) * (m > 0)
+    y, x = np.unravel_index(int(b.argmax()), b.shape)
+    return int(x - 2 + x0), int(y - 2 + y0)
+
+
+# ---------------------------------------------------------------- tool: trace
+def kit_ref_trace(
+    asset_name: str,
+    view: str = "FRONT",
+    colors: int = 0,
+    shades: str = "keep",
+    detail: float = 3.0,
+    tol_px: float = 0.5,
+    smallest_px: Optional[float] = None,
+    background: bool = False,
+    max_parts: int = 20,
+    cuts_px: Optional[List[List[List[float]]]] = None,
+    snap_px: float = 4.0,
+) -> Dict[str, Any]:
+    """Split a picture that ref_measure has read into coloured regions with exact corners."""
+    if bpy is None or np is None:
+        return {"error": "ref_trace needs Blender's Python with numpy"}
+    view = str(view or "FRONT").upper()
+    if view not in _RM_VIEWS:
+        return unknown_word("view", view, _RM_VIEWS)
+    if shades not in _PT_SHADES:
+        return unknown_word("shades", shades, _PT_SHADES)
+    if not 0.2 <= float(detail) <= 5:
+        return {"error": "detail must be 0.2-5 (1 = normal, 2 = twice as fine)"}
+    meta = _rm_load_meta(asset_name)
+    info = meta["views"].get(view)
+    if not info:
+        return {"error": f"the {view} picture of '{asset_name}' is not measured yet: ref_measure first", "measured": list(meta["views"])}
+    rgba = _rm_read_rgba(info["image"])
+    mask = _rm_read_mask(info["mask"])
+    h, w = mask.shape
+    zoom = max(1, min(4, int(round(1300.0 / max(h, w)))))
+    rgb = np.clip(_pt_zoom(rgba[..., :3].astype(np.float32), zoom), 0, 1)
+    big = _pt_box(np.repeat(np.repeat(mask, zoom, axis=0), zoom, axis=1).astype(np.float32), zoom) >= 0.5 if zoom > 1 else mask
+    calm = np.clip(_pt_zoom(_pt_calm(_pt_calm(rgba[..., :3].astype(np.float32), 2, 0.09), 1, 0.05), zoom), 0, 1)
+    lab = _pt_lab(calm)
+    inside = big if not background else np.ones_like(big)
+    air = _pt_air(rgba, mask) if not background else None
+    if not inside.any():
+        return {"error": "the mask of this view is empty: measure it again"}
+    fine = float(detail)
+    slope = _pt_slope(lab, zoom)
+    if air is not None:                                         # a glow or a shadow round the subject belongs to the air, not to its outline
+        inside = inside & ~_pt_reach(~inside, inside & (((lab - air) ** 2).sum(axis=2) < 6.0 ** 2))
+    paint_too = _pt_pale_paint(lab, inside, air, slope, info.get("holes_mode") == "fill", max(30, int(0.002 * inside.sum()))) if air is not None else []
+    calm_core = inside & (slope < 5.0)
+    pool = lab[calm_core] if calm_core.sum() > 500 else lab[inside]
+    centres = _pt_colours(pool, int(colors) if colors else 16, 0.01 if colors else (7.0 / fine))
+    if not colors:
+        some = lab[inside & (slope < 9.0)]
+        centres = _pt_rare(some, centres, max(int(10 * zoom * zoom / fine), int(0.0006 * len(some) / fine)))
+    if air is not None:
+        far = np.array([math.dist(c, air) for c in centres])
+        centres = centres[far > 10] if (far > 10).any() else centres
+        if paint_too:
+            centres = np.vstack([centres] + [own[None] for _, own in paint_too])
+    # flat areas get their colour first, the soft seams between two colours are shared out afterwards
+    label = np.full(inside.shape, -9, np.int32)
+    label[~inside] = -1
+    core = inside & (slope < 6.5)
+    near = _pt_assign(lab[core], centres if air is None else np.vstack([centres, air]))
+    near[near == len(centres)] = -1
+    label[core] = near
+    for k, (here, _) in enumerate(paint_too):
+        label[here] = len(centres) - len(paint_too) + k
+    label = _pt_grow(label, slope, (9, 13, 18, 25, 35, 50, 80, 1e9))
+    label[label < -1] = -1
+    label = _pt_details(lab, label, centres, air, max(1, int(round(2.0 * zoom))))
+    if air is not None:                                         # the outline lies where a colour is half way to the background
+        strong = _pt_strong(centres, np.bincount(np.maximum(label, 0).ravel(), minlength=len(centres)))
+        own = strong[np.maximum(label, 0)].astype(lab.dtype)
+        strong_ = np.hypot(own[..., 1], own[..., 2]) > 20
+        pale = (label >= 0) & (((lab - air) ** 2).sum(axis=2) * np.where(strong_, 1.0, 2.9) < ((lab - own) ** 2).sum(axis=2))
+        haze = pale & strong_                                   # inside, only the glow of a strong colour counts as air, not a highlight on white
+        label[_pt_reach(label < 0, pale) | haze] = -1
+        gaps = (label < 0) & ~_pt_reach(~inside, label < 0) & inside
+    else:
+        gaps = np.zeros_like(inside)
+    inside = (label >= 0) | gaps
+    if gaps.any():                                              # enclosed plain background keeps a number of its own
+        centres = np.vstack([centres, air])
+        label[gaps] = len(centres) - 1
+    paint = _pt_paints(centres, np.bincount(label[inside], minlength=len(centres)))
+    if shades == "merge":
+        label[inside] = np.array(paint)[label[inside]]
+    small = float(smallest_px if smallest_px is not None else max(6.0, 0.00012 * mask.sum())) / fine * zoom * zoom
+    label = _pt_absorb(label, small, 1.7 / fine * zoom)
+    label = _pt_soften(label, len(centres), max(1, int(round(0.8 * zoom / fine))))
+    label = _pt_absorb(label, small, 1.5 / fine * zoom)
+    barrier = np.zeros(label.shape, bool)
+    fx, fy, ds = info["crop_px"][0], info["crop_px"][1], float(info["downsample"])
+    if cuts_px:
+        if info["quarter_turns"] or info["flipped"]:
+            return {"error": "cuts_px works for pictures that were measured upright and not mirrored"}
+        for line in cuts_px:
+            try:
+                pts = [((float(q[0]) / ds - fx) * zoom, (float(q[1]) / ds - fy) * zoom) for q in line]
+            except (TypeError, ValueError, IndexError):
+                return {"error": "cuts_px: a list of lines, each [[x, y], [x, y], ...] in pixels of the picture"}
+            if len(pts) < 2:
+                return {"error": "a cut needs at least two points"}
+            for (y, x) in _pt_scissors(slope, pts, max(1.0, float(snap_px)) * zoom):
+                barrier[y, x] = True
+                barrier[min(y + 1, label.shape[0] - 1), x] = True   # closed for 4 neighbours
+        barrier &= label >= 0
+    walled = label.copy()
+    walled[barrier] = 10 ** 6 + np.arange(int(barrier.sum()))
+    ids, n = _pt_patches(walled)
+    if barrier.any():                                           # the line itself belongs to the two sides, half and half
+        ids = np.where(barrier, -9, ids)
+        ids = _pt_grow(ids, np.zeros_like(slope), (1,))
+        area = np.bincount(ids.ravel(), minlength=n)
+        tiny = area < small                                     # crumbs beside the line go to the neighbour they touch most
+        for (a, b), k in sorted(_pt_borders(ids).items(), key=lambda q: q[1]):
+            for u, v in ((a, b), (b, a)):
+                if tiny[u] and not tiny[v] and label.ravel()[np.flatnonzero(ids.ravel() == v)[0]] >= 0:
+                    ids[ids == u] = v
+        _, ids = np.unique(ids, return_inverse=True)
+        ids = ids.reshape(label.shape)
+        n = int(ids.max()) + 1
+    arcs = _pt_arcs(ids, max(0.2, float(tol_px)) * zoom, (2.0 + float(tol_px)) * zoom)
+    loops = _pt_loops(arcs, n)
+    area = np.bincount(ids.ravel(), minlength=n)
+    first = np.zeros(n, np.int64)
+    first[ids.ravel()[::-1]] = np.arange(ids.size)[::-1]
+    kind = label.ravel()[first]
+    keep = [i for i in np.argsort(-area).tolist() if area[i] and kind[i] >= 0 and loops[i]]
+    names = {i: f"P{k + 1}" for k, i in enumerate(keep)}
+    m, anchor, turn = float(info["m_per_px"]), info["anchor_px"], info.get("turn_deg", 0.0)
+    flat_rgb, flat_ids = rgb.reshape(-1, 3), ids.ravel()
+    sort = np.argsort(flat_ids, kind="stable")
+    cuts = np.searchsorted(flat_ids[sort], np.arange(n + 1))
+    core = (_pt_box((label >= 0).astype(np.float32), 1) > 0.99).ravel()
+    parts = []
+    for i in keep:
+        px = sort[cuts[i]:cuts[i + 1]]
+        inner = px[core[px]]
+        col = np.median(flat_rgb[inner if len(inner) > 12 else px], axis=0)
+        outer = max(loops[i], key=lambda p: abs(_pt_area(p)))
+        holes = [p for p in loops[i] if p is not outer]
+        lo, hi = outer.min(axis=0) / zoom, outer.max(axis=0) / zoom
+        mid = (px % ids.shape[1]).mean() / zoom, (px // ids.shape[1]).mean() / zoom
+        parts.append({"id": names[i], "color": _pt_hex(np.clip(col, 0, 1)), "paint": int(paint[kind[i]]), "area_px": round(float(area[i]) / zoom ** 2, 1),
+                      "box_px": [round(float(v), 1) for v in (*lo, *hi)], "mid_px": [round(float(v), 1) for v in mid], "corners": len(outer),
+                      **({"see_through": True} if float(gaps.ravel()[px].mean()) > 0.6 else {}),
+                      "outline_px": np.round(outer / zoom, 3).tolist(), "holes_px": [np.round(p / zoom, 3).tolist() for p in holes]})
+    touch: Dict[str, List[str]] = {}
+    for (a, b), k in sorted(_pt_borders(ids).items(), key=lambda q: -q[1]):
+        if a in names and b in names:
+            touch.setdefault(names[a], []).append(names[b])
+            touch.setdefault(names[b], []).append(names[a])
+    ax = float(anchor[0])
+    for p in parts:
+        p["touches"] = touch.get(p["id"], [])[:8]
+        lo_x, _, hi_x, _ = p["box_px"]
+        p["middle"] = bool(lo_x < ax < hi_x and abs((lo_x + hi_x) / 2 - ax) < 0.12 * (hi_x - lo_x) + 3)
+        best = None
+        for q in parts:
+            if q is not p and q["paint"] == p["paint"] and 0.62 < q["area_px"] / p["area_px"] < 1.6 and abs(q["mid_px"][1] - p["mid_px"][1]) < 0.03 * h + 2:
+                d = abs((q["mid_px"][0] + p["mid_px"][0]) / 2 - ax)
+                if d < 0.05 * w + 2 and (best is None or d < best[0]):
+                    best = (d, q["id"])
+        p["twin"] = best[1] if best and not p["middle"] else None
+    paints = []
+    for k in sorted({p["paint"] for p in parts}, key=lambda k: -sum(p["area_px"] for p in parts if p["paint"] == k)):
+        mine = [p for p in parts if p["paint"] == k]
+        big_one = max(mine, key=lambda p: p["area_px"])
+        paints.append({"paint": f"C{len(paints) + 1}", "color": big_one["color"], "share": round(sum(p["area_px"] for p in mine) / max(1.0, sum(p["area_px"] for p in parts)), 3), "parts": len(mine)})
+        for p in mine:
+            p["paint_name"] = f"C{len(paints)}"
+    for p in parts:
+        p["paint"] = p.pop("paint_name")
+    rdir = _rm_ref_dir(asset_name)
+    path = rdir / f"trace_{view.lower()}.json"
+    solid = (label >= 0) & ~gaps                                # the object alone: without glow, haze and the background seen through it
+    cover = solid[:h * zoom, :w * zoom].reshape(h, zoom, w, zoom).mean(axis=(1, 3)) >= 0.5
+    only = np.zeros((h, w, 4), np.float32)
+    only[..., :3], only[..., 3] = cover[..., None], 1.0
+    mask_file = _rm_write_png(rdir / f"trace_{view.lower()}_mask.png", only)
+    path.write_text(json.dumps({"asset": asset_name, "view": view, "pixels": "of the cut-out picture; in your picture: (x + crop_px[0]) * downsample, (y + crop_px[1]) * downsample",
+                                "crop_px": info.get("crop_px", [0, 0]), "downsample": info.get("downsample", 1), "stamp": zlib.crc32(repr([(p["id"], p["outline_px"]) for p in parts]).encode()), "mask": mask_file, "size_px": [w, h], "m_per_px": m, "anchor_px": list(anchor), "turn_deg": turn, "paints": paints, "parts": parts}), encoding="utf-8")
+    # overview: flat colours, dark borders, numbers
+    pic = np.ones((*ids.shape, 4), np.float32)
+    table = np.ones((n, 3), np.float32)
+    for i, p in zip(keep, parts):
+        table[i] = [int(p["color"][q:q + 2], 16) / 255 for q in (1, 3, 5)]
+    pic[..., :3] = table[ids]
+    line = np.zeros(ids.shape, bool)
+    line[:, 1:] |= ids[:, 1:] != ids[:, :-1]
+    line[1:] |= ids[1:] != ids[:-1]
+    pic[line, :3] = 0.12
+    for i, p in list(zip(keep, parts))[:80]:
+        x, y = _pt_middle(ids == i)
+        _pt_number(pic, x, y, p["id"][1:], 2 if zoom > 1 or max(h, w) > 900 else 1)
+    overview = _rm_write_png(rdir / f"trace_{view.lower()}.png", pic)
+    show = [{k: p[k] for k in ("id", "color", "paint", "box_px", "corners", "touches", "see_through") if p.get(k)} | {"box_px": _rm_box_to_source(info, p["box_px"])} | ({"twin": p["twin"]} if p["twin"] else {}) | ({"middle": True} if p["middle"] else {}) for p in parts[:max(1, int(max_parts))]]
+    return {"asset": asset_name, "view": view, "parts": len(parts), "corners": sum(p["corners"] for p in parts), "paints": paints, "largest": show, "overview": overview, "file": str(path),
+            "next": "look at the overview (the 80 largest regions carry their numbers). Then build the parts: mesh_from_outline(name=..., asset_name=..., points_px=<rough corners>, snap_px=4) "
+                    "follows the edges of the picture; trace=\"P5\" or trace=\"C2\" with inside_px=<rough line> takes regions as they are. When all parts stand: material_from_ref paints the "
+                    "drawing on them. Fewer, larger regions: shades=\"merge\", detail=1"}
+
+
+def _pt_load(asset_name: str, view: str) -> Optional[Dict[str, Any]]:
+    path = _rm_ref_dir(asset_name) / f"trace_{view.lower()}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if data.get("mask"):
+        data["mask"] = str(path.parent / Path(data["mask"]).name)
+    return data
+
+
+# ---------------------------------------------------------------- plates from traced regions
+def _pt_select(asset_name: Optional[str], view: str, trace, inside_px=None) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """The regions with these numbers: P7, a paint (C2) or 'all' (without the see-through ones); with inside_px only
+    those that lie mostly inside this rough line, given in pixels of the picture."""
+    data = _pt_load(asset_name, view) if asset_name else None
+    if data is None:
+        return None, [], {"error": f"trace needs a traced picture: ref_measure, then ref_trace(asset_name=..., view=\"{view}\"), and the same asset_name here"}
+    table = {p["id"]: p for p in data["parts"]}
+    out, wrong = {}, []
+    for t in ([trace] if isinstance(trace, str) else list(trace)):
+        t = str(t).strip()
+        if t.upper() in table:
+            out[t.upper()] = table[t.upper()]
+        elif t.lower() == "all" or any(t.upper() == c["paint"] for c in data["paints"]):
+            for p in data["parts"]:
+                if not p.get("see_through") and (t.lower() == "all" or p["paint"] == t.upper()):
+                    out[p["id"]] = p
+        else:
+            wrong.append(t)
+    if wrong or not out:
+        return data, [], {"error": f"no such region: {wrong or trace}", "regions": [p["id"] for p in data["parts"]][:120], "paints": [c["paint"] for c in data["paints"]]}
+    if inside_px:
+        info = _rm_load_meta(asset_name)["views"][view]
+        ds, (cx, cy) = float(info["downsample"]), info["crop_px"][:2]
+        w, h = data["size_px"]
+        lasso = _rm_polygon_mask([(float(q[0]) / ds - cx, float(q[1]) / ds - cy) for q in inside_px], h, w)
+        share = lasso.cumsum(axis=0).cumsum(axis=1).astype(np.float64)
+        share = np.pad(share, ((1, 0), (1, 0)))
+        for key, p in list(out.items()):
+            x0, y0, x1, y1 = p["box_px"]
+            a, b, c, d = max(0, int(x0)), max(0, int(y0)), min(w, int(math.ceil(x1))), min(h, int(math.ceil(y1)))
+            box = share[d, c] - share[b, c] - share[d, a] + share[b, a]
+            if box <= 0:
+                del out[key]
+            elif box < 0.98 * (c - a) * (d - b):                # partly inside: count its own pixels
+                own = _rm_polygon_mask(p["outline_px"], h, w)
+                if (own & lasso).sum() < 0.6 * max(1, own.sum()):
+                    del out[key]
+        if not out:
+            return data, [], {"error": "no traced region lies inside inside_px (corners of a rough line round the part, in pixels of the picture)"}
+    return data, list(out.values()), None
+
+
+def _pt_inside(loops, x: float, y: float) -> bool:
+    hit = False
+    for p in loops:
+        n = len(p)
+        for i in range(n):
+            (x1, y1), (x2, y2) = p[i], p[(i + 1) % n]
+            if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+                hit = not hit
+    return hit
+
+
+def _pt_chain(edges, net) -> List[List[int]]:
+    """Directed edges -> closed loops; straight corners in between are left out."""
+    after: Dict[int, List[int]] = {}
+    for a, b in edges:
+        after.setdefault(a, []).append(b)
+    out = []
+    while after:
+        s = next(iter(after))
+        lp, cur, was = [], s, None
+        while cur in after:
+            ways = after[cur]
+            if len(ways) > 1 and was is not None:               # the area touches itself in a point: take the tightest turn
+                d0 = math.atan2(net[cur][1] - net[was][1], net[cur][0] - net[was][0])
+                ways.sort(key=lambda j: (math.atan2(net[j][1] - net[cur][1], net[j][0] - net[cur][0]) - d0 + math.pi) % (2 * math.pi))
+            nxt = ways.pop()
+            if not ways:
+                del after[cur]
+            lp.append(cur)
+            was, cur = cur, nxt
+            if cur == s:
+                break
+        if len(lp) >= 3:
+            slim = []
+            for i, v in enumerate(lp):
+                p, q, r = net[lp[i - 1]], net[v], net[lp[(i + 1) % len(lp)]]
+                ln = math.dist(p, r)
+                if ln < 1e-9 or abs((r[0] - p[0]) * (q[1] - p[1]) - (r[1] - p[1]) * (q[0] - p[0])) / ln > 0.12:
+                    slim.append(v)
+            if len(slim) >= 3:
+                out.append(slim)
+    return out
+
+
+def _pt_mesh_net(net, loops, extra):
+    """Triangles over an area with holes: corner numbers in, corner numbers out. extra = numbers of points inside it."""
+    from mathutils.geometry import delaunay_2d_cdt
+    use = sorted({i for lp in loops for i in lp} | set(extra))
+    at = {v: k for k, v in enumerate(use)}
+    pts = [Vector((float(net[i][0]), float(net[i][1]))) for i in use]
+    edges = [(at[a], at[b]) for lp in loops for a, b in zip(lp, lp[1:] + lp[:1]) if a != b]
+    co, _, faces, src, _, _ = delaunay_2d_cdt(pts, edges, [], 0, 1e-5)
+    area = [[(float(net[i][0]), float(net[i][1])) for i in lp] for lp in loops]
+    out = []
+    for f in faces:
+        c = sum((co[i] for i in f), Vector((0.0, 0.0))) / len(f)
+        if not _pt_inside(area, c.x, c.y):
+            continue
+        tri = []
+        for i in f:
+            if src[i]:
+                tri.append(use[src[i][0]])
+            else:                                               # two borders crossed: a new corner
+                net.append((co[i].x, co[i].y))
+                src[i].append(len(use))
+                use.append(len(net) - 1)
+                tri.append(len(net) - 1)
+        if len(set(tri)) == 3:
+            (x0, y0), (x1, y1), (x2, y2) = (net[i][:2] for i in tri)
+            if abs((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)) > 1e-4:
+                out.append(tuple(tri))
+    return out
+
+
+class _PtBody:
+    """The round body whose outline is the given area: its middle line and half width along its length."""
+
+    def __init__(self, loops, spine: Optional[Sequence[Sequence[float]]], ratio: Optional[float], thick_px: Optional[float]):
+        pts = [q for lp in loops for q in lp]
+        x0, x1, y0, y1 = min(q[0] for q in pts), max(q[0] for q in pts), min(q[1] for q in pts), max(q[1] for q in pts)
+        step = max(0.25, max(x1 - x0, y1 - y0) / 220.0)
+        gx, gy = np.meshgrid(np.arange(x0 + step / 2, x1, step), np.arange(y0 + step / 2, y1, step))
+        hit = np.zeros(gx.shape, bool)
+        for lp in loops:
+            p = np.array(lp)
+            q = np.roll(p, -1, axis=0)
+            for (ax, ay), (bx, by) in zip(p, q):
+                up = (ay > gy) != (by > gy)
+                if up.any():
+                    hit ^= up & (gx < (bx - ax) * (gy - ay) / ((by - ay) or 1e-12) + ax)
+        x, y = gx[hit], gy[hit]
+        c = np.array([x.mean(), y.mean()])
+        if spine and len(spine) >= 2:
+            d = np.array(spine[-1], float) - np.array(spine[0], float)
+        else:
+            val, vec = np.linalg.eigh(np.cov(np.stack([x, y])))
+            d = vec[:, 1] if val[1] > 1.8 * max(val[0], 1e-9) else np.array([0.0, 1.0])   # nearly as wide as long: upright
+        self.d = d / max(math.hypot(*d), 1e-9)
+        self.n = np.array([-self.d[1], self.d[0]])
+        self.c = c
+        s, u = (x - c[0]) * self.d[0] + (y - c[1]) * self.d[1], (x - c[0]) * self.n[0] + (y - c[1]) * self.n[1]
+        self.s0, self.s1 = float(s.min()), float(s.max())
+        k = max(6, min(40, int((self.s1 - self.s0) / (2.5 * step))))
+        bins = np.minimum(((s - self.s0) / max(self.s1 - self.s0, 1e-9) * k).astype(int), k - 1)
+        lo, hi = np.full(k, np.inf), np.full(k, -np.inf)
+        np.minimum.at(lo, bins, u)
+        np.maximum.at(hi, bins, u)
+        ok = np.isfinite(lo)
+        pos = np.arange(k)
+        lo, hi = np.interp(pos, pos[ok], lo[ok]), np.interp(pos, pos[ok], hi[ok])
+        soft = lambda a: np.convolve(np.pad(a, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+        lo, hi = soft(lo), soft(hi)
+        self.pos = self.s0 + (pos + 0.5) / k * (self.s1 - self.s0)
+        self.mid, self.half = (lo + hi) / 2, (hi - lo) / 2 + step / 2
+        wide = float(self.half.max())
+        self.ratio = float(ratio) if ratio else (thick_px / (2 * wide) if thick_px else 1.0)
+        self.wide = wide
+
+    def along(self, x, y) -> float:
+        return (x - self.c[0]) * self.d[0] + (y - self.c[1]) * self.d[1]
+
+    def bulge(self, x, y) -> float:
+        s, u = self.along(x, y), (x - self.c[0]) * self.n[0] + (y - self.c[1]) * self.n[1]
+        w, m = float(np.interp(s, self.pos, self.half)), float(np.interp(s, self.pos, self.mid))
+        return self.ratio * math.sqrt(max(0.0, w * w - (u - m) ** 2))
+
+    def middle_points(self, columns: int) -> List[Tuple[float, float]]:
+        n = max(1, min(6, int(round((self.s1 - self.s0) / (2.2 * self.wide)))))
+        out = []
+        for i in range(n):
+            s = self.s0 + (i + 0.5) / n * (self.s1 - self.s0)
+            w, m = float(np.interp(s, self.pos, self.half)), float(np.interp(s, self.pos, self.mid))
+            for k in range(columns):
+                u = m + (0.0 if columns == 1 else w * 1.1 * ((k + 0.5) / columns - 0.5))
+                out.append(tuple(self.c + self.d * s + self.n * u))
+        return out
+
+
+def _pt_paint(asset: str, color: str, glow: bool) -> str:
+    name = f"MAT_{asset}_{color[1:]}{'_Glow' if glow else ''}"
+    if name in bpy.data.materials:
+        return name
+    if glow:
+        try:
+            from .surfaces import kit_material_preset
+        except ImportError:
+            from surfaces import kit_material_preset
+        kit_material_preset(material_name=name, preset="glow", base_color=color)
+        return name
+    mat = bpy.data.materials.new(name)
+    if hasattr(mat, "use_nodes") and not mat.use_nodes:
+        mat.use_nodes = True
+    rgb = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = (*lin, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.62
+    mat.diffuse_color = (*lin, 1.0)
+    return name
+
+
+def _pt_plate(name: str, asset_name: str, view: str, trace, at: float, thickness: Optional[float], profile: str, both_sides: bool, mirror: bool, onto, lift: float,
+              glow, materials, columns: int, spine_px, collection_link, twin_name, divide: bool = True, given=None, inside_px=None, tol: float = 0.6, tilt=None) -> Dict[str, Any]:
+    """Several traced regions as one plate: its face is divided exactly as in the picture, every region in its own colour.
+    given: an outline in pixels of the cut-out picture instead of traced regions."""
+    import bmesh
+    info = _rm_load_meta(asset_name)["views"][view]
+    if given is not None:
+        x, y = [q[0] for q in given], [q[1] for q in given]
+        calm = _pt_slope_of(info)[2]
+        inside = calm[_rm_polygon_mask(given, *calm.shape[:2])]
+        area = 0.5 * abs(sum(x[i - 1] * y[i] - x[i] * y[i - 1] for i in range(len(x))))
+        regions = [{"id": "outline", "paint": "C0", "area_px": area, "outline_px": given, "holes_px": [], "color": _pt_hex(np.median(inside, axis=0)) if len(inside) else "#CCCCCC"}]
+        if isinstance(materials, (str, list, tuple)):
+            materials = {"C0": materials if isinstance(materials, str) else materials[0]} if materials else None
+    else:
+        data, regions, err = _pt_select(asset_name, view, trace, inside_px)
+        if err:
+            return err
+    m, (ax, ay), turn = float(info["m_per_px"]), info["anchor_px"], math.radians(info.get("turn_deg") or 0.0)
+    _, toward, right, up = _RM_VIEWS[view][:4]
+    right, up, away = Vector(right), Vector(up), -Vector(toward)
+    _, cam_to, cam_right, _ = _rm_axes(view, info.get("turn_deg") or 0.0)
+    cam_right, cam_away = Vector(cam_right), -Vector(cam_to)
+    warn = []
+    # corners once, shared by all regions that meet there
+    net: List[Tuple[float, float]] = []
+    number: Dict[Tuple[int, int], int] = {}
+
+    def corner(q) -> int:
+        key = (int(round(q[0] * 200)), int(round(q[1] * 200)))
+        if key not in number:
+            number[key] = len(net)
+            net.append((float(q[0]), float(q[1])))
+        return number[key]
+
+    def ring(p):
+        r = [corner(q) for q in p]
+        return [v for i, v in enumerate(r) if v != r[i - 1]]
+    faces = []
+    for p in regions:
+        loops = [r for r in [ring(p["outline_px"])] + [ring(h) for h in p["holes_px"]] if len(r) >= 3]
+        if loops:
+            faces.append({"part": p, "loops": loops, "extra": []})
+    if not faces:
+        return {"error": "these regions have no area"}
+    # the outer border: edges that belong to one region only
+    owner: Dict[Tuple[int, int], int] = {}
+    for k, f in enumerate(faces):
+        for lp in f["loops"]:
+            for a, b in zip(lp, lp[1:] + lp[:1]):
+                owner[(a, b)] = k
+    if not divide:                                              # one face for all: its picture comes from material_from_ref
+        rim = _pt_chain([(a, b) for (a, b) in owner if (b, a) not in owner], net)
+        slim = []
+        for lp in rim:                                          # corners that only divided the colours are not needed any more
+            q = np.array([net[i] for i in lp], np.float64)
+            k = int(np.hypot(*(q - q.mean(axis=0)).T).argmax())
+            idx = _pt_line(np.vstack([q[k:], q[:k + 1]]), max(0.05, float(tol)))[:-1]
+            flat = abs(_pt_area(q))
+            if len(idx) >= 3 and flat > 1.5 * float(tol) ** 2:
+                slim.append([lp[(k + i) % len(lp)] for i in idx])
+        rim = slim
+        if not rim:
+            return {"error": "these regions have no area"}
+        lead = max(faces, key=lambda f: f["part"]["area_px"])["part"]
+        whole = {"area_px": sum(f["part"]["area_px"] for f in faces)}
+        ids_all = [f["part"]["id"] for f in faces]
+        faces = [{"part": {**lead, **whole}, "loops": rim, "extra": []}]
+        owner = {(a, b): 0 for lp in rim for a, b in zip(lp, lp[1:] + lp[:1])}
+    else:
+        ids_all = [f["part"]["id"] for f in faces]
+    body = None
+    if profile == "round":
+        border = [[net[i] for i in lp] for lp in _pt_chain([(a, b) for (a, b) in owner if (b, a) not in owner], net)]
+        fx, fy, ds = info["crop_px"][0], info["crop_px"][1], float(info["downsample"])
+        spine = [(q[0] / ds - fx, q[1] / ds - fy) for q in spine_px] if spine_px else None
+        body = _PtBody(border, spine, None, float(thickness) / m if thickness else None)
+        for q in body.middle_points(max(1, int(columns))):
+            home = next((f for f in faces if _pt_inside([[net[i] for i in lp] for lp in f["loops"]], *q)), None)
+            if home and min(math.dist(q, net[i]) for lp in home["loops"] for i in lp) > 0.22 * body.wide:
+                home["extra"].append(corner(q))
+    bvh = None
+    if onto:
+        targets = [bpy.data.objects.get(o) for o in ([onto] if isinstance(onto, str) else onto)]
+        if any(o is None for o in targets):
+            return {"error": f"onto: objects not found in {onto}"}
+        bvh, _ = _rm_bvh(targets)
+    ground: Dict[int, Optional[Any]] = {}
+
+    def ray(q):
+        o = cam_right * ((q[0] - ax) * m) + up * ((ay - q[1]) * m) - cam_away * 1000.0
+        hit = bvh.ray_cast(o, cam_away)
+        return hit[0] - cam_away * float(lift) if hit and hit[0] is not None else None
+
+    def sag(a, b, c):
+        """How far the surface at c leaves the straight line a-b, in metres."""
+        if body is not None:
+            return m * (body.bulge(*c) - 0.5 * (body.bulge(*a) + body.bulge(*b)))
+        if bvh is not None:
+            pa, pb, pc = ray(a), ray(b), ray(c)
+            if None in (pa, pb, pc):
+                return 0.0
+            return abs((pc - 0.5 * (pa + pb)).dot(away))
+        return 0.0
+    if body is not None or bvh is not None:                     # long edges get a corner where the surface bends under them
+        limit = 0.16 * body.wide * body.ratio * m if body is not None else 0.004 + 0.02 * m * max(info["size"]) * 0.1
+        for _ in range(2):
+            split: Dict[Tuple[int, int], int] = {}
+            for (a, b) in list(owner):
+                key = (min(a, b), max(a, b))
+                if key not in split:
+                    pa, pb = net[a], net[b]
+                    c = ((pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2)
+                    split[key] = corner(c) if sag(pa, pb, c) > limit else -1
+            if all(v < 0 for v in split.values()):
+                break
+            owner = {}
+            for k, f in enumerate(faces):
+                new = []
+                for lp in f["loops"]:
+                    q = []
+                    for a, b in zip(lp, lp[1:] + lp[:1]):
+                        q.append(a)
+                        c = split[(min(a, b), max(a, b))]
+                        if c >= 0:
+                            q.append(c)
+                    new.append(q)
+                    for a, b in zip(q, q[1:] + q[:1]):
+                        owner[(a, b)] = k
+                f["loops"] = new
+    thick = float(thickness) if thickness is not None else (0.0 if bvh is not None else 0.02 * m * max(info["size"]) if body is None else None)
+
+    def spot(i, back: bool):
+        """World place of corner i on the front or on the back."""
+        x, y = net[i][:2]
+        lean = tilt[0] * abs((x - ax) * m / math.cos(turn)) + tilt[1] * (ay - y) * m if tilt else 0.0
+        if bvh is not None:
+            if i not in ground:
+                ground[i] = ray((x, y))
+            g = ground[i]
+            if g is None:                                       # beside the body: as deep as the nearest corner that lies on it
+                near = min((j for j in ground if ground[j] is not None), key=lambda j: math.dist(net[j][:2], (x, y)), default=None)
+                deep = ground[near].dot(away) if near is not None else float(at)
+                g = right * ((x - ax) * m / math.cos(turn) - deep * math.tan(turn)) + up * ((ay - y) * m) + away * deep
+            return g + away * (thick if back else 0.0)
+        if body is not None:
+            h = body.bulge(x, y) * m
+            deep = float(at) + lean + (h if back else -h)
+        else:
+            deep = float(at) + lean + ((0.5 * thick if both_sides else 0.0) if back else (-0.5 * thick if both_sides else -thick))
+        seen = float(at) + lean - (body.bulge(x, y) * m if body is not None else (0.5 * thick if both_sides else thick))   # what the picture shows is the front
+        return right * ((x - ax) * m / math.cos(turn) - seen * math.tan(turn)) + up * ((ay - y) * m) + away * deep
+    if bvh is not None:                                         # corners on the body first, the others follow them
+        for f in faces:
+            for i in [v for lp in f["loops"] for v in lp] + f["extra"]:
+                ground.setdefault(i, ray(net[i]))
+    tris = []
+    for k, f in enumerate(faces):
+        got = _pt_mesh_net(net, f["loops"], f["extra"])
+        for _ in range(4 if body is not None else 0):           # an edge right through the body between two points of its outline
+            seen_: Dict[Tuple[int, int], int] = {}              # would press front and back together there: lift it in the middle
+            for t in got:
+                for a, b in zip(t, t[1:] + t[:1]):
+                    seen_[(min(a, b), max(a, b))] = seen_.get((min(a, b), max(a, b)), 0) + 1
+            thin = 0.02 * body.wide * body.ratio
+            new = []
+            for (a, b), n in seen_.items():
+                mid_ = ((net[a][0] + net[b][0]) / 2, (net[a][1] + net[b][1]) / 2)
+                if n == 2 and body.bulge(*net[a][:2]) < thin and body.bulge(*net[b][:2]) < thin and body.bulge(*mid_) > 3 * thin:
+                    new.append(corner(mid_))
+            if not new:
+                break
+            f["extra"] = f["extra"] + new
+            got = _pt_mesh_net(net, f["loops"], f["extra"])
+        area = 0.0
+        for t in got:
+            (x0, y0), (x1, y1), (x2, y2) = (net[i][:2] for i in t)
+            area += 0.5 * abs((x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0))
+        want = f["part"]["area_px"]
+        if abs(area - want) > 0.25 * want + 2:
+            warn.append(f"{f['part']['id']}: its outline is crumpled ({area:.0f} of {want:.0f} px filled); trace again with a smaller tol_px")
+        tris += [(t, k) for t in got]
+    # colours: regions of nearly the same colour share one material
+    shine = {str(g).upper() for g in ([glow] if isinstance(glow, str) else glow or [])}
+    named = {str(k).upper(): v for k, v in (materials or {}).items()} if isinstance(materials, dict) else {}
+    palette: List[Tuple[Any, bool, str]] = []
+    slots: List[str] = []
+    slot_of = []
+    for f in sorted(range(len(faces)), key=lambda k: -faces[k]["part"]["area_px"]):
+        p = faces[f]["part"]
+        lit = p["id"] in shine or p["paint"] in shine
+        mat = named.get(p["id"]) or named.get(p["paint"])
+        if not mat:
+            lab = _pt_lab(np.array([[int(p["color"][q:q + 2], 16) / 255 for q in (1, 3, 5)]]))[0]
+            same = next((n for l, g, n in palette if g == lit and math.dist(l, lab) < 5.0), None)
+            mat = same or _pt_paint(asset_name, p["color"], lit)
+            if not same:
+                palette.append((lab, lit, mat))
+        elif mat not in bpy.data.materials:
+            mat = _pt_paint(asset_name, p["color"], lit) if mat is None else _pt_named(mat, p["color"], lit)
+        if mat not in slots:
+            slots.append(mat)
+        slot_of.append((f, slots.index(mat)))
+    slot_of = dict(slot_of)
+    closed = thick is None or thick > 0
+    border_edges = [(a, b, k) for (a, b), k in owner.items() if (b, a) not in owner]
+
+    def build(obj_name: str, side: float):
+        bm = bmesh.new()
+        made: Dict[Tuple[int, bool], Any] = {}
+        size = m * max(info["size"])
+
+        def vert(i, back):
+            if (i, back) not in made:
+                co = spot(i, back)
+                other = made.get((i, not back))
+                q = Vector((co.x * side, co.y, co.z))
+                made[(i, back)] = other if other is not None and (other.co - q).length < 1e-5 * size else bm.verts.new(q)
+            return made[(i, back)]
+
+        def face(vs, slot):
+            if len(set(vs)) < 3:
+                return
+            try:
+                bm.faces.new(vs).material_index = slot
+            except ValueError:
+                pass
+        main = 0
+        for t, k in tris:
+            face([vert(i, False) for i in t], slot_of[k])
+            if closed and (both_sides or profile == "round"):
+                face([vert(i, True) for i in reversed(t)], slot_of[k] if both_sides else main)
+        if closed:
+            for a, b, k in border_edges:
+                face([v for i, v in enumerate(q) if v is not q[i - 1]] if (q := [vert(a, False), vert(b, False), vert(b, True), vert(a, True)]) else [], slot_of[k])
+            if not both_sides and profile != "round":
+                back = _pt_back(net, border_edges)
+                for t in back:
+                    face([vert(i, True) for i in t], main)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        if not closed:                                          # an open sheet looks at the viewer
+            look = sum((f.normal * f.calc_area() for f in bm.faces), Vector())
+            if look.dot(away) > 0:
+                bmesh.ops.reverse_faces(bm, faces=bm.faces)
+        mid = sum((v.co for v in bm.verts), Vector()) / max(1, len(bm.verts))
+        for v in bm.verts:
+            v.co -= mid
+        me = bpy.data.meshes.new(obj_name)
+        bm.to_mesh(me)
+        bm.free()
+        old = bpy.data.objects.get(obj_name)
+        if old:
+            bpy.data.objects.remove(old, do_unlink=True)
+        ob = bpy.data.objects.new(obj_name, me)
+        collection_link(ob)
+        ob.location = mid
+        for s in slots:
+            me.materials.append(bpy.data.materials[s])
+        ob["kit_form"] = "round" if profile == "round" else "plate"
+        return ob
+    made = [build(name, 1.0)]
+    if mirror:
+        made.append(build(twin_name(made[0]), -1.0))
+    bpy.context.view_layer.update()
+    ob = made[0]
+    ob.data.calc_loop_triangles()
+    lo, hi = [Vector([f(c[i] for c in ob.bound_box) for i in range(3)]) + ob.location for f in (min, max)]
+    for o, side in zip(made if given is None else [], (1, -1)):  # so material_from_ref knows what each part shows
+        o["kit_trace"] = json.dumps({"asset": asset_name, "view": view, "stamp": data.get("stamp"), "regions": ids_all, "side": side, "back": "same" if both_sides or profile == "round" else "plain"})
+    res = {"object": ob.name, "objects": [o.name for o in made], "regions": ids_all, "tris": len(ob.data.loop_triangles), "materials": slots,
+           "bounds_m": {"min": [round(v, 4) for v in lo], "max": [round(v, 4) for v in hi]}, "closed": closed}
+    if body is not None:
+        res["deepest_m"] = round(2 * body.wide * body.ratio * m, 4)
+    if warn:
+        res["warning"] = "; ".join(warn[:6])
+    return res
+
+
+def _pt_named(name: str, color: str, glow: bool) -> str:
+    """A material with the name the user wants, in the colour of the picture."""
+    made = bpy.data.materials[_pt_paint("New", color, glow)]
+    copy = made.copy()
+    copy.name = name
+    return copy.name
+
+
+def _pt_back(net, border_edges) -> List[Tuple[int, int, int]]:
+    """Plain triangles over the whole outline, for the side nobody sees in the picture."""
+    after = {a: b for a, b, _ in border_edges}
+    loops, left = [], dict(after)
+    while left:
+        s = next(iter(left))
+        lp, cur = [], s
+        while cur in left:
+            lp.append(cur)
+            cur = left.pop(cur)
+        if len(lp) >= 3:
+            loops.append(lp)
+    return _pt_mesh_net(net, loops, []) if loops else []
+
+# --- picture_look.py ---
+"""
+Does the model look like the picture, and the picture as paint on the model, for blender-kit v4.4.
+
+  kit_ref_compare_look    model against picture through the same camera: outline, colours, inner lines, what to fix first
+  kit_material_from_ref   one texture for the whole model, drawn from the traced regions or taken from the picture itself
+
+An outline that fits says nothing about what lies inside it: a white figure with the right outline is still the wrong
+figure. These two tools close that gap. Detail that is only a colour costs a texture, not triangles.
+"""
+import json
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import bpy
+    from mathutils import Vector
+except ImportError:
+    bpy = None
+    Vector = None
+
+_PL_GATES = {"outline": 0.97, "colour": 0.90, "lines": 0.80}
+_PL_LIGHTS = ("paint", "scene")
+_PL_SOURCES = ("trace", "picture")
+_PL_CONTOURS = ("auto", "keep", "drop")
+_PL_BACKS = ("auto", "shell", "same", "plain")
+
+
+# ---------------------------------------------------------------- a small depth-buffer renderer
+def _pl_raster(xy, z, tri, w: int, h: int):
+    """What a camera sees, pixel by pixel: number of the nearest triangle (-1 = nothing), weights of its corners 0 and 1,
+    depth. xy = corners in pixels, z = depth (small = near)."""
+    n = w * h
+    ids, zb = np.full(n, -1, np.int32), np.full(n, np.inf, np.float32)
+    wa, wb = np.zeros(n, np.float32), np.zeros(n, np.float32)
+    if len(tri) and n:
+        P, Z = xy[tri], z[tri]                                  # (triangles, 3 corners, 2)
+        area = (P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1]) - (P[:, 1, 1] - P[:, 0, 1]) * (P[:, 2, 0] - P[:, 0, 0])
+        r0 = np.maximum(np.ceil(P[..., 1].min(axis=1) - 0.5), 0).astype(np.int64)
+        r1 = np.minimum(np.floor(P[..., 1].max(axis=1) - 0.5), h - 1).astype(np.int64)
+        good = (np.abs(area) > 1e-9) & (r1 >= r0) & (P[..., 0].max(axis=1) > 0) & (P[..., 0].min(axis=1) < w)
+        t = np.flatnonzero(good)
+        rows = r1[t] - r0[t] + 1
+        tt = np.repeat(t, rows)                                 # one entry per triangle and picture line
+        line = np.arange(len(tt)) - np.repeat(np.cumsum(rows) - rows, rows) + r0[tt]
+        y = line + 0.5
+        left, right = np.full(len(tt), np.inf), np.full(len(tt), -np.inf)
+        for i, j in ((0, 1), (1, 2), (2, 0)):
+            a, b = P[tt, i], P[tt, j]
+            up = a[:, 1] > b[:, 1]                              # always from the upper end: neighbours get the same place
+            a, b = np.where(up[:, None], b, a), np.where(up[:, None], a, b)
+            cut = (a[:, 1] <= y) & (b[:, 1] > y)
+            x = a[:, 0] + (y - a[:, 1]) * (b[:, 0] - a[:, 0]) / np.where(cut, b[:, 1] - a[:, 1], 1.0)
+            left, right = np.where(cut, np.minimum(left, x), left), np.where(cut, np.maximum(right, x), right)
+        x0 = np.clip(np.ceil(np.where(np.isfinite(left), left, 0) - 0.5), 0, w).astype(np.int64)
+        x1 = np.clip(np.ceil(np.where(np.isfinite(right), right, 0) - 0.5), 0, w).astype(np.int64)
+        many = np.maximum(x1 - x0, 0)
+        keep = many > 0
+        tt, line, x0, many = tt[keep], line[keep], x0[keep], many[keep]
+        # depth is a plane over the picture
+        A, B, C = P[:, 0], P[:, 1], P[:, 2]
+        ar = np.where(good, area, 1.0)
+        dx = ((Z[:, 1] - Z[:, 0]) * (C[:, 1] - A[:, 1]) - (Z[:, 2] - Z[:, 0]) * (B[:, 1] - A[:, 1])) / ar
+        dy = ((Z[:, 2] - Z[:, 0]) * (B[:, 0] - A[:, 0]) - (Z[:, 1] - Z[:, 0]) * (C[:, 0] - A[:, 0])) / ar
+        base = Z[tt, 0] + (x0 + 0.5 - A[tt, 0]) * dx[tt] + (line + 0.5 - A[tt, 1]) * dy[tt]
+        zlo, zhi = float(Z.min()), float(Z.max())
+        scale = 65535.0 / max(zhi - zlo, 1e-12)
+        ends = np.cumsum(many)
+        k = 0
+        while k < len(tt):                                      # a few million pixels at a time
+            e = max(k + 1, int(np.searchsorted(ends, (ends[k - 1] if k else 0) + 3000000, "right")))
+            m = many[k:e]
+            step = np.arange(int(m.sum())) - np.repeat(np.cumsum(m) - m, m)
+            cell = np.repeat(line[k:e] * w + x0[k:e], m) + step
+            d = (np.repeat(base[k:e], m) + step * np.repeat(dx[tt[k:e]], m)).astype(np.float32)
+            who = np.repeat(tt[k:e], m)
+            near = d < zb[cell]
+            cell, d, who = cell[near], d[near], who[near]
+            order = np.argsort(np.clip((zhi - d) * scale, 0, 65535).astype(np.uint16), kind="stable")  # the nearest is written last
+            zb[cell[order]], ids[cell[order]] = d[order], who[order]
+            k = e
+        hit = np.flatnonzero(ids >= 0)
+        who = ids[hit]
+        px, py = hit % w + 0.5, hit // w + 0.5
+        wa[hit] = np.clip(((B[who, 0] - px) * (C[who, 1] - py) - (B[who, 1] - py) * (C[who, 0] - px)) / area[who], 0, 1)
+        wb[hit] = np.clip(((C[who, 0] - px) * (A[who, 1] - py) - (C[who, 1] - py) * (A[who, 0] - px)) / area[who], 0, 1)
+    return ids.reshape(h, w), wa.reshape(h, w), wb.reshape(h, w), zb.reshape(h, w)
+
+
+def _pl_scene(objs, normals: bool = False) -> Dict[str, Any]:
+    """Corners and triangles of several objects as they are shown (after modifiers and pose), with the place of every
+    triangle corner in the UV map and in the vertex colours; with normals also the way it looks when it is shaded."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    co, tri, obj, mat, uv, col, nrm, mats, base = [], [], [], [], [], [], [], [], 0
+    number: Dict[Any, int] = {}
+    names = []
+    for ob in objs:
+        ev = ob.evaluated_get(dg)
+        try:
+            me = ev.to_mesh()
+        except RuntimeError:
+            continue
+        if me is None:
+            continue
+        try:
+            me.calc_loop_triangles()
+            nt = len(me.loop_triangles)
+            if not nt:
+                continue
+            c = np.empty(len(me.vertices) * 3, np.float64)
+            me.vertices.foreach_get("co", c)
+            t, lp, mi = np.empty(nt * 3, np.int32), np.empty(nt * 3, np.int32), np.empty(nt, np.int32)
+            me.loop_triangles.foreach_get("vertices", t)
+            me.loop_triangles.foreach_get("loops", lp)
+            me.loop_triangles.foreach_get("material_index", mi)
+            M = np.array(ob.matrix_world, np.float64)
+            co.append(c.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3])
+            tri.append(t.reshape(-1, 3) + base)
+            base += len(me.vertices)
+            obj.append(np.full(nt, len(names), np.int32))
+            names.append(ob.name)
+            slots = [s.material for s in ev.material_slots] or [None]
+            table = []
+            for m in slots:
+                m = m.original if m is not None and getattr(m, "original", None) else m
+                key = m.name if m else None
+                if key not in number:
+                    number[key] = len(mats)
+                    mats.append(m)
+                table.append(number[key])
+            mat.append(np.array(table, np.int32)[np.clip(mi, 0, len(table) - 1)])
+            maps = {}
+            for layer in me.uv_layers:
+                q = np.empty(len(me.loops) * 2, np.float32)
+                layer.data.foreach_get("uv", q)
+                maps[layer.name] = q.reshape(-1, 2)[lp].reshape(nt, 3, 2)
+                if layer.active_render:
+                    maps[""] = maps[layer.name]
+            uv.append(maps)
+            tint = {}
+            for a in me.color_attributes:
+                q = np.empty(len(a.data) * 4, np.float32)
+                a.data.foreach_get("color", q)
+                q = q.reshape(-1, 4)[:, :3]
+                tint[a.name] = q[lp if a.domain == "CORNER" else t].reshape(nt, 3, 3)
+                if a.name == getattr(me.color_attributes.active_color, "name", None):
+                    tint[""] = tint[a.name]
+            col.append(tint)
+            if normals:
+                q = np.empty(len(me.loops) * 3, np.float32)
+                if hasattr(me, "calc_normals_split"):           # Blender 4.0 has corner_normals too, but empty
+                    me.calc_normals_split()
+                    me.loops.foreach_get("normal", q)
+                else:
+                    me.corner_normals.foreach_get("vector", q)
+                q = q.reshape(-1, 3)[lp] @ np.linalg.inv(M[:3, :3]).astype(np.float32)
+                nrm.append((q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)).reshape(nt, 3, 3))
+        finally:
+            ev.to_mesh_clear()
+
+    def join(rows, name, width):
+        return np.concatenate([r.get(name, r.get("", np.zeros((len(o), 3, width), np.float32))) for r, o in zip(rows, obj)]) if obj else np.zeros((0, 3, width), np.float32)
+    empty = not co
+    return {"co": np.zeros((0, 3)) if empty else np.vstack(co), "tri": np.zeros((0, 3), np.int32) if empty else np.vstack(tri), "obj": np.zeros(0, np.int32) if empty else np.concatenate(obj),
+            "mat": np.zeros(0, np.int32) if empty else np.concatenate(mat), "nrm": np.concatenate(nrm) if nrm else None, "names": names, "mats": mats, "uv": lambda n: join(uv, n, 2), "col": lambda n: join(col, n, 3)}
+
+
+def _pl_project(co, view: str, info, f: float = 1.0):
+    """World corners -> pixels of the measured picture (divided by f) and their depth."""
+    _, toward, right, up = _rm_axes(view, info.get("turn_deg", 0.0))
+    m, (ax, ay) = float(info["m_per_px"]), info["anchor_px"]
+    return np.stack([(ax + co @ np.array(right) / m) / f, (ay - co @ np.array(up) / m) / f], axis=1), -(co @ np.array(toward))
+
+
+# ---------------------------------------------------------------- the colour a material shows without light
+def _pl_lin(c):
+    c = np.asarray(c, np.float32)
+    return np.where(c <= 0.04045, c / 12.92, ((np.maximum(c, 0) + 0.055) / 1.055) ** 2.4)
+
+
+def _pl_srgb(c):
+    c = np.clip(np.asarray(c, np.float32), 0, 1)
+    return np.where(c <= 0.0031308, c * 12.92, 1.055 * np.power(np.maximum(c, 1e-9), 1 / 2.4) - 0.055)
+
+
+class _PlPaint:
+    """Reads the paint of materials: plain colours, image textures, vertex colours and mixes of these."""
+
+    def __init__(self, scene):
+        self.s, self.images, self.guessed = scene, {}, set()
+
+    def image(self, im):
+        if im.name not in self.images:
+            w, h = im.size
+            if not w or not h:
+                self.images[im.name] = None
+            else:
+                px = np.empty(w * h * 4, np.float32)
+                im.pixels.foreach_get(px)
+                px = px.reshape(h, w, 4)
+                rgb = px[..., :3]
+                self.images[im.name] = (rgb if im.is_float or im.colorspace_settings.name in ("Non-Color", "Raw") else _pl_lin(rgb), px[..., 3])
+        return self.images[im.name]
+
+    def spread(self, per_corner, f):
+        t, u, v = f
+        return per_corner[t, 0] * u[:, None] + per_corner[t, 1] * v[:, None] + per_corner[t, 2] * (1 - u - v)[:, None]
+
+    def read(self, sock, f, depth=0):
+        """Linear colour of a node socket for the fragments f, or None when it cannot be known without rendering."""
+        n = len(f[0])
+        if depth > 14:
+            return None
+        if not sock.is_linked:
+            v = sock.default_value
+            v = list(v)[:3] if hasattr(v, "__len__") else [float(v)] * 3
+            return np.tile(np.array(v, np.float32), (n, 1))
+        link = sock.links[0]
+        nd, out = link.from_node, link.from_socket
+        kind = nd.type
+        if kind == "TEX_IMAGE" and nd.image:
+            pic = self.image(nd.image)
+            if pic is None:
+                return None
+            vec = nd.inputs["Vector"]
+            name, scale, move = "", np.ones(2, np.float32), np.zeros(2, np.float32)
+            if vec.is_linked:
+                src = vec.links[0].from_node
+                if src.type == "MAPPING":
+                    scale, move = np.array(src.inputs["Scale"].default_value[:2], np.float32), np.array(src.inputs["Location"].default_value[:2], np.float32)
+                    src = src.inputs["Vector"].links[0].from_node if src.inputs["Vector"].is_linked else src
+                name = src.uv_map if src.type == "UVMAP" else ""
+                if src.type not in ("UVMAP", "TEX_COORD", "MAPPING"):
+                    return None
+            q = self.spread(self.s["uv"](name), f) * scale + move
+            rgb, alpha = pic
+            h, w = rgb.shape[:2]
+            x, y = np.floor((q[:, 0] % 1.0) * w).astype(int) % w, np.floor((q[:, 1] % 1.0) * h).astype(int) % h
+            return np.repeat(alpha[y, x][:, None], 3, axis=1) if out.name == "Alpha" else rgb[y, x]
+        if kind in ("VERTEX_COLOR", "ATTRIBUTE"):
+            return self.spread(self.s["col"](nd.layer_name if kind == "VERTEX_COLOR" else nd.attribute_name), f)
+        if kind == "RGB":
+            return np.tile(np.array(out.default_value[:3], np.float32), (n, 1))
+        if kind in ("REROUTE", "GAMMA", "BRIGHTCONTRAST", "HUE_SAT", "CURVE_RGB", "SHADERTORGB", "RGBTOBW", "SEPARATE_COLOR", "COMBINE_COLOR"):
+            first = next((s for s in nd.inputs if s.is_linked and s.type in ("RGBA", "VALUE", "VECTOR")), None)
+            return self.read(first, f, depth + 1) if first is not None else None
+        if kind in ("MIX", "MIX_RGB"):
+            live = [s for s in nd.inputs if s.enabled and s.type == "RGBA"]
+            fac = next((s for s in nd.inputs if s.enabled and s.type == "VALUE"), None)
+            if len(live) < 2:
+                return None
+            a, b = self.read(live[0], f, depth + 1), self.read(live[1], f, depth + 1)
+            k = self.read(fac, f, depth + 1) if fac is not None else None
+            k = np.full((n, 1), 0.5, np.float32) if k is None else np.clip(k[:, :1], 0, 1)
+            if a is None or b is None:
+                return a if b is None else b
+            how = nd.blend_type
+            top = {"MULTIPLY": a * b, "ADD": a + b, "SCREEN": 1 - (1 - a) * (1 - b), "SUBTRACT": a - b, "DARKEN": np.minimum(a, b), "LIGHTEN": np.maximum(a, b)}.get(how, b)
+            return a * (1 - k) + top * k
+        if kind == "VALTORGB":
+            return np.tile(np.array(nd.color_ramp.evaluate(0.75)[:3], np.float32), (n, 1))
+        return None
+
+    def shader(self, nd, f, depth=0):
+        """Paint of a shader node: its colour, and light of its own on top."""
+        if nd is None or depth > 14:
+            return None
+        n, kind = len(f[0]), nd.type
+        if kind == "BSDF_PRINCIPLED":
+            base = self.read(nd.inputs["Base Color"], f)
+            own = nd.inputs.get("Emission Color") or nd.inputs.get("Emission")
+            power = nd.inputs.get("Emission Strength")
+            k = float(power.default_value) if power is not None and not power.is_linked else 1.0
+            if own is not None and k > 0:
+                e = self.read(own, f)
+                if e is not None and float(e.max(initial=0.0)) > 0:
+                    e = e * min(k, 1.0)
+                    if base is None:
+                        base = e
+                    else:                                       # paint and light of one colour count once
+                        strong = e.max(axis=1, keepdims=True)
+                        twice = (np.abs(base - e).max(axis=1, keepdims=True) < 0.25 * strong) & (strong > 0.02)
+                        base = np.where(twice, e, np.clip(base + e, 0, 1))
+            return base
+        if kind in ("EMISSION", "BACKGROUND"):
+            return self.read(nd.inputs["Color"], f)
+        if kind == "MIX_SHADER":
+            subs = [self.shader(s.links[0].from_node, f, depth + 1) if s.is_linked else None for s in nd.inputs[1:3]]
+            k = self.read(nd.inputs[0], f, depth + 1)
+            if subs[0] is None or subs[1] is None:
+                return subs[0] if subs[1] is None else subs[1]
+            k = np.full((n, 1), 0.5, np.float32) if k is None else k[:, :1]
+            return subs[0] * (1 - k) + subs[1] * k
+        for s in nd.inputs:
+            if s.type == "RGBA" and s.name in ("Color", "Base Color"):
+                got = self.read(s, f)
+                if got is not None:
+                    return got
+        for s in nd.inputs:
+            if s.type == "SHADER" and s.is_linked:
+                got = self.shader(s.links[0].from_node, f, depth + 1)
+                if got is not None:
+                    return got
+        return None
+
+    def colours(self, t, u, v):
+        """Display colours of the fragments: triangle numbers t with the weights u, v of their first two corners."""
+        out = np.full((len(t), 3), 0.8, np.float32)
+        which = self.s["mat"][t]
+        for k in np.unique(which):
+            mine = which == k
+            f, m = (t[mine], u[mine], v[mine]), self.s["mats"][k]
+            got = None
+            if m is None:
+                continue
+            if m.node_tree is not None and getattr(m, "use_nodes", True):
+                end = next((nd for nd in m.node_tree.nodes if nd.type == "OUTPUT_MATERIAL" and nd.is_active_output), None)
+                if end is not None and end.inputs["Surface"].is_linked:
+                    got = self.shader(end.inputs["Surface"].links[0].from_node, f)
+            if got is None:
+                got = np.tile(np.array(m.diffuse_color[:3], np.float32), (int(mine.sum()), 1))
+                self.guessed.add(m.name)
+            out[mine] = _pl_srgb(got)
+        return out
+
+
+# ---------------------------------------------------------------- helpers for the comparison
+def _pl_shrink(a, f: int):
+    if f == 1:
+        return a
+    h, w = a.shape[0] // f * f, a.shape[1] // f * f
+    return a[:h, :w].reshape(h // f, f, w // f, f, *a.shape[2:]).mean(axis=(1, 3))
+
+
+def _pl_closest(P, M, r: int):
+    """Colour distance of every place of M to the most similar place of P within r pixels, so soft edges do not count."""
+    best = ((P - M) ** 2).sum(axis=2)
+    h, w = best.shape
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if (dx or dy) and dx * dx + dy * dy <= r * r + 1:
+                y0, y1, x0, x1 = max(0, -dy), min(h, h - dy), max(0, -dx), min(w, w - dx)
+                d = ((P[y0 + dy:y1 + dy, x0 + dx:x1 + dx] - M[y0:y1, x0:x1]) ** 2).sum(axis=2)
+                np.minimum(best[y0:y1, x0:x1], d, out=best[y0:y1, x0:x1])
+    return np.sqrt(best)
+
+
+def _pl_lines(lab, inside, r: int):
+    """Where the colour changes quickly: the drawn and painted lines inside the outline."""
+    a = np.stack([_pt_box(lab[..., k], max(1, r // 2)) for k in range(3)], axis=-1)
+    s = max(1, r)
+    gx, gy = np.zeros(a.shape[:2], np.float32), np.zeros(a.shape[:2], np.float32)
+    gx[:, s:-s] = np.sqrt(((a[:, 2 * s:] - a[:, :-2 * s]) ** 2).sum(axis=2))
+    gy[s:-s] = np.sqrt(((a[2 * s:] - a[:-2 * s]) ** 2).sum(axis=2))
+    g = np.maximum(gx, gy)
+    crest = (g > 13) & (((gx >= gy) & (g >= np.maximum(np.roll(g, 1, 1), np.roll(g, -1, 1)))) | ((gy > gx) & (g >= np.maximum(np.roll(g, 1, 0), np.roll(g, -1, 0)))))
+    return crest & (_pt_box(inside.astype(np.float32), 2 * r) > 0.999)
+
+
+def _pl_wide(mask, r: int):
+    return _pt_box(mask.astype(np.float32), r) > 1e-6
+
+
+def _pl_objects(objects):
+    if objects:
+        objs = [bpy.data.objects.get(n) for n in ([objects] if isinstance(objects, str) else objects)]
+        missing = [n for n, o in zip([objects] if isinstance(objects, str) else objects, objs) if o is None]
+        return objs, ({"error": f"objects not found: {missing}"} if missing else None)
+    return [o for o in bpy.context.scene.objects if o.type in {"MESH", "CURVE", "SURFACE", "META", "FONT"} and o.visible_get() and not o.hide_render
+            and not o.name.startswith(("REF_", "_kit_", "CUT_"))], None
+
+
+def _pl_photo(objs, view: str, info, w: int, h: int, f: float, samples: int):
+    """A real render of these objects from the place of the picture, on nothing. Everything it changes is put back."""
+    sc = bpy.context.scene
+    r = sc.render
+    rot, toward, right, up = _rm_axes(view, info.get("turn_deg", 0.0))
+    m, (ax, ay) = float(info["m_per_px"]), info["anchor_px"]
+    centre = Vector(right) * ((w * f / 2 - ax) * m) + Vector(up) * ((ay - h * f / 2) * m)
+    reach = max(max((o.matrix_world @ Vector(c)).length for c in o.bound_box) for o in objs) * 2 + 10
+    cam = bpy.data.cameras.new("_kit_look")
+    cam.type, cam.ortho_scale, cam.clip_end = "ORTHO", max(w, h) * f * m, reach * 4
+    ob = bpy.data.objects.new("_kit_look", cam)
+    sc.collection.objects.link(ob)
+    ob.location, ob.rotation_mode, ob.rotation_euler = centre + Vector(toward) * reach, "XYZ", [math.radians(a) for a in rot]
+    path = str(Path(bpy.app.tempdir) / "kit_look.png")
+    keep = {(o, a): getattr(o, a) for o, a in ((r, "engine"), (r, "resolution_x"), (r, "resolution_y"), (r, "resolution_percentage"), (r, "filepath"), (r, "film_transparent"), (r, "use_border"),
+                                              (r, "use_compositing"), (r, "use_sequencer"), (sc, "camera"), (sc.view_settings, "view_transform"), (sc.view_settings, "look"),
+                                              (sc.view_settings, "exposure"), (sc.view_settings, "gamma"), (r.image_settings, "file_format"), (r.image_settings, "color_mode"))}
+    hidden = [o for o in sc.objects if o.type in {"MESH", "CURVE", "SURFACE", "META", "FONT", "VOLUME"} and o not in objs and not o.hide_render]
+    try:
+        r.engine = "CYCLES"
+        cy = getattr(sc, "cycles", None)
+        if cy is not None:
+            keep[(cy, "samples")], keep[(cy, "use_denoising")] = cy.samples, cy.use_denoising
+            cy.samples, cy.use_denoising = int(samples), True
+        for o in hidden:
+            o.hide_render = True
+        r.resolution_x, r.resolution_y, r.resolution_percentage = w, h, 100
+        r.film_transparent, r.use_border, r.use_compositing, r.use_sequencer = True, False, False, False
+        sc.camera, r.filepath = ob, path
+        r.image_settings.file_format, r.image_settings.color_mode = "PNG", "RGBA"
+        bpy.ops.render.render(write_still=True)
+        return _rm_read_rgba(path)
+    finally:
+        for (o, a), val in keep.items():
+            try:
+                setattr(o, a, val)
+            except (TypeError, AttributeError):
+                pass
+        for o in hidden:
+            o.hide_render = False
+        bpy.data.objects.remove(ob, do_unlink=True)
+        bpy.data.cameras.remove(cam)
+
+
+# ---------------------------------------------------------------- tool: compare the look
+def _pl_zoom(asset_name: str, view: str, info, objs, box) -> Dict[str, Any]:
+    """One place of the picture enlarged, with its pixel numbers, and beside it the model as far as it stands."""
+    if info.get("quarter_turns") or info.get("flipped"):
+        return {"error": "zoom_px works for pictures that were measured upright and not mirrored"}
+    ds, (cx, cy) = float(info.get("downsample", 1)), info.get("crop_px", [0, 0])[:2]
+    try:
+        x0, y0, x1, y1 = (float(v) for v in box)
+    except (TypeError, ValueError):
+        return {"error": "zoom_px: [left, top, right, bottom] in pixels of your picture"}
+    x0, y0, x1, y1 = min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return {"error": "zoom_px: the box is smaller than 4 pixels"}
+    k = max(0.25, min(24.0, 720.0 / max(x1 - x0, y1 - y0)))     # points per pixel of the picture
+    W, H = int(round((x1 - x0) * k)), int(round((y1 - y0) * k))
+    source, rgba = Path(str(info.get("source_image", ""))), None
+    if ds > 1 and source.is_file():                             # a large photo was made smaller for measuring: look at the original
+        rgba, add, by = _rm_read_rgba(str(source)), (0.0, 0.0), 1.0
+    if rgba is None:
+        rgba, add, by = _rm_read_rgba(info["image"]), (cx, cy), ds
+    u = np.floor((x0 + (np.arange(W) + 0.5) / k) / by - add[0]).astype(int)
+    v = np.floor((y0 + (np.arange(H) + 0.5) / k) / by - add[1]).astype(int)
+    h, w = rgba.shape[:2]
+    inside = ((v >= 0) & (v < h))[:, None] & ((u >= 0) & (u < w))[None]
+    cut = rgba[np.clip(v, 0, h - 1)][:, np.clip(u, 0, w - 1)]
+    left = np.where(inside[..., None], cut[..., :3] * cut[..., 3:4] + 1 - cut[..., 3:4], 0.94).astype(np.float32)
+    show = [left]
+    if objs:
+        scene = _pl_scene(objs)
+        xy, z = _pl_project(scene["co"], view, info, 1.0)
+        xy = ((xy + (cx, cy)) * ds - (x0, y0)) * k * 2
+        ids, wa, wb, _ = _pl_raster(xy, z, scene["tri"], W * 2, H * 2)
+        right = np.ones((H * 2 * W * 2, 3), np.float32)
+        cell = np.flatnonzero(ids.ravel() >= 0)
+        if len(cell):
+            right[cell] = _PlPaint(scene).colours(ids.ravel()[cell], wa.ravel()[cell], wb.ravel()[cell])
+        show.append(_pl_shrink(right.reshape(H * 2, W * 2, 3), 2))
+    step = next(q for q in (2, 5, 10, 20, 50, 100, 200, 500, 1000, 5000) if q * k >= 34)
+    for a in show:                                              # pixel numbers on the edge, faint lines across
+        for c in range(int(math.ceil(x0 / step)) * step, int(x1) + 1, step):
+            i = int(round((c - x0) * k))
+            if 0 <= i < W:
+                a[:, i] = 0.72 * a[:, i] + 0.28 * np.array([0.9, 0.1, 0.1], np.float32)
+                if 14 < i < W - 14:
+                    _pt_number(a, i, 9, str(c), 2)
+        for c in range(int(math.ceil(y0 / step)) * step, int(y1) + 1, step):
+            i = int(round((c - y0) * k))
+            if 0 <= i < H:
+                a[i] = 0.72 * a[i] + 0.28 * np.array([0.9, 0.1, 0.1], np.float32)
+                if 24 < i < H - 8:
+                    _pt_number(a, 16, i, str(c), 2)
+    out = np.zeros((H, sum(a.shape[1] for a in show) + 8 * (len(show) - 1), 4), np.float32)
+    out[..., 3] = 1.0
+    x = 0
+    for a in show:
+        out[:, x:x + a.shape[1], :3] = a
+        x += a.shape[1] + 8
+    return {"asset": asset_name, "view": view, "box_px": [x0, y0, x1, y1], "enlarged": round(k, 1), "zoom": _rm_write_png(_rm_ref_dir(asset_name) / f"zoom_{view.lower()}.png", out),
+            "legend": "left: the picture, right: the model in its paint" if objs else "the picture; no model yet",
+            "next": "the red numbers are pixels of your picture: read corners there for points_px"}
+
+
+def kit_ref_compare_look(
+    asset_name: str,
+    view: str = "FRONT",
+    objects: Optional[List[str]] = None,
+    light: str = "paint",
+    gates: Optional[Dict[str, float]] = None,
+    limit: int = 10,
+    max_px: int = 900,
+    samples: int = 24,
+    zoom_px: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    """Outline, colours and inner lines of the model against the picture, and the largest differences first."""
+    if bpy is None or np is None:
+        return {"error": "ref_compare_look needs Blender's Python with numpy"}
+    view = str(view or "FRONT").upper()
+    if view not in _RM_VIEWS:
+        return unknown_word("view", view, _RM_ORDER)
+    light = str(light or "paint").lower()
+    if light not in _PL_LIGHTS:
+        return unknown_word("light", light, _PL_LIGHTS)
+    info = _rm_load_meta(asset_name)["views"].get(view)
+    if not info:
+        return {"error": f"the {view} picture of '{asset_name}' is not measured yet: ref_measure first"}
+    objs, err = _pl_objects(objects)
+    if err:
+        return err
+    if zoom_px:
+        return _pl_zoom(asset_name, view, info, objs, zoom_px)
+    if not objs:
+        return {"error": "nothing to compare: no visible model in the scene"}
+    rgba = _rm_read_rgba(info["image"])
+    data = _pt_load(asset_name, view)
+    own_mask = Path(data["mask"]) if data and data.get("mask") else None
+    mask = _rm_read_mask(str(own_mask) if own_mask and own_mask.is_file() else info["mask"])
+    f = max(1, int(math.ceil(max(mask.shape) / float(max(64, int(max_px))))))
+    pic = _pl_shrink((rgba[..., :3] * rgba[..., 3:4] + (1 - rgba[..., 3:4])).astype(np.float32), f)
+    ref = _pl_shrink(mask.astype(np.float32), f) >= 0.5
+    h, w = ref.shape
+    scene = _pl_scene(objs)
+    grown, info = _rm_grow(scene["co"], view, info, f, w, h)
+    if any(grown):
+        left, top, rest, low = grown
+        pic, ref = np.pad(pic, ((top, low), (left, rest), (0, 0)), constant_values=1.0), np.pad(ref, ((top, low), (left, rest)))
+        h, w = ref.shape
+    xy, z = _pl_project(scene["co"], view, info, f)
+    ids, wa, wb, depth = _pl_raster(xy, z, scene["tri"], w, h)
+    sil = ids >= 0
+    shown = np.ones((h, w, 3), np.float32)
+    res: Dict[str, Any] = {"asset": asset_name, "view": view}
+    reader = _PlPaint(scene)
+    if light == "paint":
+        cell = np.flatnonzero(sil.ravel())
+        shown.reshape(-1, 3)[cell] = reader.colours(ids.ravel()[cell], wa.ravel()[cell], wb.ravel()[cell])
+        if reader.guessed:
+            res["note"] = f"these materials are procedural, compared by their viewport colour: {sorted(reader.guessed)[:6]}. light=\"scene\" compares a real render"
+    else:
+        got = _pl_photo(objs, view, info, w, h, f, samples)
+        shown = got[:h, :w, :3] * got[:h, :w, 3:4] + (1 - got[:h, :w, 3:4])
+    both, union = ref & sil, ref | sil
+    if not both.any():
+        return {**res, "pass": False, "outline": 0.0, "error": "the model does not stand where the picture shows the object: check position, scale and view"}
+    r = max(1, int(round(0.0028 * max(mask.shape) / f)))
+    P = _pt_lab(_pt_calm(pic, 1, 0.06))
+    if light == "scene":                                        # how much brighter or darker the whole render is
+        y = lambda c: float(np.median((_pl_lin(c[both]) @ np.array([0.2126, 0.7152, 0.0722], np.float32))))
+        gain = max(1e-3, y(pic)) / max(1e-3, y(shown))
+        res["render_brightness"] = round(1 / gain, 2)
+        if not 0.87 < gain < 1.15:
+            res["brightness_fix"] = f"the render is {'darker' if gain > 1 else 'brighter'} than the picture: exposure {math.log2(gain):+.2f}, or change the lights"
+    M = _pt_lab(shown)
+    tol = 12.0 if light == "paint" else 18.0
+    dist = _pl_closest(P, M, r)
+    fits = both & (dist < tol)
+    lp, lm = _pl_lines(P, ref & sil, r), _pl_lines(M, ref & sil, r)
+    reach = max(2, 2 * r)
+    found = float((lp & _pl_wide(lm, reach)).sum()) / max(1, int(lp.sum()))
+    right = float((lm & _pl_wide(lp, reach)).sum()) / max(1, int(lm.sum()))
+    lines = 2 * found * right / max(1e-6, found + right) if lp.sum() > 30 else 1.0
+    g = {**_PL_GATES, **{str(k).lower(): float(v) for k, v in (gates or {}).items()}}
+    # a thin, jagged figure is nearly all outline: what lies within r pixels of it is rounding, not a mistake
+    seam = _pl_wide(ref, r) & _pl_wide(~ref, r)
+    off = (ref ^ sil) & ~seam
+    outline, colour = 1.0 - float(off.sum()) / max(1, int(union.sum())), float(fits.sum()) / max(1, int(both.sum()))
+    look = 1.0 - float((off | (both & ~fits)).sum()) / max(1, int(union.sum()))
+    res.update(outline=round(outline, 3), colour=round(colour, 3), lines=round(lines, 3), look=round(look, 3), outline_iou=round(_rm_iou(ref, sil), 3), tolerance_px=r * f, colour_distance=round(float(dist[both].mean()), 1),
+               lines_found=round(found, 3), lines_right=round(right, 3), gates=g, light=light)
+    res["pass"] = bool(outline >= g["outline"] and colour >= g["colour"] and lines >= g["lines"])
+    # the largest patches that are wrong, each with its place, its object and both colours
+    wrong = union & ~fits
+    wrong &= _pt_box(wrong.astype(np.float32), 1) > 0.55
+    centres = _pt_colours(P[ref], 12, 0.01)
+    fam = ((P[..., None, :] - centres[None, None]) ** 2).sum(axis=-1).argmin(axis=-1)
+    who = np.where(sil, scene["obj"][np.maximum(ids, 0)], len(scene["names"]))
+    state = np.where(ref & ~sil, 0, np.where(sil & ~ref, 1, 2))
+    key = np.where(wrong, 1 + state + 3 * (np.where(state == 1, 0, fam) + 13 * who), 0).astype(np.int64)
+    patch, n = _pt_patches(key)
+    size = np.bincount(patch.ravel(), minlength=n)
+    size[np.unique(patch[key == 0])] = 0
+    fixes = []
+    for i in np.argsort(-size)[:max(1, int(limit))]:
+        if size[i] < max(6, 0.0004 * ref.sum()):
+            break
+        ys, xs = np.nonzero(patch == i)
+        cx, cy = float(xs.mean()), float(ys.mean())
+        k = int(((xs - cx) ** 2 + (ys - cy) ** 2).argmin())
+        px, py = int(xs[k]), int(ys[k])
+        kind = int(state[py, px])
+        ax, ay = (px + 0.5) * f, (py + 0.5) * f
+        place = _rm_px_to_world(view, ax, ay, float(info["m_per_px"]), info["anchor_px"], info.get("turn_deg", 0.0))
+        fix = {"what": ("nothing there: the picture shows a part", "sticks out of the picture's outline", "wrong colour")[kind], "px": int(size[i]), "share": round(float(size[i]) / float(ref.sum()), 3),
+               "at_px": [round(v, 1) for v in _rm_px_to_source(info, ax, ay)], "box_px": _rm_box_to_source(info, (int(xs.min()) * f, int(ys.min()) * f, (int(xs.max()) + 1) * f, (int(ys.max()) + 1) * f)), "at_m": [round(float(c), 3) for c in place],
+               "where": _rm_where(view, patch == i)}
+        if kind != 1:
+            fix["picture"] = _pt_hex(np.median(pic[ys, xs], axis=0))
+        if kind != 0:
+            fix["model"], fix["object"] = _pt_hex(np.median(shown[ys, xs], axis=0)), scene["names"][int(who[py, px])]
+        if data and kind != 1:
+            cx, cy = ax - grown[0] * f, ay - grown[1] * f
+            fix["region"] = next((p["id"] for p in data["parts"] if p["box_px"][0] <= cx <= p["box_px"][2] and p["box_px"][1] <= cy <= p["box_px"][3]
+                                  and _pl_in_part(p, cx, cy)), None)
+        fixes.append({k: v for k, v in fix.items() if v is not None})
+    res["fix"] = fixes
+    # picture | model | what is wrong
+    heat = np.ones((h, w, 3), np.float32)
+    heat[both] = 0.86
+    grade = np.clip((dist - 0.5 * tol) / (3 * tol), 0, 1)[..., None]
+    heat = np.where((both & ~fits)[..., None], (1 - grade) * np.array([1.0, 0.80, 0.25], np.float32) + grade * np.array([0.85, 0.10, 0.05], np.float32), heat)
+    heat[ref & ~sil], heat[sil & ~ref] = (0.15, 0.35, 0.95), (0.70, 0.15, 0.85)
+    show = np.ones((h, w * 3 + 16, 4), np.float32)
+    show[:, :w, :3], show[:, w + 8:2 * w + 8, :3], show[:, 2 * w + 16:, :3] = pic, shown, heat
+    res["picture"] = _rm_write_png(_rm_ref_dir(asset_name) / f"look_{view.lower()}.png", show)
+    res["legend"] = "left: the picture, middle: the model, right: grey fits, yellow to red = wrong colour, blue = part missing, violet = sticks out"
+    if not res["pass"]:
+        low = min((("outline", outline), ("colour", colour), ("lines", lines)), key=lambda q: q[1] - g[q[0]])[0]
+        res["next"] = {"outline": "the outline is furthest off: move or rebuild the parts named under fix, blue and violet first",
+                       "colour": "the colours are furthest off: material_from_ref paints the parts from the picture, or set the colours named under fix",
+                       "lines": "the drawing inside is missing: ref_trace, then material_from_ref (details as paint), or build the parts named under fix"}[low]
+    return res
+
+
+def _pl_in_part(p, x: float, y: float) -> bool:
+    hit = False
+    for lp in [p["outline_px"]] + p["holes_px"]:
+        for (x1, y1), (x2, y2) in zip(lp, lp[1:] + lp[:1]):
+            if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+                hit = not hit
+    return hit
+
+
+# ---------------------------------------------------------------- the picture as paint
+def _pl_fill_polys(loops, w: int, h: int, x0: float, y0: float, k: float):
+    """Even-odd filled polygons on a w x h grid; k = grid pixels per picture pixel, x0, y0 = picture place of its corner."""
+    out = np.zeros((h, w), bool)
+    P = [(np.asarray(lp, np.float64) - (x0, y0)) * k for lp in loops]
+    lo = np.floor(np.min([p.min(axis=0) for p in P], axis=0)).astype(int)
+    hi = np.ceil(np.max([p.max(axis=0) for p in P], axis=0)).astype(int)
+    a, b, c, d = max(0, lo[0]), max(0, lo[1]), min(w, hi[0] + 1), min(h, hi[1] + 1)
+    if a >= c or b >= d:
+        return out
+    flips = np.zeros((d - b, c - a + 1), np.int32)
+    ys = np.arange(b, d) + 0.5
+    for p in P:
+        q = np.roll(p, -1, axis=0)
+        for (x1, y1), (x2, y2) in zip(p, q):
+            if y1 == y2:
+                continue
+            i0, i1 = np.searchsorted(ys, min(y1, y2), "left"), np.searchsorted(ys, max(y1, y2), "left")
+            if i0 >= i1:
+                continue
+            x = x1 + (ys[i0:i1] - y1) * (x2 - x1) / (y2 - y1)
+            j = np.clip(np.ceil(x - 0.5).astype(int) - a, 0, c - a)
+            np.add.at(flips, (np.arange(i0, i1), j), 1)
+    out[b:d, a:c] = np.cumsum(flips, axis=1)[:, :-1] % 2 == 1
+    return out
+
+
+def _pl_lost(pic, parts, colours, label):
+    """Where flat regions leave something out (a pattern, a soft shade, lines thinner than two pixels): how much of the
+    picture itself belongs there, 0-1 for every pixel. Along the outline never: there the background shines through."""
+    H, W = label.shape
+    z = 3 if max(H, W) <= 1100 else 2 if max(H, W) <= 2200 else 1
+    big = np.full((H * z, W * z), -1, np.int32)
+    for i, p in enumerate(parts):
+        if not p.get("see_through"):
+            big[_pl_fill_polys([p["outline_px"]] + p["holes_px"], W * z, H * z, 0.0, 0.0, float(z))] = i
+    own = np.repeat(np.repeat(pic, z, axis=0), z, axis=1)
+    flat = np.where((big >= 0)[..., None], colours[np.maximum(big, 0)], own).astype(np.float32)
+    flat = _pl_shrink(flat, z) if z > 1 else flat
+    soft = lambda a: np.dstack([_pt_box(a[..., c].astype(np.float32), 1) for c in range(3)])
+    off = np.sqrt(((_pt_lab(soft(flat)) - _pt_lab(soft(pic))) ** 2).sum(axis=2))
+    w = np.clip((off - 11.0) / 8.0, 0, 1)
+    w = _pt_box(np.where(_pl_wide(w > 0.5, 1), np.maximum(w, 0.7), w).astype(np.float32), 1)
+    w[_pl_wide(label < 0, 2)] = 0.0
+    return w
+
+
+def _pl_spread(label, reach: Optional[float] = None, else_: int = 0):
+    """Every empty place (-1) takes the number of the nearest filled one; farther than reach away it takes else_."""
+    h, w = label.shape
+    if (label >= 0).all() or not (label >= 0).any():
+        return label
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.int32)
+    sy, sx = np.where(label >= 0, yy, -10 ** 6), np.where(label >= 0, xx, -10 ** 6)
+    best = np.where(label >= 0, 0, np.iinfo(np.int64).max).astype(np.int64)
+    step = 1 << max(0, int(math.ceil(math.log2(max(h, w)))) - 1)
+    steps = []
+    while step >= 1:
+        steps.append(step)
+        step //= 2
+    for s in steps + [1]:
+        for dy in (-s, 0, s):
+            for dx in (-s, 0, s):
+                if not (dx or dy):
+                    continue
+                y0, y1, x0, x1 = max(0, -dy), min(h, h - dy), max(0, -dx), min(w, w - dx)
+                if y0 >= y1 or x0 >= x1:
+                    continue
+                cy, cx = sy[y0 + dy:y1 + dy, x0 + dx:x1 + dx], sx[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+                d = (cy.astype(np.int64) - yy[y0:y1, x0:x1]) ** 2 + (cx.astype(np.int64) - xx[y0:y1, x0:x1]) ** 2
+                near = d < best[y0:y1, x0:x1]
+                if near.any():
+                    best[y0:y1, x0:x1][near] = d[near]
+                    sy[y0:y1, x0:x1][near], sx[y0:y1, x0:x1][near] = cy[near], cx[near]
+    out = label[sy, sx]
+    if reach is not None:
+        out[best > reach * reach] = else_
+    return out
+
+
+def _pl_contour(seen, light, most: int):
+    """The dark line a cartoon has round every part: how many pixels wide it is on this one, 0 when there is none, and
+    the strip along the edge in which it lies. light = lightness of the picture; a part that is dark all over has no line."""
+    ys, xs = np.nonzero(seen)
+    if not len(ys):
+        return 0, None
+    y0, y1, x0, x1 = max(0, ys.min() - 1), ys.max() + 2, max(0, xs.min() - 1), xs.max() + 2
+    here = np.pad(seen[y0:y1, x0:x1], 1)
+    dark = np.pad(light[y0:y1, x0:x1] < 42.0, 1)
+    out, rings = ~here, []
+    for _ in range(most + 2):                                   # ring by ring from the edge inwards: how much of it is dark
+        wider = _pl_wide(out, 1)
+        ring = wider & ~out
+        rings.append(float(dark[ring].mean()) if ring.any() else 1.0)
+        out = wider
+    start = next((i for i in range(min(3, len(rings))) if rings[i] >= 0.5), None)     # the outermost pixel is half background: it may look pale
+    end = next((i for i in range(start, len(rings)) if rings[i] < 0.5), None) if start is not None else None
+    if end is None:
+        return 0, None
+    return end, _pl_wide(~seen, end + 3)
+
+
+def _pl_between(a, u, v):
+    """Values of a picture at the places u (across) x v (down), mixed from the four pixels round each."""
+    iu, iv = u.astype(int), v.astype(int)
+    fu, fv = (u - iu)[None, :, None].astype(np.float32), (v - iv)[:, None, None].astype(np.float32)
+    return (a[iv][:, iu] * (1 - fu) + a[iv][:, iu + 1] * fu) * (1 - fv) + (a[iv + 1][:, iu] * (1 - fu) + a[iv + 1][:, iu + 1] * fu) * fv
+
+
+def _pl_pack(sizes, side: int, gap: int):
+    """Places for rectangles (picture pixels) on a square texture: the largest scale at which all fit, in rows."""
+    order = sorted(range(len(sizes)), key=lambda i: -sizes[i][1])
+
+    def rows(k):
+        x = y = tall = 0
+        out = {}
+        for i in order:
+            w, h = int(math.ceil(sizes[i][0] * k)) + 2 * gap, int(math.ceil(sizes[i][1] * k)) + 2 * gap
+            if w > side or h > side:
+                return None
+            if x + w > side:
+                x, y, tall = 0, y + tall, 0
+            if y + h > side:
+                return None
+            out[i] = (x + gap, y + gap)
+            x, tall = x + w, max(tall, h)
+        return out
+    lo, hi, best = 0.0, side / max(1e-6, max(max(s) for s in sizes)), None
+    for _ in range(26):
+        k = (lo + hi) / 2
+        got = rows(k)
+        if got:
+            lo, best = k, (k, got)
+        else:
+            hi = k
+    return best
+
+
+def kit_material_from_ref(
+    objects: List[str],
+    asset_name: str,
+    view: str = "FRONT",
+    source: str = "trace",
+    texture_px: int = 1024,
+    back: Any = "auto",
+    regions: Optional[Dict[str, List[str]]] = None,
+    glow: Any = None,
+    glow_strength: float = 1.0,
+    roughness: float = 0.6,
+    metallic: float = 0.0,
+    name: Optional[str] = None,
+    keep_materials: bool = False,
+    patch: bool = True,
+    contour: str = "auto",
+) -> Dict[str, Any]:
+    """Paint objects with what the picture shows of them: one texture for all, one material."""
+    if bpy is None or np is None:
+        return {"error": "material_from_ref needs Blender's Python with numpy"}
+    view = str(view or "FRONT").upper()
+    if view not in _RM_VIEWS:
+        return unknown_word("view", view, _RM_ORDER)
+    source = str(source or "trace").lower()
+    if source not in _PL_SOURCES:
+        return unknown_word("source", source, _PL_SOURCES)
+    contour = str(contour or "auto").lower()
+    if contour not in _PL_CONTOURS:
+        return unknown_word("contour", contour, _PL_CONTOURS)
+    backs = back if isinstance(back, dict) else {"": back}
+    for b in backs.values():
+        if str(b).lower() not in _PL_BACKS and not (isinstance(b, str) and b.startswith("#") and len(b) == 7):
+            return unknown_word("back", b, _PL_BACKS + ("#RRGGBB",))
+    info = _rm_load_meta(asset_name)["views"].get(view)
+    if not info:
+        return {"error": f"the {view} picture of '{asset_name}' is not measured yet: ref_measure first"}
+    objs, err = _pl_objects([objects] if isinstance(objects, str) else objects)
+    if err:
+        return err
+    if any(o.type != "MESH" for o in objs):
+        return {"error": f"only meshes can take a texture: convert {[o.name for o in objs if o.type != 'MESH']} first"}
+    side = int(texture_px)
+    if not 64 <= side <= 8192:
+        return {"error": "texture_px must be 64-8192"}
+    data = _pt_load(asset_name, view)
+    if source == "trace" and data is None:
+        return {"error": f"source \"trace\" needs a traced picture: ref_trace(asset_name=..., view=\"{view}\", shades=\"keep\") first, or source=\"picture\""}
+    parts = data["parts"] if data else []
+    number = {p["id"]: i for i, p in enumerate(parts)}
+    rgba = _rm_read_rgba(info["image"])
+    mask = _rm_read_mask(data["mask"] if data and data.get("mask") and Path(data["mask"]).is_file() else info["mask"])
+    H, W = mask.shape
+    # what the picture shows of each object: seen by the picture's camera, in front of all the others
+    scene = _pl_scene(objs + [o for o in _pl_objects(None)[0] if o not in objs])
+    xy, z = _pl_project(scene["co"], view, info)
+    ids, _, _, _ = _pl_raster(xy, z, scene["tri"], W, H)
+    who = np.where(ids >= 0, scene["obj"][np.maximum(ids, 0)], -1)
+    at = {n: i for i, n in enumerate(scene["names"])}
+    label = np.full((H, W), -1, np.int32)
+    if source == "trace":
+        for i, p in enumerate(parts):
+            if not p.get("see_through"):
+                label[_pl_fill_polys([p["outline_px"]] + p["holes_px"], W, H, 0.0, 0.0, 1.0)] = i
+    given = {k: [r.upper() for r in ([v] if isinstance(v, str) else v)] for k, v in (regions or {}).items()}
+    wrong = sorted({r for v in given.values() for r in v if r not in number and not any(p["paint"] == r for p in parts)})
+    if wrong or any(k not in at for k in given):
+        return {"error": f"regions: unknown {wrong or [k for k in given if k not in at]}"}
+    jobs, warn, mine_of = [], [], {}
+    for ob in objs:
+        tag = {}
+        try:
+            tag = json.loads(ob.get("kit_trace", "{}"))
+        except (TypeError, ValueError):
+            pass
+        mirrored = tag.get("side", 1) < 0
+        if ob.name in given:
+            mine = {number[p["id"]] for p in parts if p["id"] in given[ob.name] or p["paint"] in given[ob.name]}
+        elif tag.get("asset") == asset_name and tag.get("view") == view and source == "trace" and tag.get("stamp") == data.get("stamp") and all(r in number for r in tag.get("regions", ["?"])):
+            mine = {number[r] for r in tag["regions"]}
+        else:
+            mine = None                                         # what is seen of it (also when the picture was traced again since)
+        mine_of[ob.name] = (mine, mirrored)
+    tiles: List[Dict[str, Any]] = []
+    light_of = _pt_lab(_pt_calm((rgba[..., :3] * rgba[..., 3:4] + (1 - rgba[..., 3:4])).astype(np.float32), 1, 0.05))[..., 0]
+    tones = _pt_lab(np.array([[int(p["color"][q:q + 2], 16) / 255 for q in (1, 3, 5)] for p in parts], np.float32))[:, 0] if parts else np.zeros(0, np.float32)
+    lines_px: List[int] = []
+    M = {o.name: np.array(o.matrix_world, np.float64) for o in objs}
+    for ob in objs:
+        mine, mirrored = mine_of[ob.name]
+        me = ob.data
+        c = np.empty(len(me.vertices) * 3, np.float64)
+        me.vertices.foreach_get("co", c)
+        world = c.reshape(-1, 3) @ M[ob.name][:3, :3].T + M[ob.name][:3, 3]
+        if mirrored:
+            world = world * np.array([-1.0, 1.0, 1.0])
+        px, _ = _pl_project(world, view, info)
+        normal = np.empty(len(me.polygons) * 3, np.float64)
+        me.polygons.foreach_get("normal", normal)
+        nw = normal.reshape(-1, 3) @ np.linalg.inv(M[ob.name][:3, :3])
+        if mirrored:
+            nw = nw * np.array([-1.0, 1.0, 1.0])
+        nw /= np.maximum(np.linalg.norm(nw, axis=1, keepdims=True), 1e-12)
+        toward = np.array(_rm_axes(view, info.get("turn_deg", 0.0))[1])
+        away = nw @ toward < -0.05
+        seen = who == at.get(ob.name, -2)
+        lo, hi = px.min(axis=0) - 0.5, px.max(axis=0) + 0.5
+        how = str(backs.get(ob.name, backs.get("", "auto")))
+        if how.lower() == "auto":                               # a flat plate shows its drawing on both sides, a body only what reaches its outline
+            box = sorted(ob.dimensions)
+            form = ob.get("kit_form") or ("plate" if box[0] < 0.18 * box[1] else "round")
+            how = "same" if form == "plate" else "shell"
+        if how.lower() == "plain":                              # the colour that covers most of what is seen of it
+            here = label[np.isin(label, list(mine)) if mine is not None else seen & (label >= 0)]
+            if len(here):
+                how = parts[int(np.bincount(here).argmax())]["color"]
+            else:
+                how = _pt_hex(np.median(rgba[seen & mask][:, :3], axis=0)) if (seen & mask).any() else "same"
+        width, band = (0, None) if contour == "keep" else _pl_contour(seen & mask, light_of, max(3, int(0.022 * max(H, W))))
+        jobs.append({"ob": ob, "px": px, "away": away, "seen": seen, "line": width, "band": band, "mine": mine, "lo": lo, "hi": hi, "back": how if how.startswith("#") else how.lower(), "mirrored": mirrored})
+    # a cartoon line runs round nearly every part; a dark rim on one of them alone is its design
+    area = [int(j["seen"].sum()) for j in jobs]
+    if sum(a for a, j in zip(area, jobs) if j["line"]) > 0.4 * max(1, sum(area)):
+        lines_px = [j["line"] for j in jobs if j["line"]]
+        for j in jobs:
+            here = j["seen"] & mask
+            if not j["line"] and here.any() and float((light_of[here] < 42.0).mean()) < 0.6:      # partly hidden: too little of its line shows
+                j["band"] = _pl_wide(~j["seen"], int(np.median(lines_px)) + 3)
+    else:
+        for j in jobs:
+            j["band"] = None
+    # one tile per object for its front, twins share it, one more for the back where that differs
+    def same_tile(a, b):
+        return a["mine"] is not None and a["mine"] == b["mine"] and np.abs(a["lo"] - b["lo"]).max() < 1.5 and np.abs(a["hi"] - b["hi"]).max() < 1.5
+    for j in jobs:
+        twin = next((k for k in jobs if k is not j and "tile" in k and same_tile(k, j)), None)
+        if twin is not None:
+            j["tile"] = twin["tile"]
+            if j["back"] == "shell" and j["away"].any() and "back_tile" not in twin:
+                twin["back_tile"] = len(tiles)
+                tiles.append({"job": twin, "kind": "shell"})
+            j["back_tile"] = twin.get("back_tile", j["tile"])
+            continue
+        j["tile"] = len(tiles)
+        tiles.append({"job": j, "kind": "front"})
+        if j["away"].any() and j["back"] == "shell":
+            j["back_tile"] = len(tiles)
+            tiles.append({"job": j, "kind": "shell"})
+    plain = sorted({j["back"] for j in jobs if j["back"].startswith("#")})
+    # what each tile shows
+    for t in tiles:
+        j = t["job"]
+        x0, y0, x1, y1 = (int(v) for v in (math.floor(j["lo"][0]) - 1, math.floor(j["lo"][1]) - 1, math.ceil(j["hi"][0]) + 1, math.ceil(j["hi"][1]) + 1))
+        t["box"] = (x0, y0, x1, y1)
+        if source == "trace":
+            if j["mine"] is None:
+                clear = j["seen"] & ~_pl_wide((who >= 0) & ~j["seen"], 1)
+                j["clear"] = clear if clear.sum() > 0.3 * j["seen"].sum() else j["seen"]
+                got = np.bincount(label[j["clear"] & (label >= 0)], minlength=len(parts))
+                whole = np.bincount(label[(who >= 0) & (label >= 0)], minlength=len(parts))
+                use = set()
+                for i in np.flatnonzero(got).tolist():
+                    if got[i] < 0.5 * whole[i]:                 # shown mostly by another object: is this only what spills over the border?
+                        here = j["clear"] & (label == i)
+                        spill = here & _pl_wide((label == i) & (who >= 0) & ~j["seen"], 3)
+                        if spill.sum() > 0.85 * here.sum():
+                            continue
+                    use.add(i)
+                t["cut"] = True                                 # a region that runs on over a neighbour ends where the object ends
+            else:
+                use = set(j["mine"])
+            t["use"] = use
+    if not tiles:
+        return {"error": "nothing to paint"}
+    empty = [t["job"]["ob"].name for t in tiles if source == "trace" and not t["use"]]
+    if empty:
+        warn.append(f"the picture shows nothing of {sorted(set(empty))[:8]} (hidden behind other parts): they get the nearest colour")
+    sizes = [(t["box"][2] - t["box"][0], t["box"][3] - t["box"][1]) for t in tiles]
+    gap = max(2, side // 256)
+    extra = (gap * 4) if plain else 0
+    packed = _pl_pack(sizes + ([(1e-3, 1e-3)] * len(plain)), side - extra, gap)
+    if packed is None:
+        return {"error": f"{len(tiles)} parts do not fit on {side} px: texture_px={side * 2}"}
+    k, spots = packed
+    paint = np.zeros((side, side, 3), np.float32)
+    light_map = np.zeros((side, side, 3), np.float32)
+    done = np.zeros((side, side), bool)
+    colours = np.array([[int(p["color"][q:q + 2], 16) / 255 for q in (1, 3, 5)] for p in parts], np.float32) if parts else np.zeros((0, 3), np.float32)
+    shine = {str(g).upper() for g in ([glow] if isinstance(glow, str) else glow or [])}
+    lit = np.array([p["id"] in shine or p["paint"] in shine for p in parts], bool) if parts else np.zeros(0, bool)
+    if shine and not lit.any():
+        return {"error": f"glow: no such region or paint: {sorted(shine)}", "paints": [c["paint"] for c in data["paints"]] if data else []}
+    ss = 2 if side <= 2048 else 1                               # drawn finer, then averaged: smooth edges
+    lost = shown_pic = None
+    if source == "trace" and patch:
+        shown_pic = _pt_calm((rgba[..., :3] * rgba[..., 3:4] + (1 - rgba[..., 3:4])).astype(np.float32), 1, 0.03)
+        lost = _pl_lost(shown_pic, parts, colours, label)
+    seen_label = np.where(mask, 0, -1)
+    for i, t in enumerate(tiles):
+        x0, y0, x1, y1 = t["box"]
+        tw, th = int(math.ceil((x1 - x0) * k)) + 2 * gap, int(math.ceil((y1 - y0) * k)) + 2 * gap
+        ox, oy = spots[i][0] - gap, spots[i][1] - gap
+        fx, fy = x0 - gap / k, y0 - gap / k                     # picture place of the tile's corner
+        j = t["job"]
+        if source == "trace":
+            lab = np.full((th * ss, tw * ss), -1, np.int32)
+            for r in sorted(t["use"], key=lambda r: -parts[r]["area_px"]):
+                p = parts[r]
+                lab[_pl_fill_polys([p["outline_px"]] + p["holes_px"], tw * ss, th * ss, fx, fy, k * ss)] = r
+            gx = np.clip(np.floor(fx + (np.arange(tw * ss) + 0.5) / (k * ss)).astype(int), 0, W - 1)
+            gy = np.clip(np.floor(fy + (np.arange(th * ss) + 0.5) / (k * ss)).astype(int), 0, H - 1)
+            if t.get("cut"):                                    # only where the object itself is seen, a pixel away from what covers it
+                lab[~j["clear"][gy][:, gx]] = -1
+            if j["band"] is not None and (t["kind"] == "shell" or contour == "drop"):       # the drawn line round the part belongs to this one view
+                bare = np.where(j["band"][gy][:, gx] & (tones[np.maximum(lab, 0)] < 45.0), -1, lab)
+                lab = bare if (bare >= 0).any() else lab
+            if t["kind"] == "shell" and (lab >= 0).any():       # without what lies inside: only regions that reach the outline
+                rim = _pl_wide(~(lab >= 0), max(1, int(1.6 * k * ss))) & (lab >= 0)
+                edge = np.bincount(lab[rim], minlength=len(parts))
+                whole = np.bincount(lab[lab >= 0], minlength=len(parts))
+                keep = (edge > 0.10 * np.sqrt(np.maximum(whole, 1)) * k * ss) & (edge > 0)
+                if keep.any():
+                    lab[(lab >= 0) & ~keep[np.maximum(lab, 0)]] = -1
+            if not (lab >= 0).any():                            # nothing seen: the colour of the nearest region
+                mid = (j["lo"] + j["hi"]) / 2
+                near = min(range(len(parts)), key=lambda r: math.dist(parts[r]["mid_px"], mid))
+                lab[:] = near
+            real = (lab >= 0) & ~lit[np.maximum(lab, 0)]
+            most = int(np.bincount(lab[lab >= 0], minlength=len(parts)).argmax())   # far from anything seen: its main colour, no streaks
+            lab = _pl_spread(lab, 0.09 * math.hypot(*lab.shape), most)
+            fine = colours[lab]
+            if lost is not None and t["kind"] == "front":       # what the regions leave out comes from the picture itself
+                u = np.clip(fx + (np.arange(tw * ss) + 0.5) / (k * ss) - 0.5, 0, W - 1.001)
+                v = np.clip(fy + (np.arange(th * ss) + 0.5) / (k * ss) - 0.5, 0, H - 1.001)
+                share = (_pl_between(lost[..., None], u, v)[..., 0] * real)[..., None]
+                if share.max() > 0.02:
+                    fine = fine * (1 - share) + _pl_between(shown_pic, u, v) * share
+            fine = _pl_lin(fine)
+            if lit.any():                                       # what glows brings its own light: little of the lamps' light on top
+                light_map[oy:oy + th, ox:ox + tw] = _pl_srgb(_pl_shrink(fine * lit[lab][..., None], ss))
+                fine = fine * np.where(lit[lab], 0.12, 1.0)[..., None].astype(np.float32)
+            tile = _pl_srgb(_pl_shrink(fine, ss))
+        else:
+            own = j["seen"] & mask if j["mine"] is None else np.isin(label, list(j["mine"]))
+            if j["band"] is not None and (t["kind"] == "shell" or contour == "drop"):
+                bare = own & ~_pl_wide(j["band"] & (light_of < 62.0) & own, 1)
+                own = bare if bare.any() else own
+            calm_own = own & (_pt_box((~mask).astype(np.float32), 1) < 1e-6)
+            own = calm_own if calm_own.sum() > 8 else own
+            if not own.any():
+                own = seen_label >= 0
+            a, b = max(0, x0 - 2), max(0, y0 - 2)
+            c, d = min(W, x1 + 2), min(H, y1 + 2)
+            idx = np.where(own[b:d, a:c], np.arange((d - b) * (c - a)).reshape(d - b, c - a), -1).astype(np.int32)
+            if not (idx >= 0).any():
+                idx = np.arange(idx.size).reshape(idx.shape).astype(np.int32)
+            src = rgba[b:d, a:c, :3].reshape(-1, 3)[_pl_spread(idx)]
+            u = np.clip(fx + (np.arange(tw) + 0.5) / k - a - 0.5, 0, c - a - 1.001)
+            v = np.clip(fy + (np.arange(th) + 0.5) / k - b - 0.5, 0, d - b - 1.001)
+            tile = _pl_between(src, u, v)
+        paint[oy:oy + th, ox:ox + tw] = tile
+        done[oy:oy + th, ox:ox + tw] = True
+        t["uv"] = lambda q, ox=ox, oy=oy, fx=fx, fy=fy: np.stack([(ox + (q[:, 0] - fx) * k) / side, 1 - (oy + (q[:, 1] - fy) * k) / side], axis=1)
+    swatch = {}
+    for i, c in enumerate(plain):
+        x, y = side - extra + gap // 2, min(side - 1, i * gap * 4)
+        paint[y:y + gap * 4, side - extra:] = [int(c[q:q + 2], 16) / 255 for q in (1, 3, 5)]
+        swatch[c] = ((x + gap) / side, 1 - (y + gap * 2) / side)
+    if not done.all():                                          # no black between the tiles: small pictures of it stay clean
+        fill = np.median(paint[done], axis=0) if done.any() else 0.5
+        rest = ~done
+        if extra:
+            rest[:, side - extra:] = False
+        paint[rest] = fill
+    # texture, material, UV maps
+    label_name = name or f"MAT_{asset_name}_Paint"
+    base = label_name[4:] if label_name.startswith("MAT_") else label_name
+
+    def to_image(title, rgb):
+        im = bpy.data.images.get(title)
+        if im is not None and tuple(im.size) != (side, side):
+            bpy.data.images.remove(im)
+            im = None
+        if im is None:
+            im = bpy.data.images.new(title, width=side, height=side, alpha=False)
+        px = np.ones((side, side, 4), np.float32)
+        px[..., :3] = np.clip(rgb[::-1], 0, 1)
+        im.pixels.foreach_set(px.ravel())
+        im.update()
+        path = _rm_ref_dir(asset_name) / f"{title}.png"
+        im.filepath_raw, im.file_format = str(path), "PNG"
+        im.save()
+        if im.packed_file:                                      # painted a second time: the .blend would keep the first paint
+            im.unpack(method="REMOVE")
+        im.pack()
+        return im, str(path)
+    im, path = to_image(f"T_{base}_Color", paint)
+    mat = bpy.data.materials.get(label_name) or bpy.data.materials.new(label_name)
+    if hasattr(mat, "use_nodes") and not mat.use_nodes:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image, tex.location, bsdf.location, out.location = im, (-620, 200), (-260, 200), (60, 200)
+    nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
+    bsdf.inputs["Roughness"].default_value, bsdf.inputs["Metallic"].default_value = float(roughness), float(metallic)
+    gloss = bsdf.inputs.get("Specular IOR Level") or bsdf.inputs.get("Specular")
+    if gloss is not None:                                       # shine lies in the drawing already; more would wash the colours out
+        gloss.default_value = 0.5 if float(metallic) > 0 or float(roughness) < 0.4 else 0.08
+    files = {"color": path}
+    if lit.any() and source == "trace":
+        im2, files["glow"] = to_image(f"T_{base}_Glow", light_map)
+        tex2 = nt.nodes.new("ShaderNodeTexImage")
+        tex2.image, tex2.location = im2, (-620, -160)
+        nt.links.new(tex2.outputs["Color"], bsdf.inputs.get("Emission Color") or bsdf.inputs["Emission"])
+        bsdf.inputs["Emission Strength"].default_value = float(glow_strength)
+        try:
+            mat.cycles.emission_sampling = "NONE"               # it shines for the eye and does not colour its neighbours; faster too
+        except (AttributeError, TypeError):
+            pass
+    mat.diffuse_color = (*[float(v) for v in _pl_lin(np.median(paint[done], axis=0))], 1.0)
+    for j in jobs:
+        me = j["ob"].data
+        if me.users > 1:
+            me = j["ob"].data = me.copy()
+        layer = me.uv_layers.get("UVMap") or (me.uv_layers[0] if me.uv_layers else me.uv_layers.new(name="UVMap"))
+        layer.active = layer.active_render = True
+        starts, totals, corners = (np.empty(n, np.int32) for n in (len(me.polygons), len(me.polygons), len(me.loops)))
+        me.polygons.foreach_get("loop_start", starts)
+        me.polygons.foreach_get("loop_total", totals)
+        me.loops.foreach_get("vertex_index", corners)
+        behind = np.zeros(len(me.loops), bool)
+        order = np.argsort(starts)
+        behind[:] = np.repeat(j["away"][order], totals[order])
+        uv = tiles[j["tile"]]["uv"](j["px"][corners])
+        if j["back"].startswith("#"):
+            uv[behind] = swatch[j["back"]]
+        elif j.get("back_tile", j["tile"]) != j["tile"]:
+            uv[behind] = tiles[j["back_tile"]]["uv"](j["px"][corners[behind]])
+        layer.data.foreach_set("uv", uv.astype(np.float32).ravel())
+        if not keep_materials or not me.materials:
+            me.materials.clear()
+            me.materials.append(mat)
+            me.polygons.foreach_set("material_index", np.zeros(len(me.polygons), np.int32))
+        else:
+            slot = next((i for i, m in enumerate(me.materials) if m == mat), None)
+            if slot is None:
+                me.materials.append(mat)
+        me.update()
+    res = {"material": mat.name, "texture": files, "texture_px": side, "texels_per_picture_px": round(k, 2), "objects": [o.name for o in objs], "tiles": len(tiles), "source": source,
+           "next": f"ref_compare_look(asset_name=\"{asset_name}\", view=\"{view}\") shows what still differs"}
+    if lost is not None:
+        res["from_the_picture_itself"] = round(float((lost > 0.5)[label >= 0].mean()), 3)
+    if lines_px:
+        res["contour"] = {"parts": len(lines_px), "width_px": int(np.median(lines_px)), "left_out": "everywhere" if contour == "drop" else "on the back"}
+        if contour == "auto" and any(j["back"] == "shell" for j in jobs):
+            res["contour"]["note"] = ("the picture draws a dark line round its parts; painted on a round body it becomes a dark band from the side. For a model seen from all sides: "
+                                      "contour=\"drop\", then look_apply_theme(theme=\"cartoon\", outline=true) draws such a line in 3D")
+    if source == "picture" and k > 2.2:
+        res["note"] = "the texture is finer than the picture: soft close up. source=\"trace\" draws crisp edges at any size"
+    if warn:
+        res["warning"] = "; ".join(warn)
+    return res
+
+# --- outline_shapes.py ---
+"""
+Shapes drawn as an outline, for blender-kit v4.4.
+
+  kit_mesh_from_outline   corners in metres or picture pixels -> a plate with frame, raised middle, one or two faces:
+                          armour, wings, feathers, blades, emblems, stars, signs, letters, leaves, window frames
+"""
+import math
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import bpy
+    import bmesh
+    from mathutils import Matrix, Vector
+    from mathutils.geometry import delaunay_2d_cdt
+except ImportError:
+    bpy = None
+    bmesh = None
+    Matrix = None
+    Vector = None
+    delaunay_2d_cdt = None
+
+_OUTLINE_PROFILES = ("flat", "gem", "ridge", "open", "round")
+
+
+# ---------------------------------------------------------------- flat geometry
+def _ol_area(P: Sequence[Sequence[float]]) -> float:
+    return 0.5 * sum(P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1] for i in range(len(P)))
+
+
+def _ol_cross(P) -> Optional[Tuple[int, int]]:
+    """First pair of sides that cut each other (neighbours do not count)."""
+    n = len(P)
+
+    def side(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    for i in range(n):
+        a, b = P[i], P[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            c, d = P[j], P[(j + 1) % n]
+            if side(a, b, c) * side(a, b, d) < 0 and side(c, d, a) * side(c, d, b) < 0:
+                return i, j
+    return None
+
+
+def _ol_untie(P):
+    """An outline found in a picture can cross itself in a tiny loop at a sharp corner: cut the smaller loop off."""
+    P = [tuple(q) for q in P]
+    for _ in range(40):
+        cut = _ol_cross(P)
+        if not cut or len(P) < 5:
+            break
+        i, j = sorted(cut)
+        n = len(P)
+        (ax, ay), (bx, by), (cx, cy), (dx, dy) = P[i][:2], P[(i + 1) % n][:2], P[j][:2], P[(j + 1) % n][:2]
+        det = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx)
+        t = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / det if abs(det) > 1e-12 else 0.5
+        x = (ax + min(1.0, max(0.0, t)) * (bx - ax), ay + min(1.0, max(0.0, t)) * (by - ay))
+        one, two = P[i + 1:j + 1] + [x], P[j + 1:] + P[:i + 1] + [x]
+        P = one if abs(_ol_area(one)) > abs(_ol_area(two)) else two
+        P = [q for k, q in enumerate(P) if math.dist(q[:2], P[k - 1][:2]) > 1e-9]
+    return P
+
+
+def _ol_inside(P, x: float, y: float) -> bool:
+    hit = False
+    for i in range(len(P)):
+        (x1, y1), (x2, y2) = P[i][:2], P[(i + 1) % len(P)][:2]
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            hit = not hit
+    return hit
+
+
+def _ol_inset_once(P, w: float) -> Optional[List[Tuple[float, float]]]:
+    """Every side of a counter-clockwise outline moved in by w; sides that shrink to nothing fall together.
+    One point per corner, or None when w does not fit."""
+    n = len(P)
+    lines = []
+    for i in range(n):
+        ax, ay = P[i][:2]
+        bx, by = P[(i + 1) % n][:2]
+        ln = math.hypot(bx - ax, by - ay)
+        dx, dy = (bx - ax) / ln, (by - ay) / ln
+        lines.append((ax - dy * w, ay + dx * w, dx, dy))
+    live = list(range(n))
+
+    def meet(i, j, corner):
+        ax, ay, dx, dy = lines[i]
+        bx, by, ex, ey = lines[j]
+        den = dx * ey - dy * ex
+        if abs(den) < 1e-6:  # the same direction: the corner simply moves in
+            return corner[0] - dy * w, corner[1] + dx * w
+        t = ((bx - ax) * ey - (by - ay) * ex) / den
+        return ax + dx * t, ay + dy * t
+
+    while True:
+        m = len(live)
+        if m < 3:
+            return None
+        pts = [meet(live[k - 1], live[k], P[live[k]]) for k in range(m)]  # where live side k starts
+        worst, bad = None, -1e-12
+        for k in range(m):
+            _, _, dx, dy = lines[live[k]]
+            q0, q1 = pts[k], pts[(k + 1) % m]
+            run = (q1[0] - q0[0]) * dx + (q1[1] - q0[1]) * dy
+            if run < bad:
+                worst, bad = k, run
+        if worst is None:
+            break
+        live.pop(worst)
+    out, k = [], 0
+    for i in range(n):  # corner i lies between side i-1 and side i: it goes where the next live side starts
+        while k < m and live[k] < i:
+            k += 1
+        out.append(pts[k % m])
+    return out
+
+
+def _ol_inset(P, w: float) -> Tuple[List[Tuple[float, float]], float]:
+    """The inset outline and the width really used (less than asked when the shape is too narrow)."""
+    if w <= 0:
+        return [tuple(p[:2]) for p in P], 0.0
+
+    def fits(v):
+        Q = _ol_inset_once(P, v)
+        if Q is None:
+            return None
+        slim = [q for i, q in enumerate(Q) if math.dist(q, Q[i - 1]) > 1e-9]
+        if len(slim) < 3 or _ol_area(slim) <= 0 or _ol_cross(slim) or not all(_ol_inside(P, *q) for q in slim):
+            return None
+        return Q
+
+    Q = fits(w)
+    if Q is not None:
+        return Q, w
+    lo, hi, best = 0.0, w, None
+    for _ in range(24):
+        mid = 0.5 * (lo + hi)
+        Q = fits(mid)
+        if Q is None:
+            hi = mid
+        else:
+            lo, best = mid, Q
+    if best is None:
+        return [tuple(p[:2]) for p in P], 0.0
+    use = 0.8 * lo  # a little less than the limit, so the middle keeps a face
+    return fits(use) or best, use
+
+
+def _ol_fill(loop, inner, lines) -> Tuple[List[Tuple[float, float]], List[Tuple[int, int, int]], List[List[int]]]:
+    """Triangles over an outline with extra points and lines inside. Returns points, triangles, source ids."""
+    pts = [Vector(p[:2]) for p in loop] + [Vector(p[:2]) for p in inner]
+    n = len(loop)
+    size = max(max(p.x for p in pts) - min(p.x for p in pts), max(p.y for p in pts) - min(p.y for p in pts), 1e-9)
+    out = delaunay_2d_cdt(pts, lines, [list(range(n))], 1, 1e-6 * size)
+    co, faces, ids = out[0], out[2], out[3]
+    tris = []
+    for f in faces:
+        c = sum((co[i] for i in f), Vector((0.0, 0.0))) / len(f)
+        if _ol_inside(loop, c.x, c.y):
+            tris.append(tuple(f))
+    return [tuple(c) for c in co], tris, ids
+
+
+def _ol_middle(P) -> Tuple[float, float]:
+    """Centre of the area; when it lies outside (a crescent), the inside point farthest from the edge."""
+    A = _ol_area(P)
+    cx = sum((P[i][0] + P[(i + 1) % len(P)][0]) * (P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1]) for i in range(len(P))) / (6 * A)
+    cy = sum((P[i][1] + P[(i + 1) % len(P)][1]) * (P[i][0] * P[(i + 1) % len(P)][1] - P[(i + 1) % len(P)][0] * P[i][1]) for i in range(len(P))) / (6 * A)
+    if _ol_inside(P, cx, cy):
+        return cx, cy
+    xs, ys = [p[0] for p in P], [p[1] for p in P]
+    best, far = (cx, cy), -1.0
+    for i in range(1, 24):
+        for j in range(1, 24):
+            x, y = min(xs) + (max(xs) - min(xs)) * i / 24, min(ys) + (max(ys) - min(ys)) * j / 24
+            if _ol_inside(P, x, y):
+                d = min(_ol_to_side((x, y), P[k], P[(k + 1) % len(P)]) for k in range(len(P)))
+                if d > far:
+                    best, far = (x, y), d
+    return best
+
+
+def _ol_to_side(p, a, b) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / max(1e-18, dx * dx + dy * dy)))
+    return math.dist(p, (a[0] + dx * t, a[1] + dy * t))
+
+
+def _ol_spine(P, steps: int = 4) -> List[Tuple[float, float]]:
+    """A line through the middle of a long shape, from tip to tip: the ridge of a blade or a feather."""
+    pair = max(((i, j) for i in range(len(P)) for j in range(i + 1, len(P))), key=lambda t: math.dist(P[t[0]][:2], P[t[1]][:2]))
+    a, b = P[pair[0]][:2], P[pair[1]][:2]
+    ux, uy = b[0] - a[0], b[1] - a[1]
+    out = []
+    for k in range(1, steps + 1):
+        t = k / (steps + 1)
+        ox, oy = a[0] + ux * t, a[1] + uy * t
+        cuts = []
+        for i in range(len(P)):  # where the cross line at t meets the outline
+            (x1, y1), (x2, y2) = P[i][:2], P[(i + 1) % len(P)][:2]
+            s1, s2 = (x1 - ox) * ux + (y1 - oy) * uy, (x2 - ox) * ux + (y2 - oy) * uy
+            if (s1 > 0) != (s2 > 0):
+                q = s1 / (s1 - s2)
+                cuts.append((-(x1 + (x2 - x1) * q - ox) * uy + (y1 + (y2 - y1) * q - oy) * ux) / (ux * ux + uy * uy))
+        cuts.sort()
+        spans = [(cuts[i], cuts[i + 1]) for i in range(0, len(cuts) - 1, 2)]
+        if spans:
+            m = sum(max(spans, key=lambda s: s[1] - s[0])) / 2
+            out.append((ox - uy * m, oy + ux * m))
+    return out
+
+
+def _ol_material(name: str):
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name)
+        if hasattr(mat, "use_nodes") and not mat.use_nodes:
+            mat.use_nodes = True
+    return mat
+
+
+def _ol_twin_name(name: str, right_side: bool) -> str:
+    for a, b in ((".L", ".R"), (".R", ".L"), ("_L", "_R"), ("_R", "_L")):
+        if name.endswith(a):
+            return name[:-2] + b
+    return name + ("_R" if right_side else "_L")
+
+
+# ---------------------------------------------------------------- the plate
+def kit_mesh_from_outline(
+    name: str,
+    points: Optional[List[List[float]]] = None,
+    points_px: Optional[List[List[float]]] = None,
+    asset_name: Optional[str] = None,
+    view: str = "FRONT",
+    axis_px: Optional[float] = None,
+    symmetric: bool = False,
+    at: float = 0.0,
+    thickness: Optional[float] = None,
+    rim: float = 0.0,
+    rim_height: Optional[float] = None,
+    profile: str = "flat",
+    peak: Optional[float] = None,
+    ridge: Optional[List[List[float]]] = None,
+    bevel: Optional[float] = None,
+    both_sides: bool = False,
+    wrap_radius: Optional[float] = None,
+    mirror: bool = False,
+    materials: Any = None,
+    collection: Optional[str] = None,
+    trace: Any = None,
+    onto: Any = None,
+    lift: float = 0.002,
+    glow: Any = None,
+    columns: int = 1,
+    spine_px: Optional[List[List[float]]] = None,
+    divide: bool = True,
+    snap_px: float = 0.0,
+    straight: Optional[List[int]] = None,
+    tol_px: float = 0.6,
+    tilt: Optional[List[float]] = None,
+    inside_px: Optional[List[List[float]]] = None,
+) -> Dict[str, Any]:
+    """A plate from the corners of its outline: frame along the edge, raised middle, one or two faces.
+
+    FRONT corners are [x, z], SIDE [y, z], TOP [x, y], in metres, or points_px in pixels of the picture that
+    ref_measure read as asset_name / view. A third number per corner sets it deeper (away from the viewer).
+    trace: regions that ref_trace found, one or several; several (or profile "round", or onto) become one body whose
+    face is divided and coloured as in the picture."""
+    if bpy is None:
+        return {"error": "mesh_from_outline needs Blender's Python"}
+    view = str(view or "").upper()
+    if view not in _RM_VIEWS:
+        return unknown_word("view", view, tuple(_RM_VIEWS))
+    profile = str(profile or "flat").lower()
+    if profile not in _OUTLINE_PROFILES:
+        return unknown_word("profile", profile, _OUTLINE_PROFILES)
+    if inside_px and not (points or points_px or trace):
+        trace = "all"
+    if sum(map(bool, (points, points_px, trace))) != 1:
+        return {"error": "give points (metres), points_px (picture pixels) or trace (regions of ref_trace), one of them"}
+    if tilt:                                                    # leans back without changing what the front shows
+        try:
+            tilt = [float(tilt[0]), float(tilt[1]) if len(tilt) > 1 else 0.0]
+        except (TypeError, ValueError, IndexError):
+            return {"error": "tilt: [sideways, upwards], how many metres deeper per metre away from the middle line and per metre above the ground"}
+        if onto:
+            return {"error": "onto already follows the surface below it: leave out tilt"}
+    # a body made of regions, a round body and a sheet that lies onto others have no bevelled edge and no peak
+    idle = [k for k, v in (("bevel", bevel), ("peak", peak), ("ridge", ridge), ("rim_height", rim_height), ("axis_px", axis_px)) if v]
+    idle = {"not_used": idle} if idle else {}
+    snapped: Dict[str, Any] = {}
+    if points_px and (snap_px or profile == "round" or onto):
+        info = _rm_load_meta(asset_name).get("views", {}).get(view) if asset_name else None
+        if not info or "crop_px" not in info:
+            return {"error": f"points_px needs a measured picture: call ref_measure(asset_name=..., view=\"{view}\", image_path=...) first "
+                             "and pass the same asset_name here"}
+        if info["quarter_turns"] or info["flipped"]:
+            return {"error": "snap_px and round bodies from points_px work for pictures that were measured upright and not mirrored"}
+        ds, (cx, cy) = float(info["downsample"]), info["crop_px"][:2]
+        rough = [(float(q[0]) / ds - cx, float(q[1]) / ds - cy) for q in points_px]
+        if snap_px:
+            fine, weak = _pt_snap({**info, "view": view}, rough, float(snap_px) / ds, straight or [], float(tol_px))
+            fine = _ol_untie(fine)
+            snapped = {"corners_found": len(fine)}
+            if weak:
+                snapped["weak_sides"] = weak
+                snapped["note"] = f"no clear edge in the picture beside sides {weak}: where another part hides them, name them in straight"
+            cut = _ol_cross(fine)
+            if cut:
+                return {"error": f"the outline found crosses itself near corner {cut[0]} and {cut[1]}: more corners there, or a smaller snap_px"}
+        else:
+            fine = rough
+        if profile == "round" or onto:
+            if rim or symmetric or wrap_radius:
+                return {"error": "a round body or a plate that lies onto others takes no rim, symmetric or wrap_radius"}
+            res = _pt_plate(name, asset_name, view, None, float(at), thickness, profile, bool(both_sides), bool(mirror), onto, float(lift), glow, materials, int(columns), spine_px,
+                            _get_or_create_collection(collection).objects.link, lambda ob: _ol_twin_name(name, ob.location.x >= 0), False, fine, None, 0.6, tilt)
+            return {**res, **snapped, **(idle if "error" not in res else {})}
+        points_px = [[(q[0] + cx) * ds, (q[1] + cy) * ds] for q in fine]
+    if trace:
+        many = not isinstance(trace, str) and len(trace) > 1 or not str(trace).upper().startswith("P") or profile == "round" or onto or not divide or inside_px
+        if many and (profile not in ("flat", "round") or rim or symmetric or wrap_radius):
+            return {"error": "several regions make a flat or round body without rim, symmetric or wrap_radius; for those give one region: trace='P5'"}
+        if many:
+            res = _pt_plate(name, asset_name, view, trace, float(at), thickness, profile, bool(both_sides), bool(mirror), onto, float(lift), glow, materials, int(columns), spine_px,
+                            _get_or_create_collection(collection).objects.link, lambda ob: _ol_twin_name(name, ob.location.x >= 0), bool(divide), None, inside_px, float(tol_px), tilt)
+            return {**res, **(idle if "error" not in res else {})}
+        data, regions, err = _pt_select(asset_name, view, trace)
+        if err:
+            return err
+    if profile == "round":
+        return {"error": 'profile "round" needs trace: regions of ref_trace'}
+    if profile == "open" and not rim:
+        return {"error": 'profile "open" is a frame without a middle: give rim, the width of the frame in metres'}
+    _, toward, right, up = _RM_VIEWS[view][:4]
+    right, up, toward = Vector(right), Vector(up), Vector(toward)
+
+    def to_plane(rows, what):
+        out = []
+        for i, p in enumerate(rows):
+            if not isinstance(p, (list, tuple)) or len(p) not in (2, 3):
+                raise ValueError(f"{what}: corner {i} must be [a, b] or [a, b, depth], got {p!r}")
+            a, b = float(p[0]), float(p[1])
+            if points_px or (trace and what == "points"):
+                w = Vector(_rm_source_px_to_world(view, meta_view, a, b) if points_px else _rm_px_to_world(view, a, b, meta_view["m_per_px"], meta_view["anchor_px"], meta_view.get("turn_deg", 0.0)))
+                a, b = w.dot(right) - shift, w.dot(up)
+            out.append((a, b, float(p[2]) if len(p) == 3 else 0.0))
+        return out
+
+    meta_view, shift = None, 0.0
+    if trace:
+        meta_view = _rm_load_meta(asset_name)["views"][view]
+    if points_px:
+        meta_view = _rm_load_meta(asset_name).get("views", {}).get(view) if asset_name else None
+        if not meta_view or "crop_px" not in meta_view:
+            return {"error": f"points_px needs a measured picture: call ref_measure(asset_name=..., view=\"{view}\", image_path=...) first "
+                             "and pass the same asset_name here"}
+        if axis_px is not None:
+            shift = Vector(_rm_source_px_to_world(view, meta_view, float(axis_px), 0.0)).dot(right)
+    try:
+        P = to_plane(points_px or points or regions[0]["outline_px"], "points")
+        R = to_plane(ridge, "ridge") if ridge else []
+    except (ValueError, TypeError) as exc:
+        return {"error": str(exc)}
+
+    if tilt:
+        P, R = ([(a, b, d + tilt[0] * abs(a) + tilt[1] * b) for a, b, d in rows] for rows in (P, R))   # at = the depth at the middle line: parts with the same tilt lie in one plane
+    size0 = max(max(p[k] for p in P) - min(p[k] for p in P) for k in (0, 1)) if P else 0.0
+    if size0 <= 0:
+        return {"error": "the outline has no size"}
+    if (points_px or trace) and meta_view.get("turn_deg"):  # in a turned picture deeper parts lie further to one side: take that out
+        lean = math.tan(math.radians(meta_view["turn_deg"]))
+        plate = float(thickness) if thickness else 0.12 * abs(_ol_area(P)) * (2 if symmetric else 1) / size0
+        front = -sum(toward) * float(at) - (0.0 if both_sides else plate)  # depth of its front face
+        P = [(a - (front + d) * lean, b, d) for a, b, d in P]
+        R = [(a - (front + d) * lean, b, d) for a, b, d in R]
+    if symmetric:  # the +X half, top to bottom; the other half is its mirror
+        near = 1e-4 * size0
+        half = [(max(0.0, p[0]) if p[0] < near else p[0], p[1], p[2]) for p in P]
+        P = half + [(-a, b, d) for a, b, d in reversed(half) if a > near]
+        R = R + [(-a, b, d) for a, b, d in reversed(R) if a > near]
+    P = [p for i, p in enumerate(P) if math.dist(p[:2], P[i - 1][:2]) > 1e-6 * size0]
+    if len(P) < 3:
+        return {"error": "an outline needs at least 3 corners"}
+    cut = _ol_cross(P)
+    if cut:
+        return {"error": f"the outline crosses itself: the side after corner {cut[0]} cuts the side after corner {cut[1]}. List the corners once round the shape"}
+    if _ol_area(P) < 0:
+        P.reverse()
+    wide = [max(p[k] for p in P) - min(p[k] for p in P) for k in (0, 1)]
+    size = max(wide)
+    slim = _ol_area(P) / size  # mean width
+    thick = float(thickness) if thickness is not None else 0.12 * slim
+    if thick <= 0:
+        return {"error": "thickness must be more than 0"}
+
+    mid_a = 0.0 if symmetric else 0.5 * (max(p[0] for p in P) + min(p[0] for p in P))
+    if wrap_radius:
+        rad = float(wrap_radius)
+        reach = max(abs(p[0] - mid_a) for p in P)
+        if view == "TOP":
+            return {"error": "wrap_radius bends round an upright axis: use view FRONT or SIDE"}
+        if rad <= reach:
+            return {"error": f"wrap_radius {rad} is smaller than half the width of the outline ({reach:.3f} m)"}
+        step, Q = 0.35 * rad, []  # corners every 20 degrees, so the plate follows the curve
+        for i, p in enumerate(P):
+            q = P[(i + 1) % len(P)]
+            Q.append(p)
+            k = int(abs(q[0] - p[0]) / step)
+            Q += [tuple(p[c] + (q[c] - p[c]) * s / (k + 1) for c in range(3)) for s in range(1, k + 1)]
+        P = Q
+
+    base_pts, base_tris, base_ids = _ol_fill(P, [], [])
+    deep = any(abs(p[2]) > 1e-9 for p in P)
+    corner_depth = [P[ids[0]][2] if ids and ids[0] < len(P) else 0.0 for ids in base_ids]
+
+    def depth(a, b):
+        """How much deeper than the plain plane a place of the outline lies."""
+        d = 0.0
+        if deep:
+            best, out = None, 1e9
+            for t in base_tris:
+                (x1, y1), (x2, y2), (x3, y3) = (base_pts[i] for i in t)
+                den = (y2 - y3) * (x1 - x3) + (x3 - x2) * (y1 - y3)
+                if abs(den) < 1e-18:
+                    continue
+                u = ((y2 - y3) * (a - x3) + (x3 - x2) * (b - y3)) / den
+                v = ((y3 - y1) * (a - x3) + (x1 - x3) * (b - y3)) / den
+                w = 1.0 - u - v
+                miss = max(0.0, -min(u, v, w))
+                if miss < out:
+                    best, out = u * corner_depth[t[0]] + v * corner_depth[t[1]] + w * corner_depth[t[2]], miss
+                    if miss == 0.0:
+                        break
+            d += best or 0.0
+        if wrap_radius:
+            d += rad - math.sqrt(max(0.0, rad * rad - (a - mid_a) ** 2))
+        return d
+
+    # the relief: outlines one inside the other, each at its height over the front plane
+    warn = []
+    edge = float(bevel) if bevel is not None else min(0.2 * thick, 0.02 * slim)
+    if rim:
+        asked = float(rim)
+        inner, used = _ol_inset(P, asked)
+        if used < 0.99 * asked:
+            warn.append(f"the shape is too narrow for rim={asked}: {used:.4f} m used")
+        if used <= 0:
+            return {"error": "the shape is too narrow for a rim"}
+        high = float(rim_height) if rim_height is not None else 0.35 * used
+        edge = min(edge if bevel is not None else 0.2 * used, 0.45 * used, 0.9 * thick)
+        lip = min(0.2 * used, abs(high))
+        relief = [(P, -edge), (_ol_inset(P, edge)[0], high), (_ol_inset(P, used - lip)[0], high), (inner, 0.0)]
+    else:
+        used = 0.0
+        relief = [(P, -edge), (_ol_inset(P, edge)[0], 0.0)] if edge > 0 else [(P, 0.0)]
+    field = relief[-1][0]
+
+    lift, tops, lines = 0.0, [], []
+    if profile in ("gem", "ridge"):
+        lift = float(peak) if peak is not None else 0.18 * _ol_area(field) / max(1e-9, max(max(p[k] for p in field) - min(p[k] for p in field) for k in (0, 1)))
+        tops = [r[:2] for r in R] or ([_ol_middle(field)] if profile == "gem" else _ol_spine(field))
+        outside = [i for i, t in enumerate(tops) if not _ol_inside(field, *t)]
+        if outside:
+            if ridge:
+                warn.append(f"ridge points {outside} lie outside the field and were left out")
+            tops = [t for i, t in enumerate(tops) if i not in outside]
+        if not tops:
+            tops = [_ol_middle(field)]
+        n = len(field)
+        lines = [(n + i, n + i + 1) for i in range(len(tops) - 1)] if profile == "ridge" else []
+
+    slim_field, ids_field = [], []  # corners that fell together are one corner for the filling
+    for i, q in enumerate(field):
+        if not slim_field or math.dist(q, slim_field[-1]) > 1e-7 * size:
+            slim_field.append(q)
+        ids_field.append(len(slim_field) - 1)
+    if len(slim_field) > 3 and math.dist(slim_field[0], slim_field[-1]) <= 1e-7 * size:
+        last = len(slim_field) - 1
+        slim_field.pop()
+        ids_field = [0 if k == last else k for k in ids_field]
+    lines = [(a - len(field) + len(slim_field), b - len(field) + len(slim_field)) for a, b in lines]
+
+    origin2 = (0.5 * (max(p[0] for p in P) + min(p[0] for p in P)) if not symmetric else 0.0, 0.5 * (max(p[1] for p in P) + min(p[1] for p in P)))
+    base = right * origin2[0] + up * origin2[1] + Vector([abs(c) for c in toward]) * float(at)
+
+    def build(obj_name: str, side: float):
+        """side -1 mirrors the plate to the other side of X = 0."""
+        bm = bmesh.new()
+
+        def vert(a, b, h):
+            co = right * (a - origin2[0]) + up * (b - origin2[1]) + toward * (h - depth(a, b))
+            return bm.verts.new((co.x * side, co.y, co.z))
+
+        def face(vs, slot):
+            keep = [v for i, v in enumerate(vs) if v is not vs[i - 1]]
+            if len(keep) < 3 or len(set(keep)) < 3:
+                return
+            try:
+                f = bm.faces.new(keep)
+                f.material_index = slot
+            except ValueError:
+                pass
+
+        def relief_side(front: float, sign: float):
+            """One face of the plate; returns its outer loop of points."""
+            loops = [[vert(p[0], p[1], sign * (front + h)) for p in loop] for loop, h in relief]
+            slots = [1] * (len(relief) - 1) if rim else [0] * (len(relief) - 1)
+            for (l0, l1), s in zip(zip(loops, loops[1:]), slots):
+                for i in range(len(l0)):
+                    j = (i + 1) % len(l0)
+                    face([l0[i], l0[j], l1[j], l1[i]], s)
+            if profile != "open":
+                ring = [None] * len(slim_field)
+                for i, k in enumerate(ids_field):
+                    ring[k] = ring[k] or loops[-1][i]
+                co, tris, ids = _ol_fill(slim_field, tops, lines)
+                own = []
+                for c, src in zip(co, ids):
+                    k = next((s for s in src if s < len(slim_field)), None)
+                    own.append(ring[k] if k is not None else vert(c[0], c[1], sign * (front + (lift if src else 0.0))))
+                for t in tris:
+                    face([own[i] for i in t], 0)
+            return loops
+
+        if both_sides:
+            a = relief_side(0.5 * thick, 1.0)
+            b = relief_side(0.5 * thick, -1.0)
+            outer = 1 if rim else 0
+            for i in range(len(P)):
+                j = (i + 1) % len(P)
+                face([b[0][i], b[0][j], a[0][j], a[0][i]], outer)
+                if profile == "open":
+                    face([a[-1][i], a[-1][j], b[-1][j], b[-1][i]], 1)
+        else:
+            a = relief_side(thick, 1.0)
+            low = [vert(p[0], p[1], 0.0) for p in P]
+            outer = 1 if rim else 0
+            for i in range(len(P)):
+                j = (i + 1) % len(P)
+                face([low[i], low[j], a[0][j], a[0][i]], outer)
+            if profile == "open":
+                hole = [vert(p[0], p[1], 0.0) for p in field]
+                for i in range(len(P)):
+                    j = (i + 1) % len(P)
+                    face([a[-1][i], a[-1][j], hole[j], hole[i]], 1)
+                    face([low[j], low[i], hole[i], hole[j]], 1)
+            else:
+                co, tris, ids = _ol_fill(P, [], [])
+                own = [low[src[0]] if src else vert(c[0], c[1], 0.0) for c, src in zip(co, ids)]
+                for t in tris:
+                    face([own[i] for i in reversed(t)], outer)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6 * size)
+        bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=1e-7 * size)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        me = bpy.data.meshes.new(obj_name)
+        bm.to_mesh(me)
+        bm.free()
+        old = bpy.data.objects.get(obj_name)
+        parent, inverse = (old.parent, old.matrix_parent_inverse.copy()) if old else (None, None)
+        if old:
+            bpy.data.objects.remove(old, do_unlink=True)
+        ob = bpy.data.objects.new(obj_name, me)
+        _get_or_create_collection(collection).objects.link(ob)
+        ob.location = (base.x * side, base.y, base.z)
+        if parent is not None:
+            ob.parent, ob.matrix_parent_inverse = parent, inverse
+        for k, mat in enumerate(slot_names):
+            me.materials.append(_ol_material(mat))
+        return ob
+
+    if isinstance(materials, str):
+        materials = [materials]
+    slot_names = [str(m) for m in (materials or [])][: 2 if rim else 1]
+    if rim and len(slot_names) == 1:
+        slot_names.append(slot_names[0])
+    made = [build(name, 1.0)]
+    made[0]["kit_form"] = "plate"
+    if mirror:
+        if symmetric:
+            warn.append("symmetric already makes both halves: no twin made")
+        elif view == "SIDE":
+            made.append(build(_ol_twin_name(name, float(at) >= 0), -1.0))
+        else:
+            made.append(build(_ol_twin_name(name, origin2[0] >= 0), -1.0))
+        made[-1]["kit_form"] = "plate"
+    bpy.context.view_layer.update()
+    ob = made[0]
+    ob.data.calc_loop_triangles()
+    res = {
+        "object": ob.name, "objects": [o.name for o in made], "corners": len(P), "tris": len(ob.data.loop_triangles), "faces": len(ob.data.polygons),
+        "size_m": [round(wide[0], 4), round(wide[1], 4), round(thick + max([h for _, h in relief] + [lift, 0.0]) * (2 if both_sides else 1), 4)],
+        "rim_m": round(used, 4) if rim else 0.0, "peak_m": round(lift, 4), "slots": (["field", "frame and sides"] if rim else ["all"]),
+        "materials": [m.name for m in ob.data.materials], "bounds_m": _world_box(ob),
+    }
+    if warn:
+        res["warning"] = "; ".join(warn)
+    return {**res, **snapped}
+
+# --- mesh_diet.py ---
+"""
+The fewest triangles that look the same, for blender-kit v4.4.
+
+  kit_mesh_optimize   takes out every triangle nobody can see or miss: flat areas, hidden faces, corners that change nothing
+
+Each step is measured against the full model, at the size it will have on the screen: how far the surface moves in pixels,
+how it catches the light, where its colours lie. What would show stays. With a budget the allowed change grows step by step
+until the budget is met, and the answer says how much it is.
+"""
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import bmesh
+    import bpy
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    from mathutils.kdtree import KDTree
+except ImportError:
+    bmesh = None
+    bpy = None
+    Vector = None
+    BVHTree = None
+    KDTree = None
+
+
+def _md_sides() -> List[Tuple[Any, Any, Any]]:
+    """Fourteen looks at the model: from the six sides and the eight corners. (way to the camera, right, up)"""
+    out = []
+    for d in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] + [(x, y, z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]:
+        t = np.array(d, np.float64) / math.sqrt(sum(c * c for c in d))
+        r = np.cross((0, 0, 1) if abs(t[2]) < 0.99 else (0, 1, 0), t)
+        r /= np.linalg.norm(r)
+        out.append((t, r, np.cross(t, r)))
+    return out
+
+
+def _md_tris(me) -> int:
+    return sum(len(p.vertices) - 2 for p in me.polygons)
+
+
+class _MdSkin:
+    """A mesh as a surface that can be asked: where is the nearest place, which way does it look there, what is its paint."""
+
+    def __init__(self, scene, images, painted: bool):
+        self.s, self.co, self.tri = scene, scene["co"], scene["tri"]
+        self.reader = _PlPaint(scene) if painted else None
+        if self.reader:
+            self.reader.images = images
+        a, b, c = (self.co[self.tri[:, k]] for k in range(3))
+        self.area = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+        self.bvh = BVHTree.FromPolygons(self.co.tolist(), self.tri.tolist(), all_triangles=True)
+
+    def places(self, n: int, seed: int = 7):
+        """n places spread over the surface by area, and every corner of it."""
+        rng = np.random.default_rng(seed)
+        t = np.minimum(np.searchsorted(np.cumsum(self.area), rng.random(n) * self.area.sum()), len(self.tri) - 1)
+        r1, r2 = np.sqrt(rng.random(n)), rng.random(n)
+        u, v = 1 - r1, r1 * (1 - r2)
+        ct = np.repeat(np.arange(len(self.tri)), 3)             # corners: each once is enough
+        ck = np.tile(np.arange(3), len(self.tri))
+        _, first = np.unique(self.tri.ravel(), return_index=True)
+        if len(first) > 5000:
+            first = first[:: len(first) // 5000 + 1]
+        t = np.concatenate([t, ct[first]])
+        u = np.concatenate([u, np.where(ck[first] == 0, 1.0, 0.0)])
+        v = np.concatenate([v, np.where(ck[first] == 1, 1.0, 0.0)])
+        return t, u, v
+
+    def at(self, t, u, v):
+        w = 1 - u - v
+        mix = lambda q: q[:, 0] * u[:, None] + q[:, 1] * v[:, None] + q[:, 2] * w[:, None]
+        p = mix(self.co[self.tri[t]])
+        n = mix(self.s["nrm"][t])
+        return p, n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-9), _pt_lab(self.reader.colours(t, u.astype(np.float32), v.astype(np.float32))) if self.reader else None
+
+    def nearest(self, points):
+        """For every point the nearest place of this surface: distance, triangle and weights."""
+        n = len(points)
+        t, q, d = np.zeros(n, np.int64), np.zeros((n, 3)), np.zeros(n)
+        ask = self.bvh.find_nearest
+        for i, p in enumerate(points.tolist()):
+            loc, _, k, dist = ask(p)
+            if k is not None:
+                t[i], q[i], d[i] = k, loc, dist
+        a, b, c = (self.co[self.tri[t, k]] for k in range(3))
+        nrm = np.cross(b - a, c - a)
+        big = np.maximum((nrm * nrm).sum(axis=1), 1e-30)
+        u = np.clip((np.cross(b - q, c - q) * nrm).sum(axis=1) / big, 0, 1)
+        v = np.clip((np.cross(c - q, a - q) * nrm).sum(axis=1) / big, 0, 1 - u)
+        return d, t, u, v
+
+
+def _md_differs(old: "_MdSkin", spots, new: "_MdSkin", shift: float):
+    """Where something would show when old turns into new: places whose surface moved further than shift (metres), turned
+    in the light or changed its colour. An empty list = nobody sees a difference."""
+    p, n, paint, area = spots
+    d, t, u, v = new.nearest(p)
+    bad = d > shift
+    back = new.at(*new.places(300))[0]                          # and nothing new sticks out
+    far, _, _, _ = old.nearest(back)
+    out = [back[far > shift]] if (far > shift).any() else []
+    _, n2, paint2 = new.at(t, u, v)
+    turned = (np.abs((n * n2).sum(axis=1)) < math.cos(math.radians(20))) & (area > 0)
+    if float(area[turned].sum()) > 0.02 * float(area.sum()):
+        bad |= turned
+    if paint is not None:
+        off = np.flatnonzero(((paint - paint2) ** 2).sum(axis=1) > 16.0 ** 2)
+        if len(off) > 0.003 * len(p):                           # a border may move as far as the surface may: is this colour close by?
+            some = off if len(off) <= 500 else off[:: len(off) // 500 + 1]
+            side = np.cross(n[some], np.where(np.abs(n[some][:, 2:]) < 0.9, (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)))
+            side /= np.maximum(np.linalg.norm(side, axis=1, keepdims=True), 1e-12)
+            up = np.cross(n[some], side)
+            fits = np.zeros(len(some), bool)
+            for far_ in (0.55, 1.1):
+                for k in range(8):
+                    a = k * math.pi / 4
+                    _, tt, uu, vv = old.nearest(p[some] + (side * math.cos(a) + up * math.sin(a)) * far_ * shift)
+                    fits |= ((old.at(tt, uu, vv)[2] - paint2[some]) ** 2).sum(axis=1) < 16.0 ** 2
+            if (~fits).sum() * len(off) / len(some) > 0.003 * len(p):
+                bad[some[~fits]] = True
+    if bad.any():
+        out.append(p[bad])
+    return np.vstack(out) if out else np.zeros((0, 3))
+
+
+def _md_bending(ob):
+    """Corners that follow two or more bones: the rings at the joints. They look needless in the rest pose and are not."""
+    rig = next((m.object for m in ob.modifiers if m.type == "ARMATURE" and m.object), None)
+    out = np.zeros(len(ob.data.vertices), bool)
+    if rig is None:
+        return out
+    bones = {b.name for b in rig.data.bones if b.use_deform}
+    mine = {g.index for g in ob.vertex_groups if g.name in bones}
+    for v in ob.data.vertices:
+        w = sorted((g.weight for g in v.groups if g.group in mine), reverse=True)
+        if len(w) > 1 and w[1] > 0.05 * w[0]:
+            out[v.index] = True
+    return out
+
+
+def _md_flat(me, angle: float = 0.6, stay=None) -> None:
+    """Corners in flat areas and on straight edges go; borders of materials, seams and sharp edges stay, and the corners
+    marked in stay."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    mark = bm.verts.layers.int.new("_kit_stay")
+    if stay is not None:
+        for v, hold in zip(bm.verts, stay):
+            v[mark] = int(hold)
+    size = max((max(v.co[k] for v in bm.verts) - min(v.co[k] for v in bm.verts) for k in range(3)), default=0.0) if bm.verts else 0.0
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6 * size)
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=1e-6 * size)
+    loose = [v for v in bm.verts if not v.link_faces]
+    bmesh.ops.delete(bm, geom=loose, context="VERTS")
+    delimit = {"MATERIAL", "SEAM", "SHARP", "UV"} if bm.loops.layers.uv else {"MATERIAL", "SEAM", "SHARP"}
+    bmesh.ops.dissolve_limit(bm, angle_limit=math.radians(angle), use_dissolve_boundaries=False, verts=[v for v in bm.verts if not v[mark]],
+                             edges=[e for e in bm.edges if not (e.verts[0][mark] or e.verts[1][mark])], delimit=delimit)
+    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) > 4], quad_method="BEAUTY", ngon_method="BEAUTY")
+    bmesh.ops.triangulate(bm, faces=[f for f in bm.faces if len(f.verts) == 4], quad_method="FIXED", ngon_method="BEAUTY")   # as Blender draws them
+    bm.verts.layers.int.remove(mark)
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+
+
+def _md_quads(me) -> None:
+    """Pairs of triangles that lie flat side by side become one four-sided face again: easier to edit, same count."""
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.join_triangles(bm, faces=[f for f in bm.faces if len(f.verts) == 3], cmp_seam=True, cmp_sharp=True, cmp_uvs=True, cmp_vcols=True, cmp_materials=True,
+                             angle_face_threshold=math.radians(0.4), angle_shape_threshold=math.radians(60))
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+
+
+def _md_reduced(me, ratio: float, guard=None):
+    """A copy of the mesh with a share of its triangles; what it carries is kept (UV, weights, colours). guard: numbers of
+    corners that must stay."""
+    src = me.copy() if guard is not None else me
+    ob = bpy.data.objects.new("_kit_diet", src)
+    bpy.context.scene.collection.objects.link(ob)
+    try:
+        mod = ob.modifiers.new("d", "DECIMATE")
+        mod.decimate_type, mod.ratio, mod.use_collapse_triangulate = "COLLAPSE", max(0.0, min(1.0, ratio)), True
+        if guard is not None:
+            free = np.ones(len(src.vertices), bool)
+            free[guard] = False
+            vg = ob.vertex_groups.new(name="_kit_free")
+            vg.add(np.flatnonzero(free).tolist(), 1.0, "REPLACE")
+            mod.vertex_group, mod.vertex_group_factor = vg.name, 1.0
+        bpy.context.view_layer.update()
+        dg = bpy.context.evaluated_depsgraph_get()
+        out = bpy.data.meshes.new_from_object(ob.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        if guard is not None:                                   # the helper group goes again
+            ob.modifiers.clear()
+            ob.data = out
+            vg = ob.vertex_groups.get("_kit_free")
+            if vg:
+                ob.vertex_groups.remove(vg)
+        return out
+    finally:
+        bpy.data.objects.remove(ob, do_unlink=True)
+        if src is not me:
+            bpy.data.meshes.remove(src)
+
+
+def _md_seen(objs, frames, px_m: float) -> Dict[str, Any]:
+    """Which faces of every object can be seen from outside, in any of the given frames."""
+    sc = bpy.context.scene
+    now = sc.frame_current
+    seen = {o.name: np.zeros(len(o.data.polygons), bool) for o in objs}
+    try:
+        for fr in frames:
+            if fr != sc.frame_current:
+                sc.frame_set(int(fr))
+            dg = bpy.context.evaluated_depsgraph_get()
+            co, tri, face, own, base = [], [], [], [], 0
+            for k, o in enumerate(objs):
+                ev = o.evaluated_get(dg)
+                me = ev.to_mesh()
+                try:
+                    if len(me.polygons) != len(o.data.polygons):  # a modifier builds faces: they cannot be told apart
+                        seen[o.name][:] = True
+                    me.calc_loop_triangles()
+                    n = len(me.loop_triangles)
+                    c, t, p = np.empty(len(me.vertices) * 3), np.empty(n * 3, np.int32), np.empty(n, np.int32)
+                    me.vertices.foreach_get("co", c)
+                    me.loop_triangles.foreach_get("vertices", t)
+                    me.loop_triangles.foreach_get("polygon_index", p)
+                    M = np.array(o.matrix_world)
+                    co.append(c.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3])
+                    tri.append(t.reshape(-1, 3) + base)
+                    base += len(me.vertices)
+                    face.append(p)
+                    own.append(np.full(n, k))
+                finally:
+                    ev.to_mesh_clear()
+            co, tri, face, own = np.vstack(co), np.vstack(tri), np.concatenate(face), np.concatenate(own)
+            hit = np.zeros(len(tri), bool)
+            for toward, right, up in _md_sides():
+                u, v = co @ right / px_m, -(co @ up) / px_m
+                x0, y0 = math.floor(u.min()) - 1, math.floor(v.min()) - 1
+                w, h = int(math.ceil(u.max()) - x0) + 2, int(math.ceil(v.max()) - y0) + 2
+                ids = _pl_raster(np.stack([u - x0, v - y0], axis=1), -(co @ toward), tri, w, h)[0]
+                hit[np.unique(ids[ids >= 0])] = True
+            # small faces and faces in folds: can light leave them in any direction?
+            rest = np.flatnonzero(~hit)
+            if len(rest):
+                bvh = BVHTree.FromPolygons(co.tolist(), tri.tolist(), all_triangles=True)
+                a, b, c = (co[tri[rest, k]] for k in range(3))
+                n = np.cross(b - a, c - a)
+                ln = np.linalg.norm(n, axis=1, keepdims=True)
+                n = n / np.maximum(ln, 1e-15)
+                size = float(np.abs(co).max()) + 1.0
+                golden = math.pi * (3 - math.sqrt(5))
+                ways = [(math.cos(i * golden) * math.sqrt(1 - z * z), math.sin(i * golden) * math.sqrt(1 - z * z), z) for i in range(48) for z in [1 - (2 * i + 1) / 48]]
+                for i, r in enumerate(rest):
+                    if ln[i, 0] < 1e-14:
+                        continue
+                    N = Vector(n[i])
+                    for k in ((1 / 3, 1 / 3, 1 / 3), (0.7, 0.15, 0.15), (0.15, 0.7, 0.15), (0.15, 0.15, 0.7)):
+                        P = Vector(a[i] * k[0] + b[i] * k[1] + c[i] * k[2])
+                        free = False
+                        for d in ways:
+                            D = Vector(d)
+                            s = D.dot(N)
+                            if abs(s) < 0.06:
+                                continue
+                            start = P + N * (1e-5 * size if s > 0 else -1e-5 * size)   # both sides: a thin sheet is seen from the back too
+                            if bvh.ray_cast(start, D, 4 * size)[0] is None:
+                                free = True
+                                break
+                        if free:
+                            hit[r] = True
+                            break
+            for k, o in enumerate(objs):
+                mine = hit & (own == k)
+                got = face[mine]
+                if len(seen[o.name]):
+                    seen[o.name][got[got < len(seen[o.name])]] = True
+    finally:
+        if sc.frame_current != now:
+            sc.frame_set(now)
+    return seen
+
+
+def kit_mesh_optimize(
+    objects: Optional[List[str]] = None,
+    target_tris: Optional[int] = None,
+    seen_px: int = 600,
+    max_change_px: float = 1.0,
+    drop_hidden: bool = True,
+    frames: Optional[List[int]] = None,
+    keep_original: bool = False,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Fewest triangles without a visible change at the size the model has on the screen."""
+    if bpy is None or np is None:
+        return {"error": "mesh_optimize needs Blender's Python with numpy"}
+    objs, err = _pl_objects(objects)
+    if err:
+        return err
+    skipped = {}
+    todo = []
+    for o in objs:
+        if o.type != "MESH":
+            skipped[o.name] = f"{o.type.lower()}, not a mesh"
+        elif o.data.shape_keys:
+            skipped[o.name] = "has shape keys"
+        elif len(o.data.polygons) == 0:
+            continue
+        else:
+            todo.append(o)
+    if not todo:
+        return {"error": "no mesh to work on", "skipped": skipped}
+    if not 32 <= int(seen_px) <= 8000 or not 0.1 <= float(max_change_px) <= 50:
+        return {"error": "seen_px must be 32-8000 (height or width of the whole model on the screen), max_change_px 0.1-50"}
+    bpy.context.view_layer.update()
+    box = np.array([list(o.matrix_world @ Vector(c)) for o in todo for c in o.bound_box])
+    size = float((box.max(axis=0) - box.min(axis=0)).max())
+    if size <= 0:
+        return {"error": "the model has no size"}
+    px_m = size / float(seen_px)
+    before = {o.name: _md_tris(o.data) for o in todo}
+    keep = {}
+    for o in todo:                                              # linked copies stay linked: a shared mesh is made lighter once
+        if o.data.name not in keep:
+            keep[o.data.name] = o.data.copy()
+    meshes = {}
+    for o in todo:
+        meshes.setdefault(o.data.name, []).append(o)
+    steps = {"start": sum(before.values())}
+    count = lambda: sum(_md_tris(o.data) for o in todo)
+    # 1. flat areas
+    bends = lambda users: np.any([_md_bending(o) for o in users], axis=0)
+    for title, users in meshes.items():
+        _md_flat(users[0].data, stay=bends(users))
+    steps["flat areas"] = count()
+    # 2. faces nobody can see
+    moving = [o for o in todo if any(m.type == "ARMATURE" for m in o.modifiers) or o.animation_data or (o.parent and o.parent.type == "ARMATURE")]
+    if frames is None:
+        sc = bpy.context.scene
+        frames = [sc.frame_current] if not moving else sorted({sc.frame_current, *[int(round(sc.frame_start + (sc.frame_end - sc.frame_start) * k / 6)) for k in range(7)]})
+    hidden, never = 0, []
+    if drop_hidden:
+        seen = _md_seen(todo, frames, size / 500.0)             # what these pictures miss is asked with rays
+        for title, users in meshes.items():
+            look = np.any([seen[o.name] for o in users], axis=0)
+            if not look.any():
+                never += [o.name for o in users]
+            if look.all() or not look.any():
+                continue
+            bm = bmesh.new()
+            bm.from_mesh(users[0].data)
+            bm.faces.ensure_lookup_table()
+            gone = [bm.faces[i] for i in np.flatnonzero(~look)]
+            hidden += len(gone)
+            bmesh.ops.delete(bm, geom=gone, context="FACES")
+            bm.to_mesh(users[0].data)
+            bm.free()
+            _md_flat(users[0].data, stay=bends(users))
+        steps["hidden faces"] = count()
+    # 3. corners whose loss does not show, object by object
+    images: Dict[str, Any] = {}
+    pictures: Dict[str, Any] = {}
+
+    def lighten(change: float, floor: int):
+        for title, users in list(meshes.items()):
+            state = users[0].data
+            now = _md_tris(state)
+            if now <= 8 or count() <= floor:
+                continue
+            test = bpy.data.objects.new("_kit_ref", state)
+            bpy.context.scene.collection.objects.link(test)
+            test.matrix_world = max(users, key=lambda q: abs(q.matrix_world.determinant())).matrix_world
+            made = []
+            try:
+                bpy.context.view_layer.update()
+                if title not in pictures:                       # the model before this step, once
+                    scene = _pl_scene([test], True)
+                    mats = [m for m in test.data.materials if m]
+                    painted = len(mats) > 1 or any(m.node_tree and any(n.type in ("TEX_IMAGE", "VERTEX_COLOR", "ATTRIBUTE") for n in m.node_tree.nodes) for m in mats)
+                    old = _MdSkin(scene, images, painted)
+                    n = int(min(6000, max(600, old.area.sum() / (3 * px_m) ** 2)))
+                    t, u, v = old.places(n)
+                    pictures[title] = (old, painted, (*old.at(t, u, v), np.concatenate([np.ones(n), np.zeros(len(t) - n)])))
+                old, painted, spots = pictures[title]
+                shift = change * px_m
+                test.data = state
+                bpy.context.view_layer.update()
+                here = _pl_scene([test])["co"]                  # corners of the state in the world
+                tree = KDTree(len(here))
+                for i, q in enumerate(here):
+                    tree.insert(q, i)
+                tree.balance()
+                guard = bends(users)
+                ends = np.empty(len(state.edges) * 2, np.int32)
+                state.edges.foreach_get("vertices", ends)
+                ends = ends.reshape(-1, 2)
+                if guard.any():                                 # joints keep their rings
+                    guard[ends[guard[ends].any(axis=1)].ravel()] = True
+                good, best, pace, tries = 1.0, None, 0.2, 0
+                while tries < 28 and pace > 0.012 and good * now > 5:
+                    tries += 1
+                    me = _md_reduced(state, good * (1 - pace), np.flatnonzero(guard) if guard.any() else None)
+                    made.append(me)
+                    n = _md_tris(me)
+                    if n >= now * good - 1:                     # nothing came off: all that is left is needed, or the step was too small
+                        if guard.any() or pace > 0.5:
+                            break
+                        pace *= 1.7
+                        continue
+                    test.data = me
+                    bpy.context.view_layer.update()
+                    new = _pl_scene([test], True)
+                    if n < 4 or not len(new["tri"]):
+                        pace /= 2
+                        continue
+                    bad = _md_differs(old, spots, _MdSkin(new, images, painted), shift)
+                    if not len(bad):
+                        good, best, pace = n / now, me, min(0.35, pace * 1.35)
+                        continue
+                    if len(bad) > 0.05 * len(spots[0]):         # too much at once: a smaller step
+                        pace /= 2
+                        continue
+                    more = np.zeros(len(here), bool)            # keep the corners where it showed, take others instead
+                    for q in bad:
+                        _, i, dist = tree.find(q)
+                        more[i] = True
+                        for _, j, _ in tree.find_range(q, 1.2 * shift):
+                            more[j] = True
+                    ring = ends[more[ends].any(axis=1)]         # a corner stays put only when its neighbours stay too
+                    more[ring.ravel()] = True
+                    more &= ~guard
+                    guard |= more
+                    if not more.any():
+                        pace /= 2
+                if best is not None:
+                    made.remove(best)
+                    for u in users:
+                        u.data = best
+                    _md_flat(best, stay=bends(users))
+                    if state.users == 0:
+                        bpy.data.meshes.remove(state)
+                    best.name = title
+            finally:
+                bpy.data.objects.remove(test, do_unlink=True)
+                for me in made:
+                    if me.users == 0:
+                        bpy.data.meshes.remove(me)
+    def moved() -> float:
+        """How far the surface really moved, in pixels of the screen: the farthest place of all objects."""
+        most = 0.0
+        for title, (old, painted, spots) in pictures.items():
+            o = max(meshes[title], key=lambda q: abs(q.matrix_world.determinant()))
+            test = bpy.data.objects.new("_kit_ref", o.data)
+            bpy.context.scene.collection.objects.link(test)
+            test.matrix_world = o.matrix_world
+            try:
+                bpy.context.view_layer.update()
+                most = max(most, float(_MdSkin(_pl_scene([test], True), images, False).nearest(spots[0])[0].max()))
+            finally:
+                bpy.data.objects.remove(test, do_unlink=True)
+        return most / px_m
+    change = float(max_change_px)
+    goal = int(target_tris) if target_tris else 0
+    if not goal or count() > goal:
+        lighten(change, goal)
+        steps["corners that do not show"] = count()
+        rounds = 0
+        while goal and count() > goal and rounds < 6:           # the allowed change grows until the budget is met
+            change *= 1.45
+            rounds += 1
+            lighten(change, goal)
+        if goal and count() > goal:                             # the rest comes off evenly
+            for _ in range(4):
+                share = 0.985 * goal / count()
+                for title, users in list(meshes.items()):
+                    state = users[0].data
+                    if _md_tris(state) > 8:
+                        less = _md_reduced(state, share)
+                        for u in users:
+                            u.data = less
+                        if state.users == 0:
+                            bpy.data.meshes.remove(state)
+                        less.name = title
+                if count() <= goal:
+                    break
+        if rounds:
+            steps["down to the budget"] = count()
+    shift = moved()
+    for title, users in meshes.items():
+        _md_quads(users[0].data)
+    after = {o.name: _md_tris(o.data) for o in todo}
+    total = sum(after.values())
+    # where the triangles are now, against how much of the picture each object fills
+    scene = _pl_scene(todo)
+    area = np.zeros(len(scene["names"]))
+    for toward, right, up in _md_sides()[:6]:
+        u, v = scene["co"] @ right / px_m, -(scene["co"] @ up) / px_m
+        x0, y0 = math.floor(u.min()), math.floor(v.min())
+        ids = _pl_raster(np.stack([u - x0, v - y0], axis=1), -(scene["co"] @ toward), scene["tri"], int(np.ptp(u)) + 2, int(np.ptp(v)) + 2)[0]
+        got = np.bincount(scene["obj"][ids[ids >= 0]], minlength=len(area))
+        area += got
+    share = area / max(1.0, area.sum())
+    heavy = sorted(({"object": n, "tris": after[n], "share_of_tris": round(after[n] / max(1, total), 3), "share_of_picture": round(float(s), 3)} for n, s in zip(scene["names"], share)),
+                   key=lambda d: -d["share_of_tris"] / max(0.004, d["share_of_picture"]))
+    res: Dict[str, Any] = {"tris_before": steps["start"], "tris_after": total, "saved": f"{100 * (1 - total / max(1, steps['start'])):.0f} %", "steps": steps, "seen_px": int(seen_px), "change_px": round(shift, 2),
+                           "objects": {n: [before[n], after[n]] for n in before if before[n] != after[n]} if len(before) <= 40 else {"changed": sum(before[n] != after[n] for n in before), "of": len(before)},
+                           "heaviest": [h for h in heavy if h["tris"] > 12][:6]}
+    if hidden:
+        res["hidden_faces_removed"] = hidden
+        res["checked_frames"] = list(frames)
+        res["note"] = "faces that cannot be seen are gone, so some parts are open inside: fine for games and film, not for 3D printing (drop_hidden=False)"
+    if never:
+        res["never_seen"] = never
+        res["note"] = (res.get("note", "") + f" Nothing of {never[:6]} is ever seen: delete them if no other shot or pose shows them").strip()
+    if goal:
+        res["under_budget"] = total <= goal
+        if total > goal or shift > 2.5:
+            res["hint"] = "this budget shows. Better: fewer or simpler parts, frames and small details as paint (material_from_ref), round parts with fewer sides"
+    if skipped:
+        res["skipped"] = skipped
+    if dry_run:
+        for title, users in meshes.items():
+            mine = users[0].data
+            for u in users:
+                u.data = keep[title]
+            if mine.users == 0:
+                bpy.data.meshes.remove(mine)
+            keep[title].name = title
+        res["dry_run"] = True
+        return res
+    for title, me in keep.items():
+        if keep_original:
+            for u in meshes[title][:1]:
+                c = u.copy()
+                c.data, c.name = me, f"{u.name}_Full"
+                c.animation_data_clear()
+                for col in u.users_collection:
+                    col.objects.link(c)
+                c.hide_render = True
+                c.hide_set(True)
+        elif me.users == 0:
+            bpy.data.meshes.remove(me)
+    res["next"] = "look at it from the front and one corner, then the audit. Smaller on the screen (far away, small phone): a lower seen_px or target_tris"
+    return res
+
 # --- object_pipeline.py ---
 """
-Object pipeline for blender-kit v4.3: sculpt any mesh, give it a theme's look, and animate it.
+Object pipeline for blender-kit v4.4: sculpt any mesh, give it a theme's look, and animate it.
 
   kit_sculpt         sculpt strokes as data (draw, clay, inflate, grab, smooth, flatten, pinch, crease, noise)
                      plus remesh, subdivide and symmetrize; runs headless and with the Blender window open
   kit_theme_look     a theme's look on objects: materials (PBR, painted, flat, toon, cel, halftone), outlines
                      (inverted hull), render settings and an optional light rig; action apply | check | remove
   kit_object_motion  object animation presets (spin, bob, float, bounce, squash_stretch, pulse, shake, swing,
-                     hinge, orbit, wobble, pop_in) with the theme's timing (smooth, snappy, twos, threes, stepped, hold)
+                     hinge, orbit, wobble, pop_in, path) with the theme's timing (smooth, snappy, twos, threes, stepped, hold)
 
 Sizes are relative to the object (radius in metres, outline width as a fraction of the object's size), so the
 same call works on a coin and on a house. Themes: realistic, stylized, lowpoly, voxel, cartoon, anime, comic, pixel.
@@ -5742,6 +11549,9 @@ def kit_sculpt(
             return {"object": ob.name, "op": op, "levels": lv, "verts_before": before, "verts": len(ob.data.vertices)}
         bm = bmesh.new()
         bm.from_mesh(me)
+        if str(side).upper() not in ("+X", "X", "-X"):
+            bm.free()
+            return unknown_word("side", side, ("+X", "-X"))
         keep = "X" if side.upper().lstrip("+") == "X" else "-X"
         bmesh.ops.symmetrize(bm, input=list(bm.verts) + list(bm.edges) + list(bm.faces), direction=keep)
         bm.to_mesh(me)
@@ -6071,6 +11881,17 @@ def _op_build_npr(mat, theme: str, cfg: Dict[str, Any], aspect: float) -> None:
         ink.location = (x0 + 1080, y0 - 550)
         ink.outputs[0].default_value = (0.02, 0.02, 0.03, 1.0)
         col = _op_mix(nt, "MIX", col, ink.outputs[0], x0 + 1260, y0 - 200, fac_sock=both.outputs["Value"])
+    own = (src_bsdf.inputs.get("Emission Color") or src_bsdf.inputs.get("Emission")) if src_bsdf is not None else None
+    power = float(src_bsdf.inputs["Emission Strength"].default_value) if src_bsdf is not None and "Emission Strength" in src_bsdf.inputs else 1.0
+    if own is not None and power > 0.0 and (own.is_linked or max(own.default_value[:3]) > 0.001):      # what shines keeps shining
+        if own.is_linked:
+            glow = own.links[0].from_socket
+        else:
+            node = nt.nodes.new("ShaderNodeRGB")
+            node.location = (x0 + 1080, y0 + 520)
+            node.outputs[0].default_value = tuple(min(1.0, c * min(1.0, power)) for c in own.default_value[:3]) + (1.0,)
+            glow = node.outputs[0]
+        col = _op_mix(nt, "ADD", col, glow, x0 + 1260, y0 + 300)
     emit = nt.nodes.new("ShaderNodeEmission")
     emit.location = (out.location.x - 200, out.location.y - 300)
     emit.inputs["Strength"].default_value = 1.0
@@ -6267,6 +12088,27 @@ def _op_main_color(ob) -> Tuple[float, float, float]:
     return (0.8, 0.8, 0.8)
 
 
+def _op_tips(ob, most: float = 2.0) -> bool:
+    """An even outline shoots out in long spikes at sharp tips (feathers, blades, star points): a vertex group holds it back
+    there, so that the line gets at most twice as wide. Returns whether the mesh has such tips."""
+    old = ob.vertex_groups.get("KIT_Outline")
+    if old:
+        ob.vertex_groups.remove(old)
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    bm.normal_update()
+    share = {v.index: most / v.calc_shell_factor() for v in bm.verts if v.link_faces and v.calc_shell_factor() > most}
+    count = len(bm.verts)
+    bm.free()
+    if not share:
+        return False
+    group = ob.vertex_groups.new(name="KIT_Outline")
+    group.add([i for i in range(count) if i not in share], 1.0, "REPLACE")
+    for i, w in share.items():
+        group.add([i], w, "REPLACE")
+    return True
+
+
 def kit_theme_look(
     theme: str = "cartoon",
     obj_names: Optional[List[str]] = None,
@@ -6283,6 +12125,15 @@ def kit_theme_look(
     """Give objects a theme's look (materials, outline, render). action: apply | check | remove."""
     theme = (theme or "").lower()
     action = (action or "apply").lower()
+    if action not in ("apply", "check", "remove"):
+        return unknown_word("action", action, ("apply", "check", "remove"))
+    if engine is not None and str(engine).upper() not in ("EEVEE", "CYCLES", "BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
+        return unknown_word("engine", engine, ("EEVEE", "CYCLES"))
+    try:
+        color = None if color is None else linear_rgb(color)
+        outline_color = None if outline_color is None else linear_rgb(outline_color)
+    except ValueError as exc:
+        return {"error": str(exc)}
     obs, missing = _op_target_objects(obj_names)
     if missing:
         return {"error": f"Objects not found: {missing}"}
@@ -6296,7 +12147,10 @@ def kit_theme_look(
             mod = ob.modifiers.get("KIT_Outline")
             if mod is not None:
                 ob.modifiers.remove(mod)
-            while len(ob.material_slots) > len(names):
+            tips = ob.vertex_groups.get("KIT_Outline")
+            if tips is not None:
+                ob.vertex_groups.remove(tips)
+            while len(ob.data.materials) > len(names):
                 ob.data.materials.pop()
             for i, n in enumerate(names):
                 ob.material_slots[i].material = bpy.data.materials.get(n) if n else None
@@ -6380,6 +12234,7 @@ def kit_theme_look(
             mod.use_rim = False
             mod.use_even_offset = True
             mod.material_offset = len(ob.material_slots) - 1
+            mod.vertex_group = "KIT_Outline" if _op_tips(ob) else ""
         ob[_LOOK_PROP] = theme
         done.append(ob.name)
     result = {"action": "apply", "theme": theme, "objects": done, "materials": sorted({m.name for m in cache.values()}),
@@ -6402,13 +12257,14 @@ def kit_theme_look(
 _TIMING_BY_THEME = {"realistic": "smooth", "stylized": "snappy", "lowpoly": "snappy", "voxel": "stepped",
                     "cartoon": "snappy", "anime": "twos", "comic": "hold", "pixel": "stepped"}
 _MOTIONS = ("spin", "turntable", "bob", "float", "bounce", "squash_stretch", "pulse", "shake", "swing", "hinge",
-            "orbit", "wobble", "pop_in")
+            "orbit", "wobble", "pop_in", "path")
 _AXES = {"X": 0, "Y": 1, "Z": 2}
 _MOTION_PATHS = {
     "spin": {"rotation_euler"}, "turntable": {"rotation_euler"}, "orbit": {"rotation_euler"},
     "swing": {"rotation_euler"}, "hinge": {"rotation_euler"}, "wobble": {"rotation_euler"},
     "bob": {"location"}, "shake": {"location"}, "float": {"location", "rotation_euler"},
     "bounce": {"location", "scale"}, "squash_stretch": {"scale"}, "pulse": {"scale"}, "pop_in": {"scale"},
+    "path": {"location", "rotation_euler"},
 }
 
 
@@ -6484,7 +12340,7 @@ def _op_apply_timing(fcs, timing: str, fps: int, motion: str) -> Dict[str, Any]:
     info = {"timing": timing}
     for fc in fcs:
         for kp in fc.keyframe_points:
-            if motion in ("spin", "turntable", "orbit"):
+            if motion in ("spin", "turntable", "orbit") or (motion == "path" and timing != "hold"):
                 kp.interpolation = "LINEAR"
             elif timing == "hold":
                 kp.interpolation = "CONSTANT"
@@ -6506,6 +12362,27 @@ def _op_apply_timing(fcs, timing: str, fps: int, motion: str) -> Dict[str, Any]:
     return info
 
 
+def _op_spline(P, closed: bool, per: int = 24):
+    """Catmull-Rom curve through the points, as dense samples and the distance travelled at each."""
+    n = len(P)
+    if n == 2:
+        out = [P[0].lerp(P[1], i / per) for i in range(per + 1)]
+    else:
+        out = []
+        for i in range(n - 1):
+            p1, p2 = P[i], P[i + 1]
+            p0 = P[i - 1] if i > 0 else (P[-2] if closed else p1 * 2 - p2)
+            p3 = P[i + 2] if i + 2 < n else (P[1] if closed else p2 * 2 - p1)
+            for k in range(per):
+                t = k / per
+                out.append(0.5 * ((2 * p1) + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (3 * p1 - p0 - 3 * p2 + p3) * t ** 3))
+        out.append(P[-1].copy())
+    run = [0.0]
+    for a, b in zip(out[:-1], out[1:]):
+        run.append(run[-1] + (b - a).length)
+    return out, run
+
+
 def kit_object_motion(
     obj_name: str,
     motion: str = "spin",
@@ -6521,15 +12398,25 @@ def kit_object_motion(
     seed: int = 0,
     clip_name: Optional[str] = None,
     set_scene_range: bool = False,
+    points: Optional[List[List[float]]] = None,
+    face_travel: bool = True,
+    ease: bool = True,
 ) -> Dict[str, Any]:
-    """Animate any object (no rig needed). amount: degrees for turns, metres for moves, a ratio for scale."""
+    """Animate any object (no rig needed). amount: degrees for turns, metres for moves, a ratio for scale.
+
+    motion "path" sends it along a smooth curve through world points (one point = from here to there), its front
+    (-Y) turned into the direction of travel; ease starts and stops softly, off = constant speed."""
     ob = bpy.data.objects.get(obj_name)
     if ob is None:
         return {"error": f"Object '{obj_name}' not found"}
     motion = (motion or "").lower()
     if motion not in _MOTIONS:
         return {"error": f"Unknown motion '{motion}'", "motions": list(_MOTIONS)}
-    ax = _AXES.get(axis.upper().lstrip("-"), 2)
+    if str(axis).upper().lstrip("-") not in _AXES:
+        return unknown_word("axis", axis, ("X", "Y", "Z", "-X", "-Y", "-Z"))
+    if theme and str(theme).lower() not in _TIMING_BY_THEME:
+        return {**unknown_word("theme", theme, _TIMING_BY_THEME), "hint": "a theme of your own: give timing= instead (row Animation timing)"}
+    ax = _AXES[axis.upper().lstrip("-")]
     sign = -1.0 if axis.startswith("-") else 1.0
     f0, f1 = int(frame_start), int(frame_end)
     if f1 <= f0:
@@ -6538,7 +12425,9 @@ def kit_object_motion(
     timing = (timing or _TIMING_BY_THEME.get(theme_l, "smooth")).lower()
     if timing not in ("smooth", "snappy", "twos", "threes", "stepped", "hold"):
         return {"error": f"Unknown timing '{timing}'", "timings": ["smooth", "snappy", "twos", "threes", "stepped", "hold"]}
-    one_shot = motion in ("pop_in", "hinge", "wobble")
+    if motion == "path" and not points:
+        return {"error": "motion 'path' needs points: [[x, y, z], ...] in world metres"}
+    one_shot = motion in ("pop_in", "hinge", "wobble", "path")
     loop = (not one_shot) if loop is None else bool(loop)
     size = max(max(ob.dimensions), 1e-6) if ob.type == "MESH" else 1.0
     scene = bpy.context.scene
@@ -6666,6 +12555,35 @@ def kit_object_motion(
             t = i / keys
             ang = 0.0 if i in (0, keys) else a * ((-1) ** i) * (1.0 - t)
             _op_key(target, at(t), rot=rot_with(ang))
+    elif motion == "path":
+        way = [Vector(p) for p in points]
+        if len(way) == 1:
+            way.insert(0, target.matrix_world.translation.copy())
+        closed_way = len(way) > 3 and (way[0] - way[-1]).length < 1e-6
+        curve, run = _op_spline(way, closed_way)
+        inv = target.parent.matrix_world.inverted() if target.parent else None
+        yaw = None
+        k = 0
+        for f in sorted(set(range(f0, f1 + 1, 2)) | {f1}):
+            t = (f - f0) / span
+            if ease and not closed_way:
+                t = t * t * (3 - 2 * t)
+            d = t * run[-1]
+            while k < len(run) - 2 and run[k + 1] < d:
+                k += 1
+            a, b = curve[k], curve[k + 1]
+            pos = a.lerp(b, 0.0 if run[k + 1] <= run[k] else (d - run[k]) / (run[k + 1] - run[k]))
+            r = rot0.copy()
+            flat = Vector((b.x - a.x, b.y - a.y))
+            if face_travel and flat.length > 1e-9:
+                want = math.atan2(flat.x, -flat.y)
+                if yaw is not None:  # never spin the long way round between two keys
+                    want = yaw + (want - yaw + math.pi) % (2 * math.pi) - math.pi
+                yaw = want
+            if yaw is not None:
+                r[2] = yaw
+            _op_key(target, f, loc=inv @ pos if inv else pos, rot=r)
+        path_m = run[-1]
     elif motion == "pop_in":
         o = 0.15 if amount is None else float(amount)
         _op_key(target, at(0.0), scl=scl0 * 0.001)
@@ -6690,7 +12608,7912 @@ def kit_object_motion(
         "object": ob.name, "animated": target.name, "pivot": pivot_name, "motion": motion, "action": act.name,
         "frames": [f0, f1], "fps": fps, "seconds": round(span / fps, 3), "loop": loop, "loop_closed": closed,
         "keys": sum(len(fc.keyframe_points) for fc in fcs), **tinfo,
+        **({"path_m": round(path_m, 3), "speed_mps": round(path_m / (span / fps), 2)} if motion == "path" else {}),
     }
+
+# --- film_scene.py ---
+"""
+Scene, light and camera for blender-kit v4.4: everything a shot needs around the asset.
+
+  kit_scene_scatter  place many copies of objects on a surface (grass, trees, rocks, a crowd): instances for film
+                     and environments, or real linked objects for export
+  kit_light_rig      lighting presets sized to the subject (three_point, product, low_key, horror, neon, golden_hour,
+                     night ...), the sky or an HDRI, a studio backdrop and fog
+  kit_camera_shot    one camera per shot, framed from the subject's size (shot size, angle, side), with its move,
+                     easing, depth of field, handheld shake and timeline marker; audit measures every shot
+
+Convention: the front of a subject faces -Y, up is +Z. Azimuth 0 is in front of the subject, positive to the right
+of a camera that stands there. Distances and light power follow the subject's size, so one preset works on a coin
+and on a castle.
+"""
+import json
+import math
+import random
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import bpy
+    import bmesh
+    from mathutils import Euler, Matrix, Quaternion, Vector
+    from mathutils.bvhtree import BVHTree as _FsBVH
+except ImportError:
+    bpy = None
+    bmesh = None
+    Euler = None
+    Matrix = None
+    Quaternion = None
+    Vector = None
+    _FsBVH = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+# helpers, backdrops and grounds never count as the subject of a shot or of a light rig
+_FS_NOT_SUBJECT = ("REF_", "CUT_", "FOG_", "GRD_", "ENV_", "SKY_", "SCT_", "_kit_", "KIT_", "CAMRIG_", "SEA_")
+_FS_SOLID = ("MESH", "CURVE", "CURVES", "SURFACE", "META", "FONT", "ARMATURE", "POINTCLOUD", "VOLUME", "GREASEPENCIL")
+
+
+# ---------------------------------------------------------------------------------------------- shared helpers
+def _fs_color(value, default=(1.0, 1.0, 1.0)) -> Tuple[float, float, float]:
+    """'#RRGGBB' (sRGB) or [r, g, b] (linear) -> linear RGB."""
+    return tuple(default) if value is None else linear_rgb(value)
+
+
+def _fs_kelvin(k: float) -> Tuple[float, float, float]:
+    """Colour of a light of this temperature (1000-12000 K) as linear RGB, scaled so the strongest channel is 1."""
+    t = max(1000.0, min(12000.0, float(k))) / 100.0
+    r = 255.0 if t <= 66 else 329.698727446 * ((t - 60) ** -0.1332047592)
+    g = 99.4708025861 * math.log(t) - 161.1195681661 if t <= 66 else 288.1221695283 * ((t - 60) ** -0.0755148492)
+    b = 255.0 if t >= 66 else (0.0 if t <= 19 else 138.5177312231 * math.log(t - 10) - 305.0447927307)
+    lin = []
+    for c in (r, g, b):
+        c = max(0.0, min(255.0, c)) / 255.0
+        lin.append(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
+    top = max(lin) or 1.0
+    return tuple(c / top for c in lin)
+
+
+def _fs_bounds(objs):
+    """World min and max corners of the objects as they are displayed now (modifiers and armatures applied)."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    lo, hi = None, None
+    for ob in objs:
+        if ob is None:
+            continue
+        ev = ob.evaluated_get(dg)
+        box = list(getattr(ev, "bound_box", None) or [])
+        if not box or all(abs(v - box[0][i]) < 1e-9 for c in box for i, v in enumerate(c)):
+            pts = [ev.matrix_world.translation.copy()]
+        else:
+            pts = [ev.matrix_world @ Vector(c) for c in box]
+        for p in pts:
+            lo = Vector((min(lo[i], p[i]) for i in range(3))) if lo is not None else p.copy()
+            hi = Vector((max(hi[i], p[i]) for i in range(3))) if hi is not None else p.copy()
+    if lo is None:
+        return Vector((-0.5, -0.5, 0.0)), Vector((0.5, 0.5, 1.0))
+    return lo, hi
+
+
+def _fs_expand(names) -> Tuple[List[Any], List[str]]:
+    """Object or collection names -> objects (children of an empty or an armature included)."""
+    out, missing = [], []
+    for n in names or []:
+        ob = bpy.data.objects.get(n)
+        if ob is not None:
+            found = [ob] if ob.type in _FS_SOLID else []
+            found += [c for c in ob.children_recursive if c.type in _FS_SOLID]
+            out += found or [ob]
+            continue
+        col = bpy.data.collections.get(n)
+        if col is not None:
+            out += [o for o in col.all_objects if o.type in _FS_SOLID]
+            continue
+        missing.append(n)
+    seen, uniq = set(), []
+    for o in out:
+        if o.name not in seen:
+            seen.add(o.name)
+            uniq.append(o)
+    return uniq, missing
+
+
+def _fs_subjects(names=None):
+    """The named objects, or every visible solid object that is not a helper, a ground or a backdrop."""
+    if names:
+        if isinstance(names, str):
+            names = [names]
+        return _fs_expand(names)
+    objs = [o for o in bpy.context.scene.objects
+            if o.type in ("MESH", "CURVE", "CURVES", "SURFACE", "META", "FONT") and o.visible_get()
+            and not o.hide_render and not o.name.startswith(_FS_NOT_SUBJECT)]
+    if len(objs) > 1:
+        size = {o.name: max(o.dimensions) for o in objs}
+        flat = {o.name: min(o.dimensions) < 0.02 * size[o.name] for o in objs}
+        rest = [size[o.name] for o in objs if not flat[o.name]]
+        if rest:  # a big flat sheet under the others is a floor, not the subject
+            objs = [o for o in objs if not (flat[o.name] and size[o.name] > 2.5 * max(rest))]
+    return objs, []
+
+
+def _fs_set_interp(owner, interpolation: str, easing: str = "AUTO", paths=None, frames=None) -> int:
+    """Set the interpolation of an object's or a camera's keys, on classic and on layered actions."""
+    n = 0
+    for fc in _op_fcurves(owner):
+        if paths and fc.data_path not in paths:
+            continue
+        for kp in fc.keyframe_points:
+            if frames and not (frames[0] - 0.5 <= kp.co.x <= frames[1] + 0.5):
+                continue
+            kp.interpolation = interpolation
+            kp.easing = easing
+            if interpolation == "BEZIER":
+                kp.handle_left_type = kp.handle_right_type = "AUTO_CLAMPED"
+            n += 1
+        fc.update()
+    return n
+
+
+def _fs_action_name(owner, name: str) -> None:
+    """Name the owner's action; an unused older take with that name makes room instead of forcing a .001."""
+    act = owner.animation_data.action if owner is not None and owner.animation_data else None
+    if act is None or act.name == name:
+        return
+    old = bpy.data.actions.get(name)
+    if old is not None and old != act and old.users == 0:
+        bpy.data.actions.remove(old)
+    act.name = name
+
+
+def _fs_remove(ob) -> None:
+    data = ob.data
+    bpy.data.objects.remove(ob, do_unlink=True)
+    if data is not None and getattr(data, "users", 1) == 0:
+        for coll in ("meshes", "cameras", "lights"):
+            store = getattr(bpy.data, coll)
+            if data.name in store and store[data.name] == data:
+                store.remove(data)
+                break
+
+
+# ---------------------------------------------------------------------------------------------- scatter
+def _fs_scatter_group():
+    """Geometry Nodes tree: put instance `idx` of the collection on every vertex, with its `rot` and `scl`."""
+    name = "GN_KIT_Scatter"
+    ng = bpy.data.node_groups.get(name)
+    if ng is not None:
+        return ng
+    ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+    ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket(name="Collection", in_out="INPUT", socket_type="NodeSocketCollection")
+    ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    nodes, links = ng.nodes, ng.links
+    gi, go = nodes.new("NodeGroupInput"), nodes.new("NodeGroupOutput")
+    m2p = nodes.new("GeometryNodeMeshToPoints")
+    info = nodes.new("GeometryNodeCollectionInfo")
+    inst = nodes.new("GeometryNodeInstanceOnPoints")
+    for sock in info.inputs:
+        if sock.name in ("Separate Children", "Reset Children"):
+            sock.default_value = True
+
+    def attr(label, kind):
+        n = nodes.new("GeometryNodeInputNamedAttribute")
+        n.data_type = kind
+        n.inputs["Name"].default_value = label
+        return next(o for o in n.outputs if o.name == "Attribute" and o.enabled)
+
+    links.new(gi.outputs["Geometry"], m2p.inputs["Mesh"])
+    links.new(gi.outputs["Collection"], info.inputs["Collection"])
+    links.new(m2p.outputs["Points"], inst.inputs["Points"])
+    links.new(info.outputs[0], inst.inputs["Instance"])
+    inst.inputs["Pick Instance"].default_value = True
+    links.new(attr("idx", "INT"), inst.inputs["Instance Index"])
+    links.new(attr("rot", "FLOAT_VECTOR"), inst.inputs["Rotation"])
+    links.new(attr("scl", "FLOAT"), inst.inputs["Scale"])
+    links.new(inst.outputs[0], go.inputs["Geometry"])
+    for i, n in enumerate((gi, m2p, info, inst, go)):
+        n.location = (i * 220, 0)
+    return ng
+
+
+def kit_scene_scatter(
+    surface: str,
+    objects: List[str],
+    name: Optional[str] = None,
+    count: Optional[int] = None,
+    density: Optional[float] = None,
+    min_distance: float = 0.0,
+    scale: Optional[List[float]] = None,
+    align: str = "up",
+    tilt_deg: float = 0.0,
+    turn: str = "random",
+    max_slope_deg: float = 90.0,
+    mask_group: Optional[str] = None,
+    avoid: Optional[List[str]] = None,
+    clearance: float = 0.0,
+    center: Optional[List[float]] = None,
+    radius: Optional[float] = None,
+    look_at: Optional[List[float]] = None,
+    weights: Optional[List[float]] = None,
+    seed: int = 0,
+    output: str = "instances",
+    collection: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Scatter copies of objects over the faces of a surface.
+
+    count or density (per square metre); min_distance keeps copies apart; align "up" stands them upright,
+    "normal" follows the ground; avoid keeps clear of other objects; center + radius limits the area; look_at
+    turns every copy's front to a point (a crowd to the stage). output "instances" is one light object with
+    Geometry Nodes; "objects" makes linked copies that export as normal objects."""
+    if bpy is None or np is None:
+        return {"error": "scene_scatter needs Blender's Python with numpy"}
+    surf = bpy.data.objects.get(surface)
+    if surf is None or surf.type != "MESH":
+        return {"error": f"surface mesh '{surface}' not found"}
+    if str(align).lower() not in ("up", "normal"):
+        return unknown_word("align", align, ("up", "normal"))
+    if isinstance(objects, str):
+        objects = [objects]
+    srcs, missing = [], []
+    for n in objects or []:
+        ob = bpy.data.objects.get(n)
+        col = bpy.data.collections.get(n)
+        if ob is not None:
+            srcs.append(ob)
+        elif col is not None:
+            srcs += [o for o in col.objects if o.parent is None]
+        else:
+            missing.append(n)
+    if missing or not srcs:
+        return {"error": f"objects to scatter not found: {missing or objects}"}
+    if surf in srcs:
+        return {"error": "the surface cannot be scattered on itself"}
+    output = str(output).lower()
+    if output not in ("instances", "objects"):
+        return {"error": "output must be instances or objects"}
+
+    bpy.context.view_layer.update()
+    co, tri = _rm_world_arrays([surf])
+    if len(tri) == 0:
+        return {"error": "the surface has no faces"}
+    a, b, c = co[tri[:, 0]], co[tri[:, 1]], co[tri[:, 2]]
+    cr = np.cross(b - a, c - a)
+    area2 = np.linalg.norm(cr, axis=1)
+    nrm = cr / np.maximum(area2, 1e-12)[:, None]
+    weight = area2 * 0.5
+    if abs(float(max_slope_deg)) < 90.0:
+        weight = np.where(nrm[:, 2] >= math.cos(math.radians(float(max_slope_deg))), weight, 0.0)
+    if center is not None and radius:
+        mid = (a + b + c) / 3.0
+        reach = float(radius) + np.linalg.norm(np.maximum(np.maximum(abs(a - mid), abs(b - mid)), abs(c - mid)), axis=1)
+        weight = np.where(np.linalg.norm(mid[:, :2] - np.array(center[:2]), axis=1) <= reach, weight, 0.0)
+    total = float(weight.sum())
+    if total <= 0:
+        return {"error": "no part of the surface is left: check max_slope_deg, center and radius"}
+    want = int(count) if count else int(round((float(density) if density else 1.0) * total))
+    want = max(1, min(want, 200000))
+    vw = None
+    if mask_group:
+        vg = surf.vertex_groups.get(mask_group)
+        if vg is None or len(co) != len(surf.data.vertices):
+            return {"error": f"vertex group '{mask_group}' not found on the unmodified mesh of '{surface}'"}
+        vw = np.zeros(len(co))
+        for v in surf.data.vertices:
+            for g in v.groups:
+                if g.group == vg.index:
+                    vw[v.index] = g.weight
+    keep_out = []
+    for n in avoid or []:
+        ob = bpy.data.objects.get(n)
+        if ob is None:
+            return {"error": f"avoid: object '{n}' not found"}
+        aco, atri = _rm_world_arrays([ob])
+        if len(atri):
+            keep_out.append((_FsBVH.FromPolygons(aco.tolist(), atri.tolist(), all_triangles=True), aco.min(axis=0), aco.max(axis=0)))
+    # copies made earlier by this tool never block each other; only the named objects do
+    rng = np.random.default_rng(int(seed))
+    cum = np.cumsum(weight) / total
+    pts, nors = [], []
+    cell = max(1e-9, float(min_distance))
+    grid: Dict[Tuple[int, int, int], List[int]] = {}
+    tries, limit = 0, want * (30 if (min_distance > 0 or keep_out or vw is not None or radius) else 2) + 200
+    clear = float(clearance)
+    while len(pts) < want and tries < limit:
+        n = min(4096, limit - tries)
+        tries += n
+        f = np.searchsorted(cum, rng.random(n), side="right").clip(0, len(cum) - 1)
+        r1, r2 = np.sqrt(rng.random(n)), rng.random(n)
+        wa, wb, wc = 1 - r1, r1 * (1 - r2), r1 * r2
+        P = a[f] * wa[:, None] + b[f] * wb[:, None] + c[f] * wc[:, None]
+        ok = np.ones(n, dtype=bool)
+        if vw is not None:
+            ok &= rng.random(n) < (vw[tri[f, 0]] * wa + vw[tri[f, 1]] * wb + vw[tri[f, 2]] * wc)
+        if center is not None and radius:
+            ok &= np.linalg.norm(P[:, :2] - np.array(center[:2]), axis=1) <= float(radius)
+        for i in np.flatnonzero(ok):
+            if len(pts) >= want:
+                break
+            p = P[i]
+            blocked = False
+            for bvh, blo, bhi in keep_out:
+                if p[0] < blo[0] - clear or p[0] > bhi[0] + clear or p[1] < blo[1] - clear or p[1] > bhi[1] + clear:
+                    continue
+                v = Vector(p)
+                near = bvh.find_nearest(v)
+                # under or inside the object counts as blocked too, not only close to its skin
+                if (near[0] is not None and near[3] <= max(clear, 1e-4)) or bvh.ray_cast(v + Vector((0, 0, 1e-4)), Vector((0, 0, 1)))[0] is not None:
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            if min_distance > 0:
+                key = tuple(int(math.floor(x / cell)) for x in p)
+                near_ok = True
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for dz in (-1, 0, 1):
+                            for j in grid.get((key[0] + dx, key[1] + dy, key[2] + dz), ()):
+                                q = pts[j]
+                                if (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2 < cell * cell:
+                                    near_ok = False
+                                    break
+                            if not near_ok:
+                                break
+                        if not near_ok:
+                            break
+                    if not near_ok:
+                        break
+                if not near_ok:
+                    continue
+                grid.setdefault(key, []).append(len(pts))
+            pts.append(p)
+            nors.append(nrm[f[i]])
+    if not pts:
+        return {"error": "no free spot found: lower min_distance or clearance"}
+    k = len(pts)
+    pts, nors = np.asarray(pts), np.asarray(nors)
+    lo, hi = (list(scale) + [1.0, 1.0])[:2] if scale else (0.85, 1.15)
+    scl = rng.uniform(min(lo, hi), max(lo, hi), k)
+    w = np.asarray(weights, dtype=float) if weights and len(weights) == len(srcs) else np.ones(len(srcs))
+    idx = rng.choice(len(srcs), size=k, p=w / w.sum())
+    rots = np.zeros((k, 3))
+    for i in range(k):
+        if look_at is not None:
+            dx, dy = float(look_at[0]) - pts[i, 0], float(look_at[1]) - pts[i, 1]
+            yaw = math.atan2(dy, dx) + math.pi / 2  # the front is -Y
+        elif str(turn).lower() == "random":
+            yaw = float(rng.uniform(0, 2 * math.pi))
+        else:
+            yaw = 0.0
+        q = Quaternion((0, 0, 1), yaw)
+        if tilt_deg:
+            q = Quaternion((math.cos(yaw), math.sin(yaw), 0), math.radians(float(rng.uniform(-tilt_deg, tilt_deg)))) @ q
+        if str(align).lower() == "normal":
+            q = Vector((0, 0, 1)).rotation_difference(Vector(nors[i])) @ q
+        rots[i] = q.to_euler("XYZ")
+
+    name = name or f"SCT_{srcs[0].name}"
+    target = _get_or_create_collection(collection or "COL_Scatter")
+    for old in [o for o in bpy.data.objects if o.get("kit_scatter") == name]:
+        _fs_remove(old)
+    counts = {s.name: int((idx == i).sum()) for i, s in enumerate(srcs)}
+    result: Dict[str, Any] = {"name": name, "surface": surface, "placed": k, "asked": want, "area_m2": round(total, 3),
+                              "per_object": counts, "output": output}
+    if k < want:
+        result["note"] = "fewer than asked: the free area is full at this min_distance and clearance"
+    if output == "objects":
+        if k > 5000:
+            return {"error": f"{k} real objects are too many: use output='instances' or a lower count"}
+        made = []
+        for i in range(k):
+            src = srcs[int(idx[i])]
+            ob = src.copy()  # shares the mesh
+            ob.name = f"{name}_{i + 1:04d}"
+            ob.parent = None
+            ob.matrix_world = Matrix.LocRotScale(Vector(pts[i]), Euler(rots[i]), src.matrix_world.to_scale() * float(scl[i]))
+            ob["kit_scatter"] = name
+            target.objects.link(ob)
+            made.append(ob.name)
+        result["objects"] = made[:50]
+        return result
+
+    lib = bpy.data.collections.get(f"COL_{name}_Source") or bpy.data.collections.new(f"COL_{name}_Source")
+    for o in list(lib.objects):
+        lib.objects.unlink(o)
+    for s in srcs:
+        lib.objects.link(s)
+    # Collection Info lists its children by name, so number the copies the same way
+    order = sorted(range(len(srcs)), key=lambda i: srcs[i].name)
+    rank = {src_i: pos for pos, src_i in enumerate(order)}
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(k)
+    me.vertices.foreach_set("co", pts.astype(np.float32).ravel())
+    me.attributes.new("rot", "FLOAT_VECTOR", "POINT").data.foreach_set("vector", rots.astype(np.float32).ravel())
+    me.attributes.new("scl", "FLOAT", "POINT").data.foreach_set("value", scl.astype(np.float32))
+    me.attributes.new("idx", "INT", "POINT").data.foreach_set("value", np.array([rank[int(i)] for i in idx], dtype=np.int32))
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    ob["kit_scatter"] = name
+    target.objects.link(ob)
+    mod = ob.modifiers.new("KIT_SCATTER", "NODES")
+    ng = _fs_scatter_group()
+    mod.node_group = ng
+    ident = next(it.identifier for it in ng.interface.items_tree
+                 if it.item_type == "SOCKET" and it.in_out == "INPUT" and it.name == "Collection")
+    _fs_set_modifier_input(mod, ident, "Collection", lib)
+    ob.update_tag()
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    result["instances_shown"] = sum(1 for it in dg.object_instances if it.is_instance and it.parent and it.parent.name == ob.name)
+    result["object"] = ob.name
+    result["next"] = "hide the source objects from the render if they stand in the shot (they stay in the collection)"
+    return result
+
+
+def _fs_set_modifier_input(mod, identifier: str, label: str, value) -> None:
+    """Geometry Nodes modifier inputs: id-property up to 5.1, `inputs` / `properties.inputs` where that is gone."""
+    try:
+        mod[identifier] = value
+        return
+    except (TypeError, KeyError, AttributeError):
+        pass
+    for holder in (getattr(getattr(mod, "properties", None), "inputs", None), getattr(mod, "inputs", None)):
+        if holder is None:
+            continue
+        for key in (identifier, label):
+            slot = getattr(holder, key, None)
+            if slot is None:
+                try:
+                    slot = holder[key]
+                except (KeyError, TypeError, IndexError):
+                    continue
+            if hasattr(slot, "value"):
+                slot.value = value
+            else:
+                setattr(holder, key, value)
+            return
+    raise RuntimeError(f"cannot set modifier input '{label}' in this Blender version")
+
+
+# ---------------------------------------------------------------------------------------------- light rig
+# role, type, azimuth, elevation (degrees), distance and size (x subject radius), power (W per m2 at the subject
+# for area and spot, irradiance for sun), colour (kelvin or hex)
+_FS_LIGHTS = {
+    "three_point": {"lights": [("Key", "AREA", -42, 35, 4.0, 1.4, 14.0, 5200), ("Fill", "AREA", 48, 12, 4.5, 2.4, 3.2, 6500),
+                               ("Rim", "AREA", 158, 42, 4.0, 1.0, 16.0, 6000)],
+                    "world": {"color": "#3A3D42", "strength": 0.35}, "for": "characters, props, a neutral start"},
+    "product": {"lights": [("Top", "AREA", 0, 82, 3.2, 3.0, 9.0, 6000), ("StripL", "AREA", -78, 18, 3.4, 2.2, 8.0, 6000),
+                           ("StripR", "AREA", 78, 18, 3.4, 2.2, 6.0, 6000), ("Front", "AREA", -12, 20, 5.0, 2.0, 2.5, 6000)],
+                "world": {"color": "#E8EAED", "strength": 0.35}, "for": "product shots, turntables, packaging"},
+    "high_key": {"lights": [("Key", "AREA", -30, 40, 4.0, 3.0, 12.0, 6200), ("Fill", "AREA", 40, 20, 4.0, 3.0, 8.0, 6200),
+                            ("Back", "AREA", 170, 35, 4.0, 2.0, 9.0, 6500)],
+                 "world": {"color": "#FFFFFF", "strength": 0.55}, "background": "#FFFFFF", "for": "cheerful, commercial, comedy, toys"},
+    "painted": {"lights": [("Key", "AREA", -32, 42, 4.0, 2.6, 3.7, "#FFFFFF"), ("Rim", "AREA", 160, 40, 4.0, 1.2, 3.0, "#FFFFFF")],
+                "world": {"color": "#FFFFFF", "strength": 1.0}, "background": "#FFFFFF",
+                "for": "models with a painted texture (material_from_ref): the colours come out as in the picture, with a little shape"},
+    "low_key": {"lights": [("Key", "AREA", -68, 38, 4.0, 0.7, 20.0, 4300), ("Rim", "AREA", 145, 30, 4.0, 0.6, 7.0, 7500)],
+                "world": {"color": "#05070A", "strength": 0.6}, "for": "drama, mystery, noir"},
+    "rembrandt": {"lights": [("Key", "AREA", -45, 48, 4.0, 0.9, 18.0, 4600), ("Fill", "AREA", 55, 8, 5.0, 2.0, 1.6, 6000)],
+                  "world": {"color": "#14161A", "strength": 0.5}, "for": "portraits: a lit triangle on the dark cheek"},
+    "silhouette": {"lights": [("Back", "AREA", 180, 18, 4.5, 3.5, 34.0, 6500)],
+                   "world": {"color": "#0A0D12", "strength": 0.4}, "background": "#8FA6BC", "for": "reveals: shape without detail"},
+    "horror": {"lights": [("Under", "AREA", 12, -38, 2.2, 0.5, 15.0, "#C9F2C0"), ("Rim", "AREA", 150, 35, 4.0, 0.6, 7.0, "#8FB4FF")],
+               "world": {"color": "#04070A", "strength": 0.5}, "for": "horror: light from below, cold edge"},
+    "neon": {"lights": [("Magenta", "AREA", -78, 14, 3.2, 1.2, 16.0, "#FF2BB8"), ("Cyan", "AREA", 78, 14, 3.2, 1.2, 16.0, "#16E0FF"),
+                        ("Top", "AREA", 170, 60, 4.0, 1.0, 6.0, "#7A5CFF")],
+             "world": {"color": "#0A0820", "strength": 0.6}, "for": "cyberpunk, night city, music"},
+    "firelight": {"lights": [("Fire", "POINT", 18, -4, 2.2, 0.25, 26.0, 2100), ("Sky", "AREA", 170, 50, 5.0, 2.0, 2.2, "#7FA2E8")],
+                  "world": {"color": "#070B16", "strength": 0.5}, "flicker": "Fire", "for": "campfire, candle, forge, torch"},
+    "golden_hour": {"lights": [("Sun", "SUN", -62, 9, 8.0, 0.6, 4.2, 3200)], "sky": {"elevation": 9, "strength": 0.10},
+                    "for": "warm outdoor scenes, long shadows"},
+    "noon": {"lights": [("Sun", "SUN", -35, 62, 8.0, 0.5, 4.5, 5800)], "sky": {"elevation": 62, "strength": 0.07},
+             "for": "clear day"},
+    "overcast": {"lights": [("Sun", "SUN", -20, 70, 8.0, 40.0, 0.9, 7000)], "world": {"gradient": ["#C9D1D8", "#AEBAC6"], "strength": 0.9},
+                 "for": "soft grey daylight, rain, sad scenes"},
+    "blue_hour": {"lights": [("Sun", "SUN", -100, 6, 8.0, 12.0, 0.6, 3800)], "world": {"gradient": ["#E39A6B", "#1D3F78"], "strength": 1.1},
+                  "for": "dusk and dawn, lit windows"},
+    "night": {"lights": [("Moon", "SUN", -118, 42, 8.0, 0.8, 1.1, "#A9C4FF"), ("Fill", "AREA", 40, 15, 5.0, 3.0, 0.7, "#6F8FD0")],
+              "world": {"gradient": ["#1B2E4C", "#050912"], "strength": 1.0},
+              "for": "moonlight; add practical lights (lamps, windows) in the shot"},
+}
+_FS_HDRI = ("city", "courtyard", "forest", "interior", "night", "studio", "sunrise", "sunset")
+_FS_NPR = ("toon", "cel", "halftone")
+
+
+def _fs_hdri_path(name: str) -> Optional[str]:
+    """A file path as given, or one of the sky pictures that ship with Blender by name."""
+    p = Path(bpy.path.abspath(str(name))).expanduser()
+    if p.is_file():
+        return str(p)
+    key = str(name).lower().removesuffix(".exr")
+    if key in _FS_HDRI:
+        base = bpy.utils.system_resource("DATAFILES", path="studiolights/world")
+        cand = Path(base) / f"{key}.exr" if base else None
+        if cand and cand.is_file():
+            return str(cand)
+    return None
+
+
+def _fs_world(scene, spec: Dict[str, Any], hdri: Optional[str], sun: Optional[Dict[str, float]], strength: Optional[float],
+              hdri_rotation: float, background: Optional[str]) -> Dict[str, Any]:
+    """Build the world: plain colour, horizon-to-zenith gradient, physical sky or an HDRI; optional flat background."""
+    name = "KIT_World"
+    world = bpy.data.worlds.get(name) or bpy.data.worlds.new(name)
+    try:
+        world.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    scene.world = world
+    nt = world.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    out.location = (600, 0)
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.location = (380, 0)
+    report: Dict[str, Any] = {}
+
+    def coords(rot_z: float):
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        mp = nt.nodes.new("ShaderNodeMapping")
+        tc.location, mp.location = (-600, 0), (-400, 0)
+        mp.inputs["Rotation"].default_value[2] = math.radians(rot_z)
+        nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+        return mp.outputs["Vector"]
+
+    power = 1.0
+    if hdri:
+        env = nt.nodes.new("ShaderNodeTexEnvironment")
+        env.location = (-150, 0)
+        env.image = bpy.data.images.load(hdri, check_existing=True)
+        nt.links.new(coords(hdri_rotation), env.inputs["Vector"])
+        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+        report["hdri"] = hdri
+    elif sun is not None:
+        sky = nt.nodes.new("ShaderNodeTexSky")
+        sky.location = (-150, 0)
+        kinds = [i.identifier for i in sky.bl_rna.properties["sky_type"].enum_items]
+        sky.sky_type = next((k for k in ("MULTIPLE_SCATTERING", "NISHITA") if k in kinds), kinds[0])
+        if hasattr(sky, "sun_elevation"):
+            sky.sun_elevation = math.radians(max(-5.0, sun["elevation"]))
+            sky.sun_rotation = math.radians(sun["heading"])
+            sky.sun_disc = False  # the Sun lamp of the rig lights the scene; the disc would double it
+        nt.links.new(sky.outputs[0], bg.inputs["Color"])
+        power = sun["strength"]
+        report["sky"] = {"type": sky.sky_type, "sun_elevation_deg": sun["elevation"]}
+    elif spec.get("gradient"):
+        lo, hi = (_fs_color(c) for c in spec["gradient"])
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        half = nt.nodes.new("ShaderNodeMath")  # height -1..1 -> 0..1, so the ground half stays dark
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        sep.location, half.location, ramp.location = (-330, 0), (-160, 0), (0, 0)
+        half.operation = "MULTIPLY_ADD"
+        half.inputs[1].default_value = half.inputs[2].default_value = 0.5
+        nt.links.new(coords(0.0), sep.inputs[0])
+        nt.links.new(sep.outputs["Z"], half.inputs[0])
+        nt.links.new(half.outputs[0], ramp.inputs[0])
+        el = ramp.color_ramp.elements
+        el[0].position, el[0].color = 0.47, (*(c * 0.3 for c in lo), 1.0)
+        el[1].position, el[1].color = 0.80, (*hi, 1.0)
+        mid = el.new(0.5)
+        mid.color = (*lo, 1.0)
+        nt.links.new(ramp.outputs[0], bg.inputs["Color"])
+        power = float(spec.get("strength", 1.0))
+        report["gradient"] = spec["gradient"]
+    else:
+        bg.inputs["Color"].default_value = (*_fs_color(spec.get("color"), (0.05, 0.05, 0.05)), 1.0)
+        power = float(spec.get("strength", 1.0))
+        report["color"] = spec.get("color")
+    bg.inputs["Strength"].default_value = float(strength) if strength is not None else power
+    report["strength"] = round(bg.inputs["Strength"].default_value, 4)
+    last = bg
+    if background:  # the camera sees a flat colour, the scene keeps its lighting
+        flat = nt.nodes.new("ShaderNodeBackground")
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        path = nt.nodes.new("ShaderNodeLightPath")
+        flat.location, mix.location, path.location = (380, -160), (600, 120), (380, 340)
+        out.location = (820, 0)
+        flat.inputs["Color"].default_value = (*_fs_color(background), 1.0)
+        nt.links.new(path.outputs["Is Camera Ray"], mix.inputs[0])
+        nt.links.new(bg.outputs[0], mix.inputs[1])
+        nt.links.new(flat.outputs[0], mix.inputs[2])
+        last = mix
+        report["background"] = background
+    nt.links.new(last.outputs[0], out.inputs["Surface"])
+    return report
+
+
+def _fs_backdrop(center, radius, ground_z, azimuth, color, col) -> str:
+    """Studio sweep: a floor that curves up behind the subject without a corner."""
+    name = "ENV_Backdrop"
+    old = bpy.data.objects.get(name)
+    if old:
+        _fs_remove(old)
+    w, d, h, r = 9.0 * radius, 5.0 * radius, 7.0 * radius, 2.0 * radius
+    prof = [(-6.0 * radius, 0.0), (d - r, 0.0)]
+    prof += [(d - r + r * math.sin(t), r - r * math.cos(t)) for t in (math.pi / 2 * i / 10 for i in range(1, 11))]
+    prof.append((d, h))
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    rows = [[bm.verts.new((x, y, z)) for x in (-w, w)] for y, z in prof]
+    for a, b in zip(rows[:-1], rows[1:]):
+        bm.faces.new((a[0], a[1], b[1], b[0]))
+    bm.to_mesh(me)
+    bm.free()
+    for p in me.polygons:
+        p.use_smooth = True
+    ob = bpy.data.objects.new(name, me)
+    ob.location = (center.x, center.y, ground_z)
+    ob.rotation_euler = (0, 0, math.radians(azimuth))
+    ob["kit_light_rig"] = True
+    mat = bpy.data.materials.get("MAT_Backdrop") or bpy.data.materials.new("MAT_Backdrop")
+    try:
+        mat.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = (*_fs_color(color), 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.85
+    me.materials.append(mat)
+    col.objects.link(ob)
+    return name
+
+
+def _fs_fog(scene, amount: float, color, height: Optional[float], see_through: float, col) -> Dict[str, Any]:
+    """Fog as a box of scattering volume around the scene. A volume on the world itself swallows the sky."""
+    name = "FOG_Volume"
+    old = bpy.data.objects.get(name)
+    if old:
+        _fs_remove(old)
+    amount = max(0.0, min(1.0, float(amount)))
+    if amount <= 0:
+        return {}
+    objs = [o for o in scene.objects if o.type in ("MESH", "CURVE", "CAMERA") and not o.name.startswith(("FOG_", "SKY_", "REF_", "CUT_"))]
+    lo, hi = _fs_bounds(objs)
+    pad = max(0.5 * see_through, 0.1 * max(hi - lo))
+    lo, hi = lo - Vector((pad, pad, 0.02 * pad)), hi + Vector((pad, pad, pad))
+    if height:
+        hi.z = min(hi.z, lo.z + float(height))
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    ob.location, ob.scale = (lo + hi) / 2, hi - lo
+    ob.display_type = "WIRE"
+    ob["kit_light_rig"] = True
+    density = -math.log(max(0.02, 1.0 - 0.9 * amount)) / max(1e-3, see_through)
+    mat = bpy.data.materials.get("MAT_Fog") or bpy.data.materials.new("MAT_Fog")
+    try:
+        mat.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    nt = mat.node_tree
+    nt.nodes.clear()
+    mout = nt.nodes.new("ShaderNodeOutputMaterial")
+    vol = nt.nodes.new("ShaderNodeVolumePrincipled")
+    vol.location = (-300, 0)
+    vol.inputs["Color"].default_value = (*_fs_color(color, (0.8, 0.85, 0.9)), 1.0)
+    vol.inputs["Density"].default_value = density
+    if "Anisotropy" in vol.inputs:
+        vol.inputs["Anisotropy"].default_value = 0.3
+    nt.links.new(vol.outputs[0], mout.inputs["Volume"])
+    me.materials.append(mat)
+    col.objects.link(ob)
+    return {"object": name, "density_per_m": round(density, 5), "size_m": [round(v, 2) for v in (hi - lo)]}
+
+
+def _fs_blocker(scene, objs, lamp, turn: float = 0.0) -> Optional[str]:
+    """Name of the thing that stands between this lamp and the subject (most of it), or None. turn: the lamp as if it
+    were moved round the subject by this many degrees."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    lo, hi = _fs_bounds(objs)
+    mid, tall = (lo + hi) / 2, hi.z - lo.z
+    spin = Matrix.Rotation(math.radians(turn), 3, "Z")
+    own = {o.name for o in objs} | {p.name for o in objs for p in [o.parent] if p is not None}
+    small = 1e-4 * max(1e-3, (hi - lo).length)
+    found: List[str] = []
+    for h in (0.38, 0.1, -0.2):
+        p = mid + Vector((0.0, 0.0, h * tall))
+        if lamp.data.type == "SUN":
+            way, left = spin @ (lamp.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))), 1e4
+        else:
+            way = mid + spin @ (lamp.matrix_world.translation - mid) - p
+            left = way.length
+        way = way.normalized()
+        for _ in range(40):
+            hit, where, _n, _i, ob, _m = scene.ray_cast(dg, p, way, distance=max(0.0, left))
+            if not hit:
+                break
+            if ob.name in own or ob.hide_render or ob.display_type in ("WIRE", "BOUNDS") or not getattr(ob, "visible_shadow", True) \
+                    or ob.name.startswith(("FOG_", "SKY_", "FX_", "REF_", "CUT_", "_KIT_")):
+                left -= (where - p).length + small
+                p = where + way * small
+                continue
+            found.append(ob.name)
+            break
+    return max(set(found), key=found.count) if len(found) >= 2 else None
+
+
+_FS_LAMPS = ("point", "spot", "area")
+_FS_FLICKERS = ("none", "fire", "broken", "storm")
+_FS_SHINY = ("glow", "bulb", "lamp", "light", "glass", "flame", "fire", "screen", "window", "neon", "led", "emit")
+
+
+def _fs_flicker(kind: str, f0: int, f1: int, seed: int) -> List[Tuple[int, float]]:
+    """(frame, level 0-1) keys of a lamp that does not burn evenly."""
+    rnd = random.Random(seed)
+    if kind == "fire":
+        keys, f = [], f0
+        while f <= f1:
+            keys.append((f, rnd.uniform(0.7, 1.15)))
+            f += rnd.randint(2, 4)
+        return keys
+    if kind == "broken":  # stutters when it comes on, then drops out now and then
+        keys = [(f0, 1.0), (f0 + 2, 0.08), (f0 + 5, 0.9), (f0 + 6, 0.1), (f0 + 10, 1.0)]
+        f = f0 + 10 + rnd.randint(12, 36)
+        while f + 3 <= f1:
+            keys += [(f, 0.1), (f + rnd.randint(1, 3), 1.0)]
+            f += rnd.randint(14, 48)
+        return [k for k in keys if k[0] <= f1]
+    if kind == "storm":  # dark, then double flashes
+        keys, f = [(f0, 0.0)], f0 + rnd.randint(3, 14)
+        while f + 9 <= f1 or len(keys) == 1:
+            keys += [(f, 1.0), (f + 2, 0.12), (f + 3, 0.8), (f + 5, 0.2), (f + 9, 0.0)]
+            f += rnd.randint(30, 80)
+        return keys
+    return [(f0, 1.0)]
+
+
+def _fs_glow_material(ob, which: Any, color, strength: float):
+    """The object's own copy of the shining material, with its emission set; returns (material, note or None)."""
+    slots = [i for i, sl in enumerate(ob.material_slots) if sl.material and str(sl.material.get("kit_look", "")) != "outline"]
+    if isinstance(which, str):
+        idx = [i for i in slots if ob.material_slots[i].material.name == which]
+        if not idx:
+            return None, f"'{which}' is not a material of {ob.name}: {[ob.material_slots[i].material.name for i in slots]}"
+    elif len(slots) > 1:
+        idx = [i for i in slots if any(w in ob.material_slots[i].material.name.lower() for w in _FS_SHINY)]
+        if len(idx) != 1:
+            return None, (f"{ob.name} has several materials, nothing glows: name one in glow: "
+                          f"{[ob.material_slots[i].material.name for i in slots]}")
+    else:
+        idx = slots
+    name = f"MAT_{ob.name}_Glow"
+    old = ob.material_slots[idx[0]].material if idx else None
+    if old is not None and old.get("kit_glow_from") is not None:  # shines already
+        mat = old
+        if mat.node_tree.animation_data:
+            mat.node_tree.animation_data_clear()
+    else:
+        mat = old.copy() if old is not None else bpy.data.materials.new(name)
+        mat["kit_glow_from"] = old.name if old is not None else ""
+        mat.name = name
+    try:
+        mat.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    nt = mat.node_tree
+    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    out = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+    if bsdf is None:  # toon and other flat looks: a plain shining surface
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        nt.links.new(bsdf.outputs[0], out.inputs["Surface"])
+        bsdf.inputs["Base Color"].default_value = (*(0.5 + 0.5 * c for c in color), 1.0)
+    tint = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
+    for link in list(tint.links):
+        nt.links.remove(link)
+    tint.default_value = (*color, 1.0)
+    bsdf.inputs["Emission Strength"].default_value = strength
+    if hasattr(mat, "shadow_method"):  # EEVEE up to 4.1
+        mat.shadow_method = "NONE"
+    if idx:
+        ob.material_slots[idx[0]].material = mat
+    elif len(ob.material_slots):  # an empty slot: the faces point at it already
+        ob.material_slots[0].material = mat
+    else:
+        ob.data.materials.append(mat)
+    return mat, None
+
+
+def _fs_lamp_away(lamp) -> None:
+    """Remove a practical lamp; the thing it stood in gets its own surface back."""
+    ob = lamp.parent
+    _fs_remove(lamp)
+    if ob is None or any(c.get("kit_practical") for c in ob.children):
+        return
+    for sl in getattr(ob, "material_slots", []):
+        came = sl.material.get("kit_glow_from") if sl.material else None
+        if came is not None:
+            sl.material = bpy.data.materials.get(came) if came else None
+    if hasattr(ob, "visible_shadow"):
+        ob.visible_shadow = True
+
+
+def _fs_practical(spec: Dict[str, Any], scene, col, reach_default: float, number: int) -> Dict[str, Any]:
+    """One lamp that stands in the picture: a bulb, candle, window, screen or headlight."""
+    known = {"at", "type", "color", "watts", "reach_m", "aim", "cone_deg", "on", "off", "fade", "flicker", "glow", "offset", "name"}
+    odd = sorted(set(spec) - known)
+    if odd:
+        return {"error": f"practical: unknown {odd}", "known": sorted(known)}
+    at = spec.get("at")
+    ob = bpy.data.objects.get(at) if isinstance(at, str) else None
+    if isinstance(at, str) and ob is None:
+        return {"error": f"practical: object '{at}' not found"}
+    if ob is None and not (isinstance(at, (list, tuple)) and len(at) == 3):
+        return {"error": "practical: at = an object name or [x, y, z]"}
+    aim = spec.get("aim")
+    kind = str(spec.get("type") or ("spot" if aim is not None else "point")).lower()
+    flick = str(spec.get("flicker") or "none").lower()
+    if kind not in _FS_LAMPS:
+        return {"error": f"practical: type '{kind}'", "types": list(_FS_LAMPS)}
+    if flick not in _FS_FLICKERS:
+        return {"error": f"practical: flicker '{flick}'", "flickers": list(_FS_FLICKERS)}
+    tint = spec.get("color", 2700)
+    color = _fs_kelvin(tint) if isinstance(tint, (int, float)) else _fs_color(tint)
+    if ob is not None:
+        lo, hi = _fs_bounds([ob])
+        spot, size = (lo + hi) / 2, hi - lo
+    else:
+        spot, size = Vector(at), Vector((0.1, 0.1, 0.1))
+    spot = spot + Vector(spec.get("offset") or (0, 0, 0))
+    goal = None
+    if isinstance(aim, str):
+        tgt = bpy.data.objects.get(aim)
+        if tgt is None:
+            return {"error": f"practical: aim object '{aim}' not found"}
+        a, b = _fs_bounds([tgt])
+        goal = (a + b) / 2
+    elif aim is not None:
+        goal = Vector(aim)
+    dg, p, high = bpy.context.evaluated_depsgraph_get(), spot.copy(), 0.0
+    for _ in range(12):  # how far down is the ground: a street lamp reaches the street
+        hit, where, *_rest = scene.ray_cast(dg, p, Vector((0.0, 0.0, -1.0)))
+        if not hit:
+            break
+        high = spot.z - where.z
+        p = where - Vector((0.0, 0.0, 1e-4 * max(1.0, high)))
+    reach = max(0.05, float(spec.get("reach_m") or max(reach_default, min(12.0, 1.2 * high))))
+    watts = float(spec["watts"]) if spec.get("watts") is not None else (12.0 if kind == "area" else 48.0) * reach * reach
+    name = str(spec.get("name") or f"LGT_{ob.name.removeprefix('SM_') if ob else 'Practical%02d' % number}")
+    old = bpy.data.objects.get(name)
+    if old is not None:
+        if old.type != "LIGHT":
+            return {"error": f"practical: '{name}' is the name of another object; give the lamp its own name"}
+        _fs_remove(old)
+    ld = bpy.data.lights.new(name, kind.upper())
+    ld.color, ld.energy = color, watts
+    lamp = bpy.data.objects.new(name, ld)
+    if kind == "area":
+        thin = min(range(3), key=lambda i: size[i])
+        normal = Vector([1.0 if i == thin else 0.0 for i in range(3)])
+        if goal is None:
+            normal = -normal if thin == 1 else normal  # faces the front (-Y) when nothing else is said
+        elif (goal - spot).dot(normal) < 0:
+            normal = -normal
+        wide = [size[i] for i in range(3) if i != thin]
+        ld.shape, ld.size, ld.size_y = "RECTANGLE", max(0.01, wide[0]), max(0.01, wide[1])
+        spot = spot + normal * (size[thin] / 2 + 0.01 * max(size))
+        lamp.rotation_euler = normal.to_track_quat("-Z", "Y").to_euler()
+    else:
+        ld.shadow_soft_size = max(0.005, 0.35 * min(size)) if ob is not None else 0.03 * reach
+        if goal is not None:
+            lamp.rotation_euler = (goal - spot).to_track_quat("-Z", "Y").to_euler()
+        if kind == "spot":
+            ld.spot_size, ld.spot_blend = math.radians(float(spec.get("cone_deg") or 50.0)), 0.35
+    lamp.location = spot
+    lamp["kit_practical"] = True
+    col.objects.link(lamp)
+    if ob is not None:  # a carried lantern takes its light along
+        lamp.parent = ob
+        lamp.matrix_parent_inverse = ob.matrix_world.inverted()
+    out: Dict[str, Any] = {"name": name, "type": kind, "watts": round(watts, 2), "reach_m": round(reach, 2)}
+    mat, glow = None, spec.get("glow", True)
+    strength = 6.0
+    if ob is not None and glow and ob.type in ("MESH", "CURVE", "FONT", "SURFACE", "META"):
+        mat, note = _fs_glow_material(ob, glow, color, strength)
+        if note:
+            out["glow"] = note
+        else:
+            out["glow"] = mat.name
+        if kind != "area" and hasattr(ob, "visible_shadow"):
+            ob.visible_shadow = False  # the bulb must not keep its own light inside
+    f_on, f_off = spec.get("on"), spec.get("off")
+    if f_on is not None or f_off is not None or flick != "none":
+        start = int(f_on if f_on is not None else scene.frame_start)
+        end = int(f_off) - 1 if f_off is not None else max(scene.frame_end, start + 48)
+        fade = max(0, int(spec.get("fade") or 0))
+        keys = _fs_flicker(flick, start + fade, max(start + fade, end), number + 7)
+        if f_on is not None:
+            keys.insert(0, (start if fade else start - 1, 0.0))
+        if f_off is not None:
+            keys += [(end + 1, keys[-1][1]), (end + 1 + fade, 0.0)] if fade else [(end + 1, 0.0)]
+        shine = None
+        if mat is not None:
+            shine = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs["Emission Strength"]
+        for f, level in keys:
+            ld.energy = watts * level
+            ld.keyframe_insert("energy", frame=f)
+            if shine is not None:
+                shine.default_value = strength * level
+                shine.keyframe_insert("default_value", frame=f)
+        smooth = "LINEAR" if flick == "fire" or fade else "CONSTANT"
+        for owner in (ld, mat.node_tree if mat else None):
+            if owner is not None:
+                _fs_set_interp(owner, smooth)
+        scene.frame_set(scene.frame_current)
+        out.update({"on": f_on, "off": f_off, "flicker": flick, "keys": len(keys)})
+    return out
+
+
+def kit_light_rig(
+    preset: str = "three_point",
+    target: Optional[List[str]] = None,
+    camera: Optional[str] = None,
+    strength: float = 1.0,
+    key_color: Optional[str] = None,
+    flip: bool = False,
+    turn_deg: float = 0.0,
+    contrast: float = 1.0,
+    hard: Any = "auto",
+    hdri: Optional[str] = None,
+    hdri_rotation_deg: float = 0.0,
+    world_color: Optional[str] = None,
+    world_gradient: Optional[List[str]] = None,
+    world_strength: Optional[float] = None,
+    background: Optional[str] = None,
+    backdrop: Optional[str] = None,
+    fog: float = 0.0,
+    fog_color: Optional[str] = None,
+    fog_height_m: Optional[float] = None,
+    exposure: Optional[float] = None,
+    practicals: Optional[List[Dict[str, Any]]] = None,
+    replace: bool = True,
+) -> Dict[str, Any]:
+    """Light the subject with a preset that scales to its size.
+
+    camera makes the angles relative to that shot's camera instead of the subject's front; flip mirrors left and
+    right; contrast above 1 dims the fill lights. hard turns the lamps into suns for toon, cel and halftone
+    materials, whose bands need one clean direction ("auto" checks the materials). hdri is a file or one of
+    Blender's own sky pictures (city, courtyard, forest, interior, night, studio, sunrise, sunset). backdrop is
+    the colour of a studio sweep; fog runs from 0 to 1. preset "none" changes only the world and the fog.
+    practicals are lamps that stand in the picture: [{"at": object or [x, y, z], "color": "#RRGGBB" or Kelvin,
+    "on": frame, "off": frame, "fade": frames, "flicker": "fire"|"broken"|"storm", "aim": object or point, ...}];
+    they stay when the rig changes, [] removes them all."""
+    if bpy is None:
+        return {"error": "scene_light_rig needs Blender"}
+    key = str(preset or "three_point").lower()
+    if key != "none" and key not in _FS_LIGHTS:
+        return {"error": f"unknown preset '{preset}'", "presets": {k: v["for"] for k, v in _FS_LIGHTS.items()}}
+    cfg = _FS_LIGHTS.get(key, {"lights": [], "for": "world only"})
+    for what, value in (("key_color", key_color), ("world_color", world_color), ("background", background), ("backdrop", backdrop),
+                        ("fog_color", fog_color), *(("world_gradient", c) for c in world_gradient or [])):
+        try:
+            _fs_color(value)
+        except ValueError as exc:
+            return {"error": f"{what}: {exc}"}
+    objs, missing = _fs_subjects(target)
+    if missing:
+        return {"error": f"target objects not found: {missing}"}
+    scene = bpy.context.scene
+    bpy.context.view_layer.update()
+    lo, hi = _fs_bounds(objs)
+    center = (lo + hi) / 2
+    radius = max(1e-3, (hi - lo).length / 2)
+    base_az = float(turn_deg)
+    cam = bpy.data.objects.get(camera) if camera else None
+    if camera and (cam is None or cam.type != "CAMERA"):
+        return {"error": f"camera '{camera}' not found"}
+    if cam is not None:
+        d = cam.matrix_world.translation - center
+        base_az += math.degrees(math.atan2(d.x, -d.y))
+    hdri_file = None
+    if hdri:
+        hdri_file = _fs_hdri_path(hdri)
+        if hdri_file is None:
+            return {"error": f"HDRI '{hdri}' is not a file and not one of {list(_FS_HDRI)}"}
+
+    npr = sorted({s.material.name for o in objs for s in getattr(o, "material_slots", [])
+                  if s.material and str(s.material.get("kit_look", "")) and any(k in str(s.material.get("kit_look")) for k in _FS_NPR)})
+    as_sun = bool(npr) if isinstance(hard, str) or hard is None else bool(hard)
+    col = _get_or_create_collection("COL_Lights")
+    removed = []
+    if replace:
+        for ob in [o for o in bpy.data.objects if o.get("kit_light_rig") or o.name in ("KIT_Key", "KIT_Rim")]:
+            if key == "none" and ob.type == "LIGHT":
+                continue
+            removed.append(ob.name)
+            _fs_remove(ob)
+    made, heading, elevation = [], 0.0, 45.0
+    fills = ("Fill", "Front", "StripR", "Sky")
+    for role, kind, az, el, dist, size, power, tint in cfg["lights"]:
+        if as_sun and kind != "SUN" and role in fills:
+            continue  # a second lamp breaks the clean two-tone band
+        az = (-az if flip else az) + base_az
+        a, e = math.radians(az), math.radians(el)
+        dirv = Vector((math.sin(a) * math.cos(e), -math.cos(a) * math.cos(e), math.sin(e)))
+        d = dist * radius
+        spot = center + dirv * d
+        goal = center
+        if kind != "SUN" and spot.z < lo.z + 0.05 * radius:  # from below means from the floor, not from under it
+            spot = Vector((center.x + math.sin(a) * d * 0.7, center.y - math.cos(a) * d * 0.7, lo.z + 0.08 * radius))
+            goal = center + Vector((0, 0, (hi.z - lo.z) * 0.3))
+            dirv = (spot - goal).normalized()
+            d = (spot - goal).length
+        real = "SUN" if as_sun else kind
+        ld = bpy.data.lights.new(f"LGT_{role}", real)
+        main = role in ("Key", "Sun", "Moon", "Under", "Fire", "Top", "Magenta")
+        ld.color = _fs_color(key_color) if (key_color and main) else (_fs_kelvin(tint) if isinstance(tint, (int, float)) else _fs_color(tint))
+        k = float(strength) * (1.0 if role not in fills else 1.0 / max(0.1, float(contrast)))
+        if real == "SUN":
+            ld.energy = (power if kind == "SUN" else min(4.0, power * 0.22)) * k
+            ld.angle = math.radians(size if kind == "SUN" else 0.5)
+        else:
+            ld.energy = power * d * d * k * (4.0 if real == "POINT" else 1.0)
+            if real == "AREA":
+                ld.shape = "DISK"
+                ld.size = size * radius
+            else:
+                ld.shadow_soft_size = size * radius
+        ob = bpy.data.objects.new(f"LGT_{role}", ld)
+        ob.location = spot
+        ob.rotation_euler = (goal - spot).to_track_quat("-Z", "Y").to_euler()
+        ob["kit_light_rig"] = True
+        col.objects.link(ob)
+        if cfg.get("flicker") == role:
+            rnd = random.Random(7)
+            f0, f1 = scene.frame_start, max(scene.frame_start + 24, scene.frame_end)
+            e0 = ld.energy
+            f = f0
+            while f <= f1:
+                ld.energy = e0 * rnd.uniform(0.72, 1.15)
+                ld.keyframe_insert("energy", frame=f)
+                f += rnd.randint(2, 4)
+            ld.energy = e0
+        if kind == "SUN":
+            heading, elevation = az, el
+        made.append({"name": ob.name, "type": real, "azimuth_deg": round(az, 1), "elevation_deg": el,
+                     "distance_m": round(d, 3), "energy": round(ld.energy, 3)})
+
+    spec = dict(cfg.get("world") or {"color": "#0D0F12", "strength": 0.5})
+    if world_gradient:
+        spec = {"gradient": list(world_gradient)[:2], "strength": spec.get("strength", 0.8)}
+    if world_color:
+        spec = {"color": world_color, "strength": spec.get("strength", 0.8)}
+    sun = None
+    if cfg.get("sky") and not (world_color or world_gradient or hdri_file):
+        # Sky Texture: rotation 0 puts the sun at +Y and turns clockwise seen from above
+        sun = {"elevation": elevation, "heading": 180.0 - heading, "strength": cfg["sky"]["strength"]}
+    if key == "none" and scene.world is not None and not (hdri_file or world_color or world_gradient or background):
+        world = {"kept": scene.world.name}
+    else:
+        world = _fs_world(scene, spec, hdri_file, sun, world_strength, float(hdri_rotation_deg),
+                          background or (cfg.get("background") if not (hdri_file or world_color or world_gradient) else None))
+    bpy.context.view_layer.update()
+    blocked = {}
+    for row in made:
+        what = _fs_blocker(scene, objs, bpy.data.objects[row["name"]]) if objs else None
+        if what:
+            blocked[row["name"]] = what
+    out: Dict[str, Any] = {"preset": key, "for": cfg["for"], "lights": made, "world": world, "removed": removed,
+                           "subject": [o.name for o in objs][:12], "subject_radius_m": round(radius, 3),
+                           "hard_light": as_sun}
+    if blocked:
+        main = made[0]["name"]
+        note = "; ".join(f"{n} is behind {w}" for n, w in blocked.items())
+        if main in blocked:
+            free = next((t for t in (30, -30, 60, -60, 90, -90, 120, -120, 150, -150, 180) if _fs_blocker(scene, objs, bpy.data.objects[main], t) is None), None)
+            note += (f": the main light does not reach the subject, turn_deg={round(float(turn_deg) + free) % 360} frees it" if free is not None else
+                     ": the main light does not reach the subject from any side (a closed room): use practicals inside the room, or open a wall no camera sees")
+        out["blocked"] = blocked
+        out["warning"] = note
+    if as_sun and npr:
+        out["hard_because"] = f"toon-type materials: {npr[:4]}"
+    if backdrop:
+        out["backdrop"] = _fs_backdrop(center, radius, lo.z, base_az, backdrop, col)
+    if fog:
+        view = (cam.matrix_world.translation - center).length if cam else 5.0 * radius
+        out["fog"] = _fs_fog(scene, fog, fog_color, fog_height_m, max(view, 2.0 * radius), col)
+    cy = getattr(scene, "cycles", None)
+    if cy is not None and key != "none":                        # painted colours stay clean: no yellow light from a yellow star on the grey beside it
+        if key == "painted":
+            if "kit_bounces" not in scene:
+                scene["kit_bounces"] = int(cy.diffuse_bounces)
+            cy.diffuse_bounces = 0
+        elif "kit_bounces" in scene:
+            cy.diffuse_bounces = int(scene["kit_bounces"])
+            del scene["kit_bounces"]
+    if exposure is not None:
+        scene.view_settings.exposure = float(exposure)
+    out["exposure"] = round(scene.view_settings.exposure, 3)
+    if practicals is not None and not practicals:
+        out["practicals_removed"] = [o.name for o in list(bpy.data.objects) if o.get("kit_practical")]
+        for n in out["practicals_removed"]:
+            _fs_lamp_away(bpy.data.objects[n])
+    if practicals:
+        rows = [_fs_practical(dict(p), scene, col, min(12.0, max(0.1, 2.5 * radius)), i + 1) for i, p in enumerate(practicals)]
+        out["practicals"] = rows
+        bad = [r["error"] for r in rows if "error" in r]
+        if bad:
+            out["error"] = "; ".join(bad)
+    kept = [o.name for o in scene.objects if o.type == "LIGHT" and o.get("kit_practical")]
+    if kept:
+        out["practical_lamps"] = kept
+    others = [o.name for o in scene.objects if o.type == "LIGHT" and not o.get("kit_light_rig") and not o.get("kit_practical")]
+    if others:
+        out["other_lights"] = others
+    out["next"] = "look(views=['camera'], shading='rendered') and read its brightness: a mean of 0.2-0.6 suits most shots"
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- camera shots
+# shot size -> share of the subject's height in the picture, measured from its top; None = whole subject
+_FS_SIZES = {"extreme_wide": 7.0, "wide": 2.6, "full": 1.18, "medium_wide": 0.78, "medium": 0.55, "medium_close": 0.36,
+             "close": 0.24, "extreme_close": 0.10}
+_FS_ANGLES = {"eye": 4.0, "low": -18.0, "worm": -40.0, "high": 28.0, "top": 89.0}
+_FS_SIDES = {"front": 0.0, "three_quarter": 38.0, "side": 90.0, "right": 90.0, "back_three_quarter": 142.0, "back": 180.0,
+             "left": -90.0, "three_quarter_left": -38.0}
+_FS_MOVES = ("static", "pan", "whip_pan", "tilt", "push_in", "pull_out", "track", "truck", "boom", "zoom", "dolly_zoom",
+             "arc", "orbit", "roll", "birdseye", "follow", "path", "handheld")
+_FS_EASE = {"in_out": ("BEZIER", "EASE_IN_OUT"), "in": ("SINE", "EASE_IN"), "out": ("SINE", "EASE_OUT"), "linear": ("LINEAR", "AUTO"),
+            "strong": ("CUBIC", "EASE_IN_OUT"), "smooth": ("BEZIER", "EASE_IN_OUT")}
+_FS_PLACES = {"center": 0.0, "left": 1.0, "right": -1.0}
+
+
+def _fs_empty(name: str, loc, col):
+    old = bpy.data.objects.get(name)
+    if old:
+        bpy.data.objects.remove(old, do_unlink=True)
+    e = bpy.data.objects.new(name, None)
+    e.empty_display_type = "PLAIN_AXES"
+    e.empty_display_size = 0.2
+    e.location = Vector(loc)
+    e.hide_render = True
+    col.objects.link(e)
+    return e
+
+
+def _fs_vfov(cam_data, scene) -> Tuple[float, float]:
+    """Horizontal and vertical field of view in radians for the scene's picture shape."""
+    rx = scene.render.resolution_x * scene.render.pixel_aspect_x
+    ry = scene.render.resolution_y * scene.render.pixel_aspect_y
+    sensor = cam_data.sensor_width
+    if cam_data.sensor_fit == "VERTICAL":
+        v = 2 * math.atan(cam_data.sensor_height / (2 * cam_data.lens))
+        return 2 * math.atan(math.tan(v / 2) * rx / ry), v
+    if cam_data.sensor_fit == "AUTO" and ry > rx:
+        v = 2 * math.atan(sensor / (2 * cam_data.lens))
+        return 2 * math.atan(math.tan(v / 2) * rx / ry), v
+    h = 2 * math.atan(sensor / (2 * cam_data.lens))
+    return h, 2 * math.atan(math.tan(h / 2) * ry / rx)
+
+
+def _fs_frame(objs, size: str, az: float, el: float, cam_data, scene, fill: Optional[float]):
+    """Where a camera must stand and look so that this much of the subject fills the picture."""
+    lo, hi = _fs_bounds(objs)
+    dims = hi - lo
+    mid = (lo + hi) / 2
+    share = float(fill) if fill else _FS_SIZES[size]
+    tall = dims.z > 1.4 * max(dims.x, dims.y)  # a standing figure: small sizes frame it from the top (head) down
+    hf, vf = _fs_vfov(cam_data, scene)
+    aim = mid.copy()
+    dirv = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
+    right = Vector((math.cos(az), math.sin(az), 0.0))
+    up = right.cross(-dirv).normalized()
+    corners = [Vector((x, y, z)) for x in (lo.x, hi.x) for y in (lo.y, hi.y) for z in (lo.z, hi.z)]
+    span_v = max(c.dot(up) for c in corners) - min(c.dot(up) for c in corners)
+    span_h = max(c.dot(right) for c in corners) - min(c.dot(right) for c in corners)
+    depth = (max(c.dot(dirv) for c in corners) - min(c.dot(dirv) for c in corners)) / 2
+    if share >= 1.0:
+        dist = max(span_v * share / (2 * math.tan(vf / 2)), span_h * share / (2 * math.tan(hf / 2))) + depth
+    else:
+        if tall:
+            vis = share * dims.z
+            aim.z = hi.z - vis * 0.46  # a little headroom
+            dist = vis / (2 * math.tan(vf / 2))
+        else:
+            dist = share * max(span_v / (2 * math.tan(vf / 2)), span_h / (2 * math.tan(hf / 2)))
+        dist = max(dist, depth * 1.05 + 0.02 * max(dims))
+    return aim, dirv, max(dist, 1e-3), dims
+
+
+
+
+def kit_camera_shot(
+    action: str = "add",
+    name: str = "CAM_Shot01",
+    subject: Any = None,
+    move: str = "static",
+    size: str = "full",
+    angle: Any = "eye",
+    side: Any = "three_quarter",
+    lens: float = 50.0,
+    frames: Optional[List[int]] = None,
+    amount: Optional[float] = None,
+    ease: Optional[str] = None,
+    hold: int = 0,
+    fill: Optional[float] = None,
+    location: Optional[List[float]] = None,
+    look_at: Optional[List[float]] = None,
+    location_end: Optional[List[float]] = None,
+    look_at_end: Optional[List[float]] = None,
+    lens_end: Optional[float] = None,
+    points: Optional[List[List[float]]] = None,
+    subject_end: Any = None,
+    fstop: Optional[float] = None,
+    focus: Optional[str] = None,
+    shake: float = 0.0,
+    roll_deg: float = 0.0,
+    offset: Optional[List[float]] = None,
+    place: str = "center",
+    seed: int = 7,
+) -> Dict[str, Any]:
+    """Make, list, audit or remove shot cameras.
+
+    add frames the subject from its real size: size (extreme_wide .. extreme_close), angle (eye, low, worm, high,
+    top or degrees) and side (front, three_quarter, side, back ... or degrees). location and look_at override it.
+    move: static, pan, whip_pan, tilt, push_in, pull_out, track, truck, boom, zoom, dolly_zoom, arc, orbit, roll,
+    birdseye, follow (keeps its offset from a moving subject), path (points). amount is degrees for turning moves
+    and a share of the camera distance for travelling ones. shake (0-1) adds handheld movement to any move.
+    fill shows this much of the subject's height instead of a size (0.5 = upper half, 1.2 = all of it with a margin).
+    place = left | right puts the subject on a third line. offset is the camera's place from the subject for follow.
+    Every shot gets a timeline marker, so the render cuts between cameras by itself."""
+    if bpy is None:
+        return {"error": "camera_shot needs Blender"}
+    action = str(action or "add").lower()
+    scene = bpy.context.scene
+    if action == "list":
+        return {"shots": _fs_shots(scene), "fps": scene.render.fps, "frame_range": [scene.frame_start, scene.frame_end]}
+    if action == "audit":
+        known = [s["camera"] for s in _fs_shots(scene)]
+        if name in known:
+            return _fs_audit_shots(scene, [name])
+        if name not in ("", "all", "CAM_Shot01"):
+            return {"error": f"no shot '{name}'", "shots": known, "pass": False}
+        return _fs_audit_shots(scene, None)
+    if action == "remove":
+        gone = []
+        base = name[4:] if name.startswith("CAM_") else name
+        for ob in [o for o in bpy.data.objects if o.name == name or o.name.startswith(f"CAMRIG_{base}_")]:
+            gone.append(ob.name)
+            _fs_remove(ob) if ob.data else bpy.data.objects.remove(ob, do_unlink=True)
+        for m in [m for m in scene.timeline_markers if m.name == name]:
+            scene.timeline_markers.remove(m)
+        return {"removed": gone}
+    if action != "add":
+        return {"error": "action must be add, list, audit or remove"}
+
+    move = str(move or "static").lower()
+    if move == "handheld":  # handheld is a quality, not a path
+        move, shake = "static", shake or 0.5
+    if move not in _FS_MOVES:
+        return {"error": f"unknown move '{move}'", "moves": list(_FS_MOVES)}
+    size = str(size or "full").lower()
+    if size not in _FS_SIZES and not fill:
+        return {"error": f"unknown size '{size}'", "sizes": list(_FS_SIZES)}
+    if ease is not None and str(ease).lower() not in _FS_EASE:
+        return {"error": f"unknown ease '{ease}'", "eases": list(_FS_EASE)}
+    if str(place).lower() not in _FS_PLACES:
+        return {"error": f"place must be one of {list(_FS_PLACES)}: where the subject stands in the picture"}
+    el = _FS_ANGLES.get(str(angle).lower()) if isinstance(angle, str) else float(angle)
+    az = _FS_SIDES.get(str(side).lower()) if isinstance(side, str) else float(side)
+    if el is None or az is None:
+        return {"error": f"angle must be {list(_FS_ANGLES)} or degrees, side {list(_FS_SIDES)} or degrees"}
+    objs, missing = _fs_subjects([subject] if isinstance(subject, str) else subject)
+    if missing:
+        return {"error": f"subject not found: {missing}"}
+    f0, f1 = (int(frames[0]), int(frames[1])) if frames else (scene.frame_start, scene.frame_end)
+    if f1 < f0 or (f1 == f0 and move != "static"):
+        return {"error": "frames needs [start, end] with end after start"}
+    name = name if name.startswith("CAM_") else f"CAM_{name}"
+    base = name[4:]
+    col = _get_or_create_collection("COL_Cameras")
+    kit_camera_shot(action="remove", name=name)
+    data = bpy.data.cameras.new(name)
+    data.lens = float(lens)
+    if str(place).lower() != "center":  # on a third line, without changing the perspective
+        data.shift_x = _FS_PLACES[str(place).lower()] / 6.0 * scene.render.resolution_x / max(scene.render.resolution_x, scene.render.resolution_y)
+    keep = scene.frame_current
+    scene.frame_set(f0)
+    if move == "birdseye":
+        el = 89.9
+    aim, dirv, dist, dims = _fs_frame(objs, size, math.radians(az), math.radians(el), data, scene, fill)
+    if look_at is not None:
+        aim = Vector(look_at)
+    pos = Vector(location) if location is not None else aim + dirv * dist
+    if location is not None:
+        dist = max(1e-3, (pos - aim).length)
+        dirv = (pos - aim) / dist
+    ground = _fs_bounds(objs)[0].z
+    lifted = False
+    if location is None and pos.z < ground + 0.02 * max(dims):  # a low angle must not go under the floor
+        pos.z = ground + 0.02 * max(dims)
+        lifted = True
+    cam = bpy.data.objects.new(name, data)
+    col.objects.link(cam)
+    cam.location = pos
+    cam["kit_shot"] = json.dumps({"move": move, "size": size, "subject": [o.name for o in objs][:20], "frames": [f0, f1],
+                                  "roll": bool(roll_deg) or move == "roll",
+                                  "aspect": round(scene.render.resolution_x / max(1, scene.render.resolution_y), 3)})
+    target = None
+    interp, easing = _FS_EASE.get(str(ease or ("linear" if move in ("track", "truck", "orbit", "dolly_zoom", "roll", "follow", "path")
+                                               else "in_out")).lower(), _FS_EASE["in_out"])
+    h0 = min(f1, f0 + max(0, int(hold)))
+    right = Vector((math.cos(math.atan2(dirv.x, -dirv.y)), math.sin(math.atan2(dirv.x, -dirv.y)), 0.0))
+
+    def track_to(empty):
+        c = cam.constraints.new("TRACK_TO")
+        c.target, c.track_axis, c.up_axis = empty, "TRACK_NEGATIVE_Z", "UP_Y"
+
+    def key_loc(ob, loc, frame):
+        ob.location = loc
+        ob.keyframe_insert("location", frame=frame)
+
+    straight_down = abs(dirv.z) > 0.99
+    if move in ("roll",) or straight_down or roll_deg:
+        q = Quaternion((0, 0, 1), math.radians(az)) if straight_down else (aim - pos).to_track_quat("-Z", "Y")
+        cam.rotation_mode = "QUATERNION"
+        if move == "roll":
+            total = 30.0 if amount is None else float(amount)
+            steps = max(2, int(abs(total) // 30) + 2)
+            for i in range(steps + 1):
+                t = i / steps
+                cam.rotation_quaternion = q @ Quaternion((0, 0, 1), math.radians(roll_deg + total * t))
+                cam.keyframe_insert("rotation_quaternion", frame=h0 + (f1 - h0) * t)
+        else:
+            cam.rotation_quaternion = q @ Quaternion((0, 0, 1), math.radians(roll_deg))
+    else:
+        target = _fs_empty(f"CAMRIG_{base}_Target", aim, col)
+        track_to(target)
+
+    end_pos = Vector(location_end) if location_end is not None else None
+    extra: Dict[str, Any] = {}
+    if move in ("push_in", "pull_out", "track", "truck", "boom", "birdseye") or (move == "static" and end_pos is not None):
+        if end_pos is None:
+            share = amount
+            if move == "push_in":      # the framed size is where the push ends
+                end_pos = pos.copy()
+                pos = aim + (pos - aim) * (1.0 + (0.45 if share is None else float(share)))
+            elif move == "pull_out":
+                end_pos = aim + (pos - aim) * (1.0 + (0.7 if share is None else float(share)))
+            elif move in ("track", "truck"):
+                step = right * dist * (0.6 if share is None else float(share)) / 2
+                end_pos, pos = pos + step, pos - step
+            elif move == "boom":
+                step = Vector((0, 0, dist * (0.6 if share is None else float(share))))
+                end_pos = pos + step
+            else:
+                end_pos = aim + (pos - aim) * (1.0 - (0.0 if share is None else float(share)))
+        if (end_pos - pos).length > 1e-6:
+            key_loc(cam, pos, h0)
+            key_loc(cam, end_pos, f1)
+            _fs_set_interp(cam, interp, easing, ("location",))
+            if move in ("track", "truck") and target is not None and look_at_end is None and move == "truck":
+                shift = end_pos - pos  # a truck keeps looking the same way
+                key_loc(target, aim - shift / 2, h0)
+                key_loc(target, aim + shift / 2, f1)
+                _fs_set_interp(target, interp, easing)
+        cam.location = pos
+    elif move in ("pan", "whip_pan", "tilt"):
+        if look_at_end is not None:
+            aim2 = Vector(look_at_end)
+        elif subject_end:
+            objs2, miss2 = _fs_subjects([subject_end] if isinstance(subject_end, str) else subject_end)
+            if miss2:
+                return {"error": f"subject_end not found: {miss2}"}
+            l2, h2 = _fs_bounds(objs2)
+            aim2 = (l2 + h2) / 2
+        else:
+            deg = math.radians((25.0 if move != "whip_pan" else 70.0) if amount is None else float(amount))
+            v = aim - pos
+            if move == "tilt":  # from low to high across the subject
+                v0 = Quaternion(right, -deg / 2) @ v
+                aim, aim2 = pos + v0, pos + Quaternion(right, deg / 2) @ v
+            else:
+                aim, aim2 = pos + Quaternion((0, 0, 1), deg / 2) @ v, pos + Quaternion((0, 0, 1), -deg / 2) @ v
+        key_loc(target, aim, h0)
+        key_loc(target, aim2, f1)
+        _fs_set_interp(target, interp, easing)
+        if move == "whip_pan":
+            scene.render.use_motion_blur = True
+            extra["motion_blur"] = "switched on: a whip pan needs it"
+    elif move == "zoom":
+        # like a push in, the framed size is where the zoom ends, unless lens_end says otherwise
+        first, last = (float(lens), float(lens_end)) if lens_end else (float(lens) / (1.6 if amount is None else 1.0 + float(amount)), float(lens))
+        data.lens = first
+        data.keyframe_insert("lens", frame=h0)
+        data.lens = last
+        data.keyframe_insert("lens", frame=f1)
+        _fs_set_interp(data, interp, easing)
+        extra["lens_start"], extra["lens_end"] = round(first, 2), round(last, 2)
+    elif move == "dolly_zoom":
+        # subject size is lens / distance: key both together often enough that it never drifts
+        d0 = dist
+        d1 = dist * (1.0 + (0.9 if amount is None else float(amount)))
+        n = max(2, min(24, (f1 - h0) // 4))
+        for i in range(n + 1):
+            t = i / n
+            d = d0 + (d1 - d0) * t
+            key_loc(cam, aim + dirv * d, h0 + (f1 - h0) * t)
+            data.lens = float(lens) * d / d0
+            data.keyframe_insert("lens", frame=h0 + (f1 - h0) * t)
+        _fs_set_interp(cam, "LINEAR")
+        _fs_set_interp(data, "LINEAR")
+        extra["lens_end"] = round(float(lens) * d1 / d0, 2)
+    elif move in ("arc", "orbit"):
+        deg = (360.0 if move == "orbit" else 50.0) if amount is None else float(amount)
+        pivot = _fs_empty(f"CAMRIG_{base}_Pivot", aim, col)
+        cam.parent = pivot
+        cam.location = pos - aim
+        a0, a1 = (0.0, deg) if move == "orbit" else (-deg / 2, deg / 2)
+        # an orbit ends one step before the start, so the loop has no doubled frame
+        last = a1 - (a1 - a0) / (f1 - h0 + 1) if move == "orbit" and abs(deg) >= 359.9 else a1
+        pivot.rotation_euler = (0, 0, math.radians(a0))
+        pivot.keyframe_insert("rotation_euler", index=2, frame=h0)
+        pivot.rotation_euler = (0, 0, math.radians(last))
+        pivot.keyframe_insert("rotation_euler", index=2, frame=f1)
+        _fs_set_interp(pivot, interp, easing)
+        extra["degrees"] = deg
+    elif move == "path":
+        if not points or len(points) < 2:
+            return {"error": "move 'path' needs points: two or more [x, y, z] camera positions"}
+        P = [Vector(p) for p in points]
+        seg = [0.0]
+        for a, b in zip(P[:-1], P[1:]):
+            seg.append(seg[-1] + (b - a).length)
+        for p, s in zip(P, seg):
+            key_loc(cam, p, h0 + (f1 - h0) * s / max(seg[-1], 1e-9))
+        _fs_set_interp(cam, "BEZIER")
+        cam.location = P[0]
+        extra["path_m"] = round(seg[-1], 3)
+    elif move == "follow":
+        lag = 0.18 if amount is None else max(0.02, min(1.0, float(amount)))
+        off = Vector(offset) if offset is not None else pos - aim
+        rel = aim - sum(_fs_bounds(objs), Vector()) / 2
+        step = 2
+        smooth = None
+        travel = 0.0
+        first = None
+        f = f0
+        while f <= f1:
+            scene.frame_set(f)
+            l2, h2 = _fs_bounds(objs)
+            c = (l2 + h2) / 2 + rel
+            smooth = c.copy() if smooth is None else smooth.lerp(c, min(1.0, 1 - (1 - lag) ** step))
+            first = first or c.copy()
+            travel = max(travel, (c - first).length)
+            # the camera trails sideways only, so the subject never grows or shrinks, and never by more than a
+            # share of the picture
+            late = c - smooth
+            late -= off.normalized() * late.dot(off.normalized())
+            if late.length > 0.12 * off.length:
+                late *= 0.12 * off.length / late.length
+            key_loc(cam, c - late + off, f)
+            if target is not None:
+                key_loc(target, c - late, f)
+            f += step
+        _fs_set_interp(cam, "BEZIER")
+        if target is not None:
+            _fs_set_interp(target, "BEZIER")
+        extra["subject_travel_m"] = round(travel, 3)
+        if travel < 1e-3:
+            extra["warning"] = "the subject does not move in these frames: animate it first, then make the follow shot"
+    if look_at_end is not None and target is not None and move not in ("pan", "whip_pan", "tilt"):
+        key_loc(target, aim, h0)
+        key_loc(target, Vector(look_at_end), f1)
+        _fs_set_interp(target, interp, easing)
+    if shake:
+        rnd = random.Random(int(seed))
+        amp = 0.012 * dist * float(shake)
+        for ob, k in ((cam, 1.0), (target, 0.8)):
+            if ob is None:
+                continue
+            val = Vector((0, 0, 0))
+            f = f0
+            while f <= f1:
+                val = val * 0.55 + Vector((rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1))) * amp * k * 0.45
+                ob.delta_location = val
+                ob.keyframe_insert("delta_location", frame=f)
+                f += 3
+            _fs_set_interp(ob, "BEZIER", paths=("delta_location",))
+            ob.delta_location = (0, 0, 0)
+    for owner in (cam, data, target, cam.parent):
+        if owner is not None:
+            _fs_action_name(owner, f"AN_{owner.name}")
+
+    if fstop or focus:
+        data.dof.use_dof = True
+        data.dof.aperture_fstop = float(fstop or 2.8)
+        fo = bpy.data.objects.get(focus) if focus else target
+        if focus and fo is None:
+            return {"error": f"focus object '{focus}' not found"}
+        if fo is not None:
+            data.dof.focus_object = fo
+        else:
+            data.dof.focus_distance = dist
+    far = max((hi - pos).length for hi in _fs_bounds([o for o in scene.objects if o.type in _FS_SOLID and not o.name.startswith("FOG_")] or objs))
+    near = min((pos - aim).length, ((end_pos or pos) - aim).length) - max(dims) / 2
+    data.clip_start = max(1e-4, min(0.1, 0.05 * dist, near * 0.5 if near > 0 else 0.02 * dist))
+    data.clip_end = max(100.0, 6.0 * far, 12.0 * dist)
+    for m in [m for m in scene.timeline_markers if m.name == name or m.frame == f0 and m.camera is not None]:
+        scene.timeline_markers.remove(m)
+    mk = scene.timeline_markers.new(name, frame=f0)
+    mk.camera = cam
+    scene.camera = cam
+    shots = _fs_shots(scene)
+    scene.frame_start = min([s["frames"][0] for s in shots] or [f0])
+    scene.frame_end = max([s["frames"][1] for s in shots] or [f1])
+    scene.frame_set(keep if f0 <= keep <= f1 else f0)
+    audit = _fs_audit_shots(scene, [name])
+    out = {"camera": name, "move": move, "size": size, "frames": [f0, f1], "seconds": round((f1 - f0 + 1) / scene.render.fps, 2),
+           "lens_mm": lens, "distance_m": round(dist, 3), "position": [round(v, 3) for v in pos], "looks_at": [round(v, 3) for v in aim],
+           "target": target.name if target else None, "scene_frames": [scene.frame_start, scene.frame_end], **extra,
+           "audit": {"pass": audit["pass"], "failed": audit["shots"][0]["failed"] if audit["shots"] else []}}
+    if lifted:
+        out["note"] = "raised to stay above the ground"
+    if data.dof.use_dof:
+        out["dof"] = {"fstop": round(data.dof.aperture_fstop, 2), "focus": data.dof.focus_object.name if data.dof.focus_object else round(dist, 3)}
+    out["next"] = f"look(views=['{name}']) to see the shot through this camera"
+    return out
+
+
+def _fs_shots(scene) -> List[Dict[str, Any]]:
+    rows = []
+    marks = {m.camera.name: m.frame for m in scene.timeline_markers if m.camera is not None}
+    for ob in scene.objects:
+        if ob.type != "CAMERA" or ob.name.startswith(("CAM_Ref_", "_KIT_")):
+            continue
+        info = {}
+        try:
+            info = json.loads(ob.get("kit_shot", "{}"))
+        except ValueError:
+            pass
+        fr = info.get("frames") or ([marks[ob.name], scene.frame_end] if ob.name in marks else None)
+        if fr is None:
+            continue
+        rows.append({"camera": ob.name, "frames": fr, "move": info.get("move"), "size": info.get("size"),
+                     "subject": info.get("subject"), "lens_mm": round(ob.data.lens, 2), "marker": marks.get(ob.name)})
+    return sorted(rows, key=lambda r: r["frames"][0])
+
+
+def _fs_audit_shots(scene, names: Optional[List[str]]) -> Dict[str, Any]:
+    """Measure every shot at its start, middle and end: subject in frame, big enough, not hidden, horizon, clip planes."""
+    from bpy_extras.object_utils import world_to_camera_view
+    keep = scene.frame_current
+    out, spans = [], []
+    shots = [s for s in _fs_shots(scene) if names is None or s["camera"] in names]
+    for s in shots:
+        cam = bpy.data.objects[s["camera"]]
+        subj, _ = _fs_expand(s["subject"] or [])
+        subj = [o for o in subj if not o.name.startswith(_FS_NOT_SUBJECT)] or _fs_subjects(None)[0]
+        info = {}
+        try:
+            info = json.loads(cam.get("kit_shot", "{}"))
+        except ValueError:
+            pass
+        close = info.get("size") in ("medium_wide", "medium", "medium_close", "close", "extreme_close")
+        f0, f1 = s["frames"]
+        rows, last, path = [], None, 0.0
+        samples = sorted({f0, (f0 + f1) // 2, f1} | {f0 + (f1 - f0) * i // 8 for i in range(9)})
+        for f in samples:
+            scene.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            mw = cam.evaluated_get(dg).matrix_world.copy()
+            pos = mw.translation.copy()
+            if last is not None:
+                path += (pos - last).length
+            last = pos
+            if f not in (f0, (f0 + f1) // 2, f1):
+                continue
+            lo, hi = _fs_bounds(subj)
+            corners = [Vector((x, y, z)) for x in (lo.x, hi.x) for y in (lo.y, hi.y) for z in (lo.z, hi.z)]
+            pts = [world_to_camera_view(scene, cam, c) for c in corners]
+            xs, ys, zs = [p.x for p in pts], [p.y for p in pts], [p.z for p in pts]
+            vis_w = max(0.0, min(1.0, max(xs)) - max(0.0, min(xs)))
+            vis_h = max(0.0, min(1.0, max(ys)) - max(0.0, min(ys)))
+            inside = min(zs) > 0 and min(xs) >= -0.001 and max(xs) <= 1.001 and min(ys) >= -0.001 and max(ys) <= 1.001
+            # is something standing in front of the subject?
+            blocked, tests = 0, 0
+            names_s = {o.name for o in subj}
+            mid = (lo + hi) / 2
+            for k in (0.0, 0.3, -0.3):
+                goal = mid + Vector((0, 0, k * (hi.z - lo.z)))
+                v = goal - pos
+                hit = scene.ray_cast(dg, pos + v.normalized() * cam.data.clip_start, v.normalized(), distance=v.length)
+                tests += 1
+                if hit[0] and hit[4] is not None and hit[4].name not in names_s and not hit[4].name.startswith("FOG_") and (Vector(hit[1]) - pos).length < v.length - (hi - lo).length / 2:
+                    blocked += 1
+            right = mw.to_quaternion() @ Vector((1, 0, 0))
+            rows.append({"frame": f, "in_frame": inside, "width": round(vis_w, 3), "height": round(vis_h, 3),
+                         "min_dist": round(min((c - pos).length for c in corners), 3), "max_dist": round(max((c - pos).length for c in corners), 3),
+                         "roll_deg": round(math.degrees(math.asin(max(-1.0, min(1.0, right.z)))), 2), "blocked": blocked == tests,
+                         "in_front": max(zs) > 0})
+        straight = info.get("move") == "birdseye"
+        checks = {
+            "subject_in_frame": all(r["in_front"] and (r["width"] > 0.03 and r["height"] > 0.03 if (close or info.get("move") in ("pan", "whip_pan", "tilt", "track", "truck")) else r["in_frame"]) for r in rows),
+            "subject_big_enough": all(max(r["width"], r["height"]) >= 0.04 for r in rows),
+            "subject_not_hidden": not all(r["blocked"] for r in rows),
+            "horizon_level": bool(info.get("roll")) or straight or all(abs(r["roll_deg"]) <= 1.0 for r in rows),
+            "clip_planes": all(cam.data.clip_start < max(r["min_dist"], 1e-3) or close for r in rows) and all(cam.data.clip_end > r["max_dist"] for r in rows),
+            "picture_shape_unchanged": abs(info.get("aspect", 0) - scene.render.resolution_x / max(1, scene.render.resolution_y)) < 0.02 or not info.get("aspect"),
+            "camera_moves_as_planned": info.get("move") not in ("push_in", "pull_out", "track", "truck", "boom", "arc", "orbit", "path", "dolly_zoom") or path > 1e-4,
+        }
+        sec = max(1, f1 - f0) / scene.render.fps
+        spans.append((f0, f1, s["camera"]))
+        out.append({"camera": s["camera"], "frames": s["frames"], "seconds": round((f1 - f0 + 1) / scene.render.fps, 2), "path_m": round(path, 3),
+                    "speed_mps": round(path / sec, 3), "samples": rows, "failed": [k for k, v in checks.items() if not v], "pass": all(checks.values())})
+    scene.frame_set(keep)
+    gaps = []
+    spans.sort()
+    if names is None:
+        for (a0, a1, an), (b0, b1, bn) in zip(spans[:-1], spans[1:]):
+            if b0 > a1 + 1:
+                gaps.append(f"frames {a1 + 1}-{b0 - 1} between {an} and {bn} have no shot")
+            elif b0 <= a1:
+                gaps.append(f"{an} and {bn} overlap: {bn} takes over at frame {b0}")
+    return {"shots": out, "timeline": gaps, "fps": scene.render.fps, "pass": bool(out) and all(s["pass"] for s in out),
+            "note": None if out else "no shot cameras: make one with camera_shot(action='add')"}
+
+
+def _fs_scene_audit(target_objects=None) -> Dict[str, Any]:
+    """Is this scene ready to render? Camera and shots, light, missing files, unbaked physics, things that show in
+    the window but not in the picture."""
+    sc = bpy.context.scene
+    fail: List[str] = []
+    warn: List[str] = []
+    shots = _fs_audit_shots(sc, None)
+    if not shots["shots"] and sc.camera is None:
+        fail.append("no camera: make one with camera_shot")
+    for s in shots["shots"]:
+        if not s["pass"]:
+            fail.append(f"{s['camera']}: {', '.join(s['failed'])}")
+    warn += shots.get("timeline", [])
+    lamps = [o for o in sc.objects if o.type == "LIGHT" and not o.hide_render and o.data.energy > 0]
+    glow = 0.0
+    if sc.world is not None:
+        nt = sc.world.node_tree
+        if nt is not None:
+            for n in nt.nodes:
+                if n.type == "BACKGROUND" and n.outputs[0].is_linked:
+                    col = n.inputs["Color"]
+                    glow = max(glow, n.inputs["Strength"].default_value * (1.0 if col.is_linked else max(list(col.default_value)[:3])))
+        else:
+            glow = max(list(sc.world.color))
+    shines = False
+    for m in {s.material for o in sc.objects if not o.hide_render for s in getattr(o, "material_slots", []) if s.material}:
+        for n in (m.node_tree.nodes if m.node_tree else []):
+            k = n.inputs.get("Emission Strength") if n.type == "BSDF_PRINCIPLED" else (n.inputs.get("Strength") if n.type == "EMISSION" else None)
+            c = n.inputs.get("Emission Color") if n.type == "BSDF_PRINCIPLED" else None
+            if k is not None and (k.is_linked or k.default_value > 0.05) and (c is None or c.is_linked or max(list(c.default_value)[:3]) > 0.01):
+                shines = True
+    if not lamps and glow < 0.02 and not shines:
+        fail.append("no light: the picture will be black. Use scene_light_rig")
+    lost = [i.name for i in bpy.data.images if i.users and i.source == "FILE" and not i.packed_file and i.filepath
+            and not Path(bpy.path.abspath(i.filepath, library=i.library)).is_file()]
+    if lost:
+        fail.append(f"missing image files: {lost[:8]}")
+    raw = [o.name for o in sc.objects for m in o.modifiers if m.type in ("CLOTH", "SOFT_BODY") and not m.point_cache.is_baked]
+    if raw:
+        fail.append(f"physics not baked: {sorted(set(raw))[:8]}. Use sim_setup(kind='bake')")
+    gone = [o.name for o in sc.objects if o.type in _FS_SOLID and o.type != "ARMATURE" and o.visible_get() and o.hide_render
+            and not o.name.startswith(_FS_NOT_SUBJECT) and not (o.animation_data and o.animation_data.action)]
+    if gone:
+        warn.append(f"shown in the window but not in the render: {gone[:8]}")
+    r = sc.render
+    if r.resolution_x % 2 or r.resolution_y % 2:
+        fail.append("the picture size must be even numbers for a video")
+    if sc.frame_end <= sc.frame_start and shots["shots"]:
+        warn.append("the scene is one frame long")
+    return {"audit": "scene", "shots": [{k: s[k] for k in ("camera", "frames", "seconds", "pass", "failed")} for s in shots["shots"]],
+            "lights": len(lamps), "size": [r.resolution_x, r.resolution_y], "fps": round(r.fps / r.fps_base, 3),
+            "seconds": round((sc.frame_end - sc.frame_start + 1) / (r.fps / r.fps_base), 2), "failed": fail, "warnings": warn, "pass": not fail}
+
+
+_EXTRA_AUDITS["scene"] = _fs_scene_audit
+
+# --- physics_sim.py ---
+"""
+Physics and moving nature for blender-kit v4.4.
+
+  kit_sim  cloth        flags, capes, curtains, tablecloths: fabric presets, pinned side, colliders, wind
+           soft_body    jelly, balloons, rubber
+           rigid_body   things that fall, stack, topple and collide; baked to plain keys
+           fracture     cut a closed mesh into Voronoi pieces (no add-on needed), break it at a frame
+           ocean        animated sea with foam
+           rain, snow, dust, embers   falling or drifting instances that loop and need no bake
+           smoke, fire  a procedural volume: any frame renders at once, nothing to simulate
+           wind         a force field for the others
+           bake         carry on a cloth or soft body bake that ran out of time
+           list, remove
+
+A call answers within about a minute: long bakes stop at a frame and say how to carry on.
+"""
+import math
+import random
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import bpy
+    import bmesh
+    from mathutils import Matrix, Vector
+    from mathutils.bvhtree import BVHTree as _PsBVH
+except ImportError:
+    bpy = None
+    bmesh = None
+    Matrix = None
+    Vector = None
+    _PsBVH = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+_PS_KINDS = ("cloth", "soft_body", "rigid_body", "fracture", "ocean", "rain", "snow", "dust", "embers", "smoke", "fire", "wind",
+             "bake", "list", "remove")
+_PS_BUDGET_S = 55.0  # an MCP call has 90 seconds in all
+# mass (kg per vertex), tension, compression, shear, bending, damping (tension, compression, shear, bending), quality
+_PS_FABRICS = {
+    "cotton": (0.3, 15.0, 15.0, 5.0, 0.5, (5.0, 5.0, 5.0, 0.5), 5),
+    "silk": (0.15, 5.0, 5.0, 5.0, 0.05, (0.0, 0.0, 0.0, 0.5), 5),
+    "denim": (1.0, 40.0, 40.0, 40.0, 10.0, (25.0, 25.0, 25.0, 0.5), 12),
+    "leather": (0.4, 80.0, 80.0, 80.0, 150.0, (25.0, 25.0, 25.0, 0.5), 15),
+    "rubber": (3.0, 15.0, 15.0, 15.0, 25.0, (25.0, 25.0, 25.0, 0.5), 7),
+}
+_PS_SOFT = {  # goal (how much it keeps its place), pull, push, bend, damping, mass
+    "jelly": (0.0, 0.55, 0.55, 0.35, 2.0, 1.0), "rubber": (0.0, 0.9, 0.9, 6.0, 4.0, 1.5), "balloon": (0.0, 0.8, 0.8, 1.5, 1.0, 0.2),
+    "flesh": (0.75, 0.5, 0.5, 0.4, 5.0, 1.0),
+}
+
+
+def _ps_run_on(owner) -> None:
+    """Straight keys that go on for ever, for clocks (ocean time, climbing noise)."""
+    for fc in _op_fcurves(owner):
+        fc.extrapolation = "LINEAR"
+        for kp in fc.keyframe_points:
+            kp.interpolation = "LINEAR"
+
+
+def _ps_scene_frames(frames) -> Tuple[int, int]:
+    sc = bpy.context.scene
+    return (int(frames[0]), int(frames[1])) if frames else (sc.frame_start, sc.frame_end)
+
+
+def _ps_pin_group(ob, pin: str, share: float) -> Tuple[Optional[str], int]:
+    """A vertex group for the pinned part: a side of the mesh in world space, or an existing group."""
+    if not pin or str(pin).lower() == "none":
+        return None, 0
+    vg = ob.vertex_groups.get(pin)
+    if vg is not None:
+        return vg.name, sum(1 for v in ob.data.vertices for g in v.groups if g.group == vg.index and g.weight > 0)
+    axis, sign = {"top": (2, 1), "bottom": (2, -1), "left": (0, -1), "right": (0, 1), "front": (1, -1), "back": (1, 1)}.get(str(pin).lower(), (None, 0))
+    if axis is None:
+        return None, -1
+    co = [ob.matrix_world @ v.co for v in ob.data.vertices]
+    vals = [sign * c[axis] for c in co]
+    hi, lo = max(vals), min(vals)
+    limit = hi - max(1e-6, float(share)) * max(hi - lo, 1e-9)
+    idx = [i for i, v in enumerate(vals) if v >= limit]
+    old = ob.vertex_groups.get("PIN")
+    if old:
+        ob.vertex_groups.remove(old)
+    vg = ob.vertex_groups.new(name="PIN")
+    vg.add(idx, 1.0, "REPLACE")
+    return "PIN", len(idx)
+
+
+def _ps_collider(ob, thickness: float) -> None:
+    m = next((m for m in ob.modifiers if m.type == "COLLISION"), None) or ob.modifiers.new("KIT_COLLISION", "COLLISION")
+    if m.settings is not None:
+        m.settings.thickness_outer = max(0.001, min(1.0, thickness))
+        m.settings.cloth_friction = 8.0
+
+
+def _ps_cache_of(ob):
+    for m in ob.modifiers:
+        if m.type in ("CLOTH", "SOFT_BODY"):
+            return m, m.point_cache
+    return None, None
+
+
+def _ps_run_cache(ob, budget: float) -> Dict[str, Any]:
+    """Step through the frames so the cache fills, then turn the cache into a bake that saves with the file."""
+    m, pc = _ps_cache_of(ob)
+    if m is None:
+        return {"error": f"'{ob.name}' has no cloth or soft body"}
+    if pc.is_baked:
+        return {"baked": True, "frames": [pc.frame_start, pc.frame_end]}
+    sc = bpy.context.scene
+    keep = sc.frame_current
+    f0, f1 = pc.frame_start, pc.frame_end
+    at = int(ob.get("kit_sim_frame", f0 - 1))
+    t0 = time.time()
+    f = at + 1 if f0 <= at < f1 else f0
+    if f == f0:
+        sc.frame_set(f0)
+        f += 1
+    while f <= f1:
+        sc.frame_set(f)
+        ob["kit_sim_frame"] = f
+        f += 1
+        if time.time() - t0 > budget:
+            break
+    done = f > f1
+    per = (time.time() - t0) / max(1, f - 1 - max(at, f0 - 1))
+    out = {"baked": False, "frame": f - 1, "frames": [f0, f1], "seconds_per_frame": round(per, 3)}
+    if done:
+        try:
+            with bpy.context.temp_override(scene=sc, active_object=ob, object=ob, point_cache=pc):
+                bpy.ops.ptcache.bake_from_cache()
+        except RuntimeError as exc:
+            out["note"] = f"the cache is full but could not be baked: {str(exc)[:120]}"
+        out["baked"] = bool(pc.is_baked)
+        ob["kit_sim_frame"] = f0 - 1
+        sc.frame_set(max(f0, min(f1, keep)))
+    else:
+        out["next"] = f"sim_setup(kind='bake', objects=['{ob.name}']) carries on from frame {f}"
+    return out
+
+
+def _ps_shape_keys(ob, frames, step: int, loop: bool) -> Dict[str, Any]:
+    """The simulated shape as a plain mesh with one shape key per sample, so it exports as morph targets."""
+    sc = bpy.context.scene
+    f0, f1 = frames
+    step = max(1, int(step))
+    samples = list(range(f0, f1 + 1, step))
+    if len(samples) > 80:
+        step = math.ceil((f1 - f0 + 1) / 80)
+        samples = list(range(f0, f1 + 1, step))
+    shapes = []
+    for f in samples:
+        sc.frame_set(f)
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        a = np.empty(len(me.vertices) * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", a)
+        shapes.append(a)
+        ev.to_mesh_clear()
+    if len({len(s) for s in shapes}) != 1:
+        return {"error": "the vertex count changes over time, so it cannot become shape keys"}
+    if loop and len(shapes) > 6:
+        # melt the end into the beginning so the clip repeats without a jump
+        n = max(2, len(shapes) // 4)
+        for i in range(n):
+            t = (i + 1) / n
+            t = t * t * (3 - 2 * t)
+            k = len(shapes) - n + i
+            shapes[k] = shapes[k] * (1 - t) + shapes[0] * t
+    sc.frame_set(f0)
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+    name = f"{ob.name}_Baked"
+    old = bpy.data.objects.get(name)
+    if old:
+        _rm_remove_object(old)
+    new = bpy.data.objects.new(name, me)
+    new.matrix_world = ob.matrix_world.copy()
+    (ob.users_collection[0] if ob.users_collection else sc.collection).objects.link(new)
+    me.vertices.foreach_set("co", shapes[0])
+    new.shape_key_add(name="Basis", from_mix=False)
+    blocks = []
+    for f, s in zip(samples[1:], shapes[1:]):
+        kb = new.shape_key_add(name=f"F{f:04d}", from_mix=False)
+        kb.data.foreach_set("co", s)
+        blocks.append((f, kb))
+    for i, (f, kb) in enumerate(blocks):
+        before = samples[i]
+        for frame, val in ((before, 0.0), (f, 1.0)) + (((blocks[i + 1][0], 0.0),) if i + 1 < len(blocks) else ()):
+            kb.value = val
+            kb.keyframe_insert("value", frame=frame)
+        kb.value = 0.0
+    _fs_action_name(me.shape_keys, f"AN_{ob.name}_sim" + ("_loop" if loop else ""))
+    _fs_set_interp(me.shape_keys, "LINEAR")
+    ob.hide_render = ob.hide_viewport = True
+    return {"object": new.name, "shape_keys": len(blocks), "step": step, "loop": bool(loop), "source_hidden": ob.name}
+
+
+# ---------------------------------------------------------------------------------------------- rigid bodies
+def _ps_center_origin(ob) -> bool:
+    """Bodies turn around their origin, so move it to the middle of the volume without moving the object."""
+    bm = bmesh.new()
+    bm.from_mesh(ob.data)
+    vol, c = 0.0, Vector()
+    for f in bm.faces:
+        v = [l.vert.co for l in f.loops]
+        for i in range(1, len(v) - 1):
+            d = v[0].dot(v[i].cross(v[i + 1])) / 6.0
+            vol += d
+            c += (v[0] + v[i] + v[i + 1]) / 4.0 * d
+    bm.free()
+    if abs(vol) < 1e-15:
+        cs = [Vector(p) for p in ob.bound_box]
+        c = sum(cs, Vector()) / 8.0
+    else:
+        c /= vol
+    if c.length < 1e-6:
+        return False
+    if ob.data.users > 1:
+        ob.data = ob.data.copy()
+    ob.data.transform(Matrix.Translation(-c))
+    ob.matrix_world = ob.matrix_world @ Matrix.Translation(c)
+    return True
+
+
+def _ps_rigid_off(ob) -> None:
+    """Take an object out of the rigid body world, settings included."""
+    if ob.rigid_body is not None:
+        try:
+            with bpy.context.temp_override(object=ob, active_object=ob, selected_objects=[ob], scene=bpy.context.scene):
+                bpy.ops.rigidbody.object_remove()
+        except RuntimeError:
+            pass
+    rw = bpy.context.scene.rigidbody_world
+    if rw and rw.collection and ob.name in rw.collection.objects:
+        rw.collection.objects.unlink(ob)
+
+
+def _ps_rigid_world(f0: int, f1: int, substeps: int):
+    sc = bpy.context.scene
+    if sc.rigidbody_world is None:
+        bpy.ops.rigidbody.world_add()
+    rw = sc.rigidbody_world
+    if rw.collection is None:
+        rw.collection = bpy.data.collections.get("COL_RigidBodies") or bpy.data.collections.new("COL_RigidBodies")
+    if hasattr(rw, "substeps_per_frame"):
+        rw.substeps_per_frame = int(substeps)
+    rw.solver_iterations = 20
+    rw.point_cache.frame_start, rw.point_cache.frame_end = f0, f1
+    return rw
+
+
+def _ps_rigid_bake(objs, f0: int, f1: int, lead: int, budget: float) -> Dict[str, Any]:
+    """Step the simulation and write each body's path as plain keys, then take it out of the physics world.
+    (Blender's own bake_to_keyframes needs a window; sampling does not.) lead = frames before f0 that give a
+    body its start speed; they are played but not kept."""
+    sc = bpy.context.scene
+    paths: Dict[str, List[Any]] = {o.name: [] for o in objs}
+    t0 = time.time()
+    for f in range(f0 - lead, f1 + 1):
+        sc.frame_set(f)
+        if f >= f0:
+            dg = bpy.context.evaluated_depsgraph_get()
+            for o in objs:
+                paths[o.name].append(o.evaluated_get(dg).matrix_world.copy())
+        if time.time() - t0 > budget and f < f1:
+            return {"error": f"too slow: frame {f} of {f1} after {int(budget)} s. Use fewer or simpler bodies (shape='box') or fewer frames"}
+    moved = {}
+    for o in objs:
+        _ps_rigid_off(o)
+        hidden = [(fc.data_path, [(k.co.x, k.co.y) for k in fc.keyframe_points]) for fc in _op_fcurves(o) if fc.data_path.startswith("hide_")]
+        o.animation_data_clear()  # helper keys and old paths would fight the new ones
+        o.rotation_mode = "QUATERNION"
+        ms = paths[o.name]
+        inv = o.parent.matrix_world.inverted() if o.parent else None
+        locs, quats = [], []
+        for m in ms:
+            loc, q, _ = (inv @ m if inv else m).decompose()
+            if quats and q.dot(quats[-1]) < 0:
+                q.negate()
+            locs.append(loc)
+            quats.append(q)
+
+        def same(a: int, b: int) -> bool:
+            return (locs[a] - locs[b]).length < 1e-5 and quats[a].rotation_difference(quats[b]).angle < 1e-4
+
+        for i in range(len(ms)):
+            if 0 < i < len(ms) - 1 and same(i, i - 1) and same(i, i + 1):
+                continue  # a resting body needs no keys
+            o.location, o.rotation_quaternion = locs[i], quats[i]
+            o.keyframe_insert("location", frame=f0 + i)
+            o.keyframe_insert("rotation_quaternion", frame=f0 + i)
+        _fs_set_interp(o, "LINEAR")
+        for path, keys in hidden:
+            for f, val in keys:
+                setattr(o, path, bool(val))
+                o.keyframe_insert(path, frame=f)
+        _fs_action_name(o, f"AN_{o.name}_fall")
+        moved[o.name] = round((ms[-1].translation - ms[0].translation).length, 3)
+    rest = all((paths[o.name][-1].translation - paths[o.name][-2].translation).length < 0.02 * max(o.dimensions) for o in objs if len(paths[o.name]) > 1)
+    return {"baked": True, "frames": [f0, f1], "moved_m": dict(list(moved.items())[:20]), "resting_at_end": rest}
+
+
+# ---------------------------------------------------------------------------------------------- fracture
+def _ps_cell(point, others, lo, hi, col):
+    """The Voronoi cell of a point inside a box, as a closed convex mesh object."""
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    size, mid = hi - lo, (hi + lo) / 2
+    for v in bm.verts:
+        v.co = Vector((v.co.x * size.x, v.co.y * size.y, v.co.z * size.z)) + mid
+    reach = max((v.co - point).length for v in bm.verts)
+    for q in sorted(others, key=lambda p: (p - point).length_squared):
+        d = q - point
+        if d.length / 2 > reach:
+            break
+        geom = list(bm.verts) + list(bm.edges) + list(bm.faces)
+        res = bmesh.ops.bisect_plane(bm, geom=geom, dist=1e-9, plane_co=(point + q) / 2, plane_no=d.normalized(), clear_outer=True)
+        edges = [e for e in res["geom_cut"] if isinstance(e, bmesh.types.BMEdge)]
+        if edges:
+            bmesh.ops.edgeloop_fill(bm, edges=edges)
+        if not bm.verts:
+            bm.free()
+            return None
+        reach = max((v.co - point).length for v in bm.verts)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("_kit_cell")
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new("_kit_cell", me)
+    col.objects.link(ob)
+    return ob
+
+
+def _ps_volume(me) -> float:
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    v = bm.calc_volume(signed=False)
+    bm.free()
+    return v
+
+
+def _ps_fracture(ob, pieces: int, impact, spread: float, seed: int, gap: float, inside_color, budget: float) -> Dict[str, Any]:
+    sc = bpy.context.scene
+    dg = bpy.context.evaluated_depsgraph_get()
+    src_me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg), depsgraph=dg)
+    src_me.transform(ob.matrix_world)
+    bm = bmesh.new()
+    bm.from_mesh(src_me)
+    open_edges = sum(1 for e in bm.edges if not e.is_manifold)
+    whole = bm.calc_volume(signed=False)
+    bm.free()
+    if open_edges or whole <= 0:
+        bpy.data.meshes.remove(src_me)
+        return {"error": f"the mesh must be closed to break into solid pieces ({open_edges} open edges): run mesh_modifier recipe 'voxelize' or close the holes"}
+    co = np.empty(len(src_me.vertices) * 3, dtype=np.float32)
+    src_me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    lo, hi = Vector(co.min(axis=0)), Vector(co.max(axis=0))
+    size = max(hi - lo)
+    src_me.calc_loop_triangles()
+    bvh = _PsBVH.FromPolygons(co.tolist(), [tuple(t.vertices) for t in src_me.loop_triangles], all_triangles=True)
+
+    def inside(p):
+        n, at, d = 0, p.copy(), Vector((0.31, 0.17, 0.94)).normalized()
+        for _ in range(64):
+            hit = bvh.ray_cast(at, d)
+            if hit[0] is None:
+                break
+            n += 1
+            at = hit[0] + d * size * 1e-5
+        return n % 2 == 1
+
+    rnd = random.Random(int(seed))
+    want = max(2, min(int(pieces), 150))
+    pts: List[Any] = []
+    tries = 0
+    while len(pts) < want and tries < want * 400:
+        tries += 1
+        if impact is not None and rnd.random() < 0.65:  # small pieces near the hit, big ones far away
+            p = Vector(impact) + Vector((rnd.gauss(0, 1), rnd.gauss(0, 1), rnd.gauss(0, 1))) * size * 0.22 * spread
+        else:
+            p = Vector((rnd.uniform(lo.x, hi.x), rnd.uniform(lo.y, hi.y), rnd.uniform(lo.z, hi.z)))
+        if all((p - q).length > size * 1e-3 for q in pts) and inside(p):
+            pts.append(p)
+    if len(pts) < 2:
+        bpy.data.meshes.remove(src_me)
+        return {"error": "could not place points inside the mesh"}
+    short = ob.name.removeprefix("SM_")
+    col = _get_or_create_collection(f"COL_{short}_Pieces")
+    for o in list(col.objects):
+        _rm_remove_object(o)
+    inner = bpy.data.materials.get(f"MAT_{short}_Inside") or bpy.data.materials.new(f"MAT_{short}_Inside")
+    try:
+        inner.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    bsdf = next((n for n in inner.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = (*_fs_color(inside_color, (0.25, 0.22, 0.2)), 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.9
+    inner.diffuse_color = (*_fs_color(inside_color, (0.25, 0.22, 0.2)), 1.0)
+    items = bpy.types.BooleanModifier.bl_rna.properties["solver"].enum_items.keys()
+    solvers = [s for s in ("MANIFOLD", "EXACT") if s in items]
+    pad = Vector((1, 1, 1)) * size * 0.05
+    made, total = [], 0.0
+    t0 = time.time()
+    for i, p in enumerate(pts):
+        if time.time() - t0 > budget:
+            for o in made:
+                _rm_remove_object(o)
+            bpy.data.meshes.remove(src_me)
+            return {"error": f"too slow after {i} pieces: use fewer pieces or a simpler mesh"}
+        cell = _ps_cell(p, [q for j, q in enumerate(pts) if j != i], lo - pad, hi + pad, col)
+        if cell is None:
+            continue
+        if gap:
+            for v in cell.data.vertices:
+                v.co += (p - v.co).normalized() * min(gap, (p - v.co).length * 0.2)
+        cell_vol = _ps_volume(cell.data)
+        piece = None
+        for solver in solvers:
+            cand = bpy.data.objects.new("_kit_piece", src_me.copy())
+            col.objects.link(cand)
+            mod = cand.modifiers.new("cut", "BOOLEAN")
+            mod.operation, mod.object, mod.solver = "INTERSECT", cell, solver
+            _rm_apply_all(cand)
+            vol = _ps_volume(cand.data) if len(cand.data.polygons) else 0.0
+            if 0 < vol <= cell_vol * 1.02:
+                piece = cand
+                break
+            _rm_remove_object(cand)
+        _rm_remove_object(cell)
+        if piece is None or vol < whole * 1e-5:
+            if piece is not None:
+                _rm_remove_object(piece)
+            continue
+        total += vol
+        me = piece.data
+        if not len(me.materials):  # a mesh without a material: its skin keeps an empty slot, or the cut colour covers it too
+            me.materials.append(None)
+        if inner.name not in [m.name for m in me.materials if m]:
+            me.materials.append(inner)
+        slot = [m.name if m else "" for m in me.materials].index(inner.name)
+        for f in me.polygons:  # new faces are the ones that do not lie on the old skin
+            near = bvh.find_nearest(f.center)
+            if near[0] is None or near[3] > size * 2e-4:
+                f.material_index = slot
+        piece.name = f"SM_{short}_Piece_{len(made) + 1:02d}"
+        me.name = piece.name
+        _ps_center_origin(piece)
+        made.append(piece)
+    bpy.data.meshes.remove(src_me)
+    if len(made) < 2:
+        for o in made:
+            _rm_remove_object(o)
+        return {"error": "the cut gave no pieces: check that the mesh is closed and not self-intersecting"}
+    sc.view_layers.update()
+    tris = [sum(len(f.vertices) - 2 for f in o.data.polygons) for o in made]
+    return {"pieces": [o.name for o in made], "count": len(made), "collection": col.name, "volume_kept": round(total / whole, 3),
+            "tris_per_piece": [min(tris), max(tris)], "inside_material": inner.name}
+
+
+# ---------------------------------------------------------------------------------------------- weather
+def _ps_weather(kind: str, name: str, size, center, count: int, speed: float, drift, scale: float, seed: int, color, seconds: float, col) -> Dict[str, Any]:
+    """Falling or drifting instances: each point moves by scene time and wraps around inside the box, so there is
+    nothing to bake, any frame is right, and the clip repeats after `seconds`."""
+    ng_name = "GN_KIT_Weather"
+    old = bpy.data.objects.get(name)
+    if old:
+        _fs_remove(old)
+    ng = bpy.data.node_groups.get(ng_name)
+    if ng is None:
+        ng = bpy.data.node_groups.new(ng_name, "GeometryNodeTree")
+        ng.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        for label, kind_s in (("Size", "NodeSocketVector"), ("Drift", "NodeSocketVector"), ("Sway", "NodeSocketFloat"),
+                              ("SwayRate", "NodeSocketFloat"), ("Object", "NodeSocketObject")):
+            ng.interface.new_socket(name=label, in_out="INPUT", socket_type=kind_s)
+        ng.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        N, L = ng.nodes, ng.links
+        gi, go = N.new("NodeGroupInput"), N.new("NodeGroupOutput")
+        now, pos = N.new("GeometryNodeInputSceneTime"), N.new("GeometryNodeInputPosition")
+
+        def vm(op, a=None, b=None, scale_in=None):
+            n = N.new("ShaderNodeVectorMath")
+            n.operation = op
+            if a is not None:
+                L.new(a, n.inputs[0]) if hasattr(a, "links") else None
+            if b is not None:
+                if hasattr(b, "links"):
+                    L.new(b, n.inputs[1])
+                else:
+                    n.inputs[1].default_value = b
+            if scale_in is not None:
+                L.new(scale_in, next(s for s in n.inputs if s.name == "Scale"))
+            return n.outputs[0]
+
+        def attr(label, dtype):
+            n = N.new("GeometryNodeInputNamedAttribute")
+            n.data_type = dtype
+            n.inputs["Name"].default_value = label
+            return next(o for o in n.outputs if o.name == "Attribute" and o.enabled)
+
+        rate, phase = attr("rate", "FLOAT"), attr("phase", "FLOAT")
+        t = N.new("ShaderNodeMath")
+        t.operation = "MULTIPLY"
+        L.new(now.outputs["Seconds"], t.inputs[0])
+        L.new(rate, t.inputs[1])
+        moved = vm("ADD", pos.outputs[0], vm("SCALE", gi.outputs["Drift"], None, t.outputs[0]))
+        half = vm("SCALE", gi.outputs["Size"], None, None)
+        next(s for s in ng.nodes[-1].inputs if s.name == "Scale").default_value = 0.5
+        wrapped = vm("SUBTRACT", vm("MODULO", vm("ADD", vm("MODULO", vm("ADD", moved, half), gi.outputs["Size"]), gi.outputs["Size"]), gi.outputs["Size"]), half)
+        ang = N.new("ShaderNodeMath")  # sway: a slow circle with its own phase
+        ang.operation = "MULTIPLY_ADD"
+        L.new(now.outputs["Seconds"], ang.inputs[0])
+        L.new(gi.outputs["SwayRate"], ang.inputs[1])
+        L.new(phase, ang.inputs[2])
+        sin, cos = N.new("ShaderNodeMath"), N.new("ShaderNodeMath")
+        sin.operation, cos.operation = "SINE", "COSINE"
+        L.new(ang.outputs[0], sin.inputs[0])
+        L.new(ang.outputs[0], cos.inputs[0])
+        xyz = N.new("ShaderNodeCombineXYZ")
+        L.new(sin.outputs[0], xyz.inputs[0])
+        L.new(cos.outputs[0], xyz.inputs[1])
+        final = vm("ADD", wrapped, vm("SCALE", xyz.outputs[0], None, gi.outputs["Sway"]))
+        setp, m2p = N.new("GeometryNodeSetPosition"), N.new("GeometryNodeMeshToPoints")
+        L.new(gi.outputs["Geometry"], setp.inputs["Geometry"])
+        L.new(final, setp.inputs["Position"])
+        L.new(setp.outputs[0], m2p.inputs["Mesh"])
+        info, inst = N.new("GeometryNodeObjectInfo"), N.new("GeometryNodeInstanceOnPoints")
+        L.new(gi.outputs["Object"], info.inputs["Object"])
+        L.new(m2p.outputs[0], inst.inputs["Points"])
+        L.new(info.outputs["Geometry"], inst.inputs["Instance"])
+        L.new(attr("rot", "FLOAT_VECTOR"), inst.inputs["Rotation"])
+        L.new(attr("scl", "FLOAT"), inst.inputs["Scale"])
+        L.new(inst.outputs[0], go.inputs[0])
+    size = Vector(size)
+    rng = np.random.default_rng(int(seed))
+    pts = (rng.random((count, 3)) - 0.5) * np.array(size)
+    vel = {"rain": Vector((0, 0, -9.0)), "snow": Vector((0, 0, -0.9)), "dust": Vector((0, 0, 0.03)), "embers": Vector((0, 0, 0.9))}[kind] * float(speed)
+    vel += Vector(drift or (0, 0, 0))
+    # whole trips through the box and whole sway circles per loop make the clip repeat exactly
+    rate = rng.uniform(0.8, 1.25, count)
+    sway_rate, loop_note = 1.6, None
+    if seconds and size.z > 0 and abs(vel.z) > 1e-6:
+        trips = np.maximum(1, np.round(rate * abs(vel.z) * seconds / size.z))
+        rate = trips * size.z / (abs(vel.z) * seconds)
+        sway_rate = 2 * math.pi * max(1, round(1.6 * seconds / (2 * math.pi))) / seconds
+        sideways = abs(vel.x) > 1e-6 or abs(vel.y) > 1e-6
+        loop_note = "repeats, except for the sideways drift: leave drift out for an exact loop" if sideways else "repeats exactly"
+    unit = 0.01 * float(scale)
+    me_i = bpy.data.meshes.new(f"_KIT_{name}_Unit")
+    bm = bmesh.new()
+    if kind == "rain":
+        ln = 0.035 * max(1.0, vel.length)
+        bmesh.ops.create_cone(bm, cap_ends=False, segments=4, radius1=unit * 0.16, radius2=unit * 0.16, depth=ln * float(scale))
+        bmesh.ops.transform(bm, matrix=vel.to_track_quat("-Z", "Y").to_matrix().to_4x4(), verts=bm.verts)
+    else:
+        bmesh.ops.create_icosphere(bm, subdivisions=1, radius=unit * {"snow": 1.2, "dust": 0.18, "embers": 0.55}[kind])
+    bm.to_mesh(me_i)
+    bm.free()
+    unit_ob = bpy.data.objects.new(f"_KIT_{name}_Unit", me_i)
+    unit_ob.hide_render = unit_ob.hide_viewport = True
+    col.objects.link(unit_ob)
+    mat = bpy.data.materials.get(f"MAT_{name}") or bpy.data.materials.new(f"MAT_{name}")
+    try:
+        mat.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    base = _fs_color(color, {"rain": (0.65, 0.75, 0.85), "snow": (0.9, 0.93, 1.0), "dust": (0.8, 0.72, 0.6), "embers": (1.0, 0.28, 0.04)}[kind])
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf:
+        bsdf.inputs["Base Color"].default_value = (*base, 1.0)
+        bsdf.inputs["Roughness"].default_value = 0.3 if kind == "rain" else 0.8
+        glow = next((s for s in bsdf.inputs if s.name in ("Emission Color", "Emission")), None)
+        amount = {"rain": 0.25, "snow": 0.25, "dust": 0.35, "embers": 14.0}[kind]
+        if glow is not None:
+            glow.default_value = (*base, 1.0)
+        if "Emission Strength" in bsdf.inputs:
+            bsdf.inputs["Emission Strength"].default_value = amount
+        if kind == "rain" and "Alpha" in bsdf.inputs:
+            bsdf.inputs["Alpha"].default_value = 0.45
+            if hasattr(mat, "surface_render_method"):
+                mat.surface_render_method = "BLENDED"
+            elif hasattr(mat, "blend_method"):
+                mat.blend_method = "BLEND"
+    me_i.materials.append(mat)
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(count)
+    me.vertices.foreach_set("co", pts.astype(np.float32).ravel())
+    me.attributes.new("rate", "FLOAT", "POINT").data.foreach_set("value", rate.astype(np.float32))
+    me.attributes.new("phase", "FLOAT", "POINT").data.foreach_set("value", rng.uniform(0, 2 * math.pi, count).astype(np.float32))
+    me.attributes.new("scl", "FLOAT", "POINT").data.foreach_set("value", rng.uniform(0.6, 1.4, count).astype(np.float32))
+    rot = np.zeros((count, 3), dtype=np.float32) if kind == "rain" else rng.uniform(0, math.pi, (count, 3)).astype(np.float32)
+    me.attributes.new("rot", "FLOAT_VECTOR", "POINT").data.foreach_set("vector", rot.ravel())
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    ob.location = Vector(center)
+    ob["kit_sim"] = kind
+    col.objects.link(ob)
+    mod = ob.modifiers.new("KIT_WEATHER", "NODES")
+    mod.node_group = ng
+    ids = {it.name: it.identifier for it in ng.interface.items_tree if it.item_type == "SOCKET" and it.in_out == "INPUT"}
+    sway = {"rain": 0.0, "snow": 0.18, "dust": 0.12, "embers": 0.22}[kind] * float(scale)
+    for label, val in (("Size", tuple(size)), ("Drift", tuple(vel)), ("Sway", sway), ("SwayRate", sway_rate), ("Object", unit_ob)):
+        _fs_set_modifier_input(mod, ids[label], label, val)
+    ob.update_tag()
+    out = {"object": name, "count": count, "speed_mps": round(vel.length, 2), "size_m": [round(v, 2) for v in size], "bake": "none needed"}
+    if loop_note:
+        out["loop"] = {"seconds": seconds, "note": loop_note}
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- volumes
+def _ps_volume_effect(kind: str, name: str, size, location, strength: float, speed: float, detail: float, color, seed: int, col) -> Dict[str, Any]:
+    """Smoke or fire as a procedural volume in a box: noise that climbs and changes, cut to the shape of a plume."""
+    old = bpy.data.objects.get(name)
+    if old:
+        _fs_remove(old)
+    size = Vector(size)
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    for v in bm.verts:
+        # a hair above the ground: two faces in the same plane flicker
+        v.co = Vector((v.co.x * size.x, v.co.y * size.y, (v.co.z + 0.5) * size.z + 0.004 * size.z))
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    ob.location = Vector(location)
+    ob.display_type = "WIRE"
+    ob["kit_sim"] = kind
+    col.objects.link(ob)
+    mat = bpy.data.materials.get(f"MAT_{name}") or bpy.data.materials.new(f"MAT_{name}")
+    try:
+        mat.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    if hasattr(mat, "volume_intersection_method"):
+        mat.volume_intersection_method = "FAST"
+    nt = mat.node_tree
+    nt.nodes.clear()
+    N, L = nt.nodes, nt.links
+
+    def math_n(op, a, b=None, c=None, clamp=False):
+        n = N.new("ShaderNodeMath")
+        n.operation, n.use_clamp = op, clamp
+        for i, v in enumerate((a, b, c)):
+            if v is None:
+                continue
+            if hasattr(v, "links"):
+                L.new(v, n.inputs[i])
+            else:
+                n.inputs[i].default_value = float(v)
+        return n.outputs[0]
+
+    out = N.new("ShaderNodeOutputMaterial")
+    tc = N.new("ShaderNodeTexCoord")
+    sep = N.new("ShaderNodeSeparateXYZ")
+    L.new(tc.outputs["Object"], sep.inputs[0])
+    x, y = math_n("DIVIDE", sep.outputs[0], size.x / 2), math_n("DIVIDE", sep.outputs[1], size.y / 2)
+    z = math_n("DIVIDE", sep.outputs[2], size.z)
+    # noise space: same grain in every direction, moving up
+    unit = max(size.x, size.y)
+    mp = N.new("ShaderNodeMapping")
+    L.new(tc.outputs["Object"], mp.inputs["Vector"])
+    noise = N.new("ShaderNodeTexNoise")
+    noise.noise_dimensions = "4D"
+    L.new(mp.outputs[0], noise.inputs["Vector"])
+    noise.inputs["Scale"].default_value = (2.6 if kind == "smoke" else 3.4) * float(detail) / unit
+    noise.inputs["Detail"].default_value = 5.0
+    noise.inputs["Roughness"].default_value = 0.62
+    n_val = noise.outputs[0]
+    # shape: narrow at the source, wider above for smoke, closing to a tip for fire; the noise pushes the edge
+    r = math_n("SQRT", math_n("ADD", math_n("MULTIPLY", x, x), math_n("MULTIPLY", y, y)))
+    if kind == "smoke":
+        width = math_n("MULTIPLY_ADD", math_n("POWER", math_n("MAXIMUM", z, 0.0), 0.6), 0.62, 0.22)
+    else:
+        width = math_n("MULTIPLY", math_n("POWER", math_n("SUBTRACT", 1.0, z, clamp=True), 0.75), 0.72)
+    push = math_n("MULTIPLY", math_n("SUBTRACT", n_val, 0.5), 1.5 if kind == "smoke" else 1.9)
+    body = math_n("SUBTRACT", math_n("ADD", width, push), r)
+    edge = math_n("MULTIPLY", body, 3.0 if kind == "smoke" else 3.6, clamp=True)
+    foot = math_n("MULTIPLY", z, 14.0, clamp=True)
+    top = math_n("POWER", math_n("SUBTRACT", 1.0, z, clamp=True), 0.8 if kind == "smoke" else 0.45)
+    wall = math_n("MULTIPLY", math_n("SUBTRACT", 1.0, r, clamp=True), 5.0, clamp=True)  # never touch the box
+    mask = math_n("MULTIPLY", math_n("MULTIPLY", math_n("MULTIPLY", edge, foot), top), wall)
+    vol = N.new("ShaderNodeVolumePrincipled")
+    L.new(vol.outputs[0], out.inputs["Volume"])
+    k = float(strength) / unit
+    if kind == "smoke":
+        vol.inputs["Color"].default_value = (*_fs_color(color, (0.72, 0.72, 0.73)), 1.0)
+        L.new(math_n("MULTIPLY", mask, 11.0 * k), vol.inputs["Density"])
+        if "Anisotropy" in vol.inputs:
+            vol.inputs["Anisotropy"].default_value = 0.2
+    else:
+        ramp = N.new("ShaderNodeValToRGB")
+        L.new(mask, ramp.inputs[0])
+        hot = _fs_color(color, (1.0, 0.30, 0.035))
+        el = ramp.color_ramp.elements
+        el[0].position, el[0].color = 0.0, (hot[0] * 0.35, hot[1] * 0.04, hot[2] * 0.03, 1.0)
+        el[1].position, el[1].color = 1.0, (1.0, 0.72, 0.28, 1.0)
+        mid = el.new(0.45)
+        mid.color = (*hot, 1.0)
+        L.new(ramp.outputs[0], vol.inputs["Emission Color"])
+        L.new(math_n("MULTIPLY", math_n("POWER", mask, 1.5), 24.0 * k), vol.inputs["Emission Strength"])
+        vol.inputs["Color"].default_value = (0.05, 0.04, 0.035, 1.0)
+        L.new(math_n("MULTIPLY", mask, 3.0 * k), vol.inputs["Density"])
+    me.materials.append(mat)
+    # time: the noise climbs and slowly changes for ever
+    sc = bpy.context.scene
+    fps = sc.render.fps / sc.render.fps_base
+    f0, f1 = sc.frame_start, max(sc.frame_start + int(fps), sc.frame_end)
+    sec = (f1 - f0) / fps
+    climb = (0.32 if kind == "smoke" else 1.15) * size.z * float(speed)
+    base = random.Random(int(seed)).uniform(0, 40)
+    for f, t in ((f0, 0.0), (f1, sec)):
+        mp.inputs["Location"].default_value = (base, base * 0.7, -climb * t)
+        mp.inputs["Location"].keyframe_insert("default_value", frame=f)
+        noise.inputs["W"].default_value = base + (0.22 if kind == "smoke" else 1.3) * float(speed) * t
+        noise.inputs["W"].keyframe_insert("default_value", frame=f)
+    _ps_run_on(nt)
+    _fs_action_name(nt, f"AN_{name}")
+    ev = getattr(sc, "eevee", None)
+    if ev is not None and hasattr(ev, "volumetric_tile_size"):
+        ev.volumetric_tile_size = "2" if "2" in ev.bl_rna.properties["volumetric_tile_size"].enum_items.keys() else ev.volumetric_tile_size
+    res: Dict[str, Any] = {"object": name, "material": mat.name, "size_m": [round(v, 2) for v in size], "bake": "none needed: any frame renders at once"}
+    if kind == "fire":
+        lname = f"LGT_{name}"
+        o2 = bpy.data.objects.get(lname)
+        if o2:
+            _fs_remove(o2)
+        ld = bpy.data.lights.new(lname, "POINT")
+        ld.color = (1.0, 0.42, 0.12)
+        ld.energy = 55.0 * unit * unit * float(strength)
+        ld.shadow_soft_size = 0.25 * unit
+        lo = bpy.data.objects.new(lname, ld)
+        lo.parent = ob
+        lo.location = (0, 0, 0.35 * size.z)
+        lo["kit_sim"] = "fire"
+        col.objects.link(lo)
+        rnd, e0, f = random.Random(int(seed) + 1), ld.energy, f0
+        while f <= f1:
+            ld.energy = e0 * rnd.uniform(0.75, 1.2)
+            ld.keyframe_insert("energy", frame=f)
+            f += rnd.randint(2, 4)
+        ld.energy = e0
+        res["light"] = lname
+    return res
+
+
+def _ps_ocean(name: str, size: float, waves: float, chop: float, wind: float, direction: float, speed: float, foam: float, resolution: int, color, seed: int, col) -> Dict[str, Any]:
+    old = bpy.data.objects.get(name)
+    if old:
+        _fs_remove(old)
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=0.5)
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    ob["kit_sim"] = "ocean"
+    col.objects.link(ob)
+    m = ob.modifiers.new("KIT_OCEAN", "OCEAN")
+    m.geometry_mode = "GENERATE"
+    m.resolution = m.viewport_resolution = max(4, min(24, int(resolution))) if hasattr(m, "viewport_resolution") else int(resolution)
+    tile = max(5, min(200, int(round(float(size) / 2)))) if size > 60 else max(5, int(round(size)))
+    m.spatial_size = tile
+    m.size = 1.0
+    rep = max(1, math.ceil(float(size) / tile))
+    m.repeat_x = m.repeat_y = rep
+    m.wave_scale = float(waves)
+    m.choppiness = float(chop)
+    m.wind_velocity = float(wind)
+    m.wave_alignment = 0.35
+    m.wave_direction = math.radians(float(direction))
+    m.random_seed = int(seed)
+    m.use_normals = False
+    if foam > 0:
+        m.use_foam = True
+        m.foam_layer_name = "foam"
+        m.foam_coverage = float(foam) - 0.6
+    ob.location = (-(rep - 1) * tile / 2, -(rep - 1) * tile / 2, 0)
+    sc = bpy.context.scene
+    fps = sc.render.fps / sc.render.fps_base
+    f0, f1 = sc.frame_start, max(sc.frame_start + int(fps), sc.frame_end)
+    for f, t in ((f0, 1.0), (f1, 1.0 + (f1 - f0) / fps * float(speed))):
+        m.time = t
+        m.keyframe_insert("time", frame=f)
+    _ps_run_on(ob)
+    _fs_action_name(ob, f"AN_{name}")
+    mat = bpy.data.materials.get(f"MAT_{name}") or bpy.data.materials.new(f"MAT_{name}")
+    try:
+        mat.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    water = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    water.inputs["Base Color"].default_value = (*_fs_color(color, (0.004, 0.035, 0.05)), 1.0)
+    water.inputs["Roughness"].default_value = 0.06
+    if "IOR" in water.inputs:
+        water.inputs["IOR"].default_value = 1.333
+    if foam > 0:
+        white = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        white.inputs["Base Color"].default_value = (0.85, 0.9, 0.92, 1.0)
+        white.inputs["Roughness"].default_value = 0.9
+        at = nt.nodes.new("ShaderNodeAttribute")
+        at.attribute_name = "foam"
+        ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.color_ramp.elements[0].position, ramp.color_ramp.elements[1].position = 0.08, 0.55
+        mix = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(at.outputs["Fac"], ramp.inputs[0])
+        nt.links.new(ramp.outputs[0], mix.inputs[0])
+        nt.links.new(water.outputs[0], mix.inputs[1])
+        nt.links.new(white.outputs[0], mix.inputs[2])
+        nt.links.new(mix.outputs[0], out.inputs[0])
+    else:
+        nt.links.new(water.outputs[0], out.inputs[0])
+    me.materials.append(mat)
+    for p in me.polygons:
+        p.use_smooth = True
+    bpy.context.view_layer.update()
+    lo, hi = _fs_bounds([ob])
+    return {"object": name, "material": mat.name, "size_m": [round(hi.x - lo.x, 1), round(hi.y - lo.y, 1)], "wave_height_m": round(hi.z - lo.z, 2),
+            "bake": "none needed"}
+
+
+# ---------------------------------------------------------------------------------------------- the tool
+def kit_sim(
+    kind: str,
+    objects: Optional[List[str]] = None,
+    name: Optional[str] = None,
+    preset: Optional[str] = None,
+    frames: Optional[List[int]] = None,
+    pin: Optional[str] = None,
+    pin_share: float = 0.04,
+    collide_with: Optional[List[str]] = None,
+    ground: Optional[bool] = None,
+    self_collide: bool = False,
+    wind: float = 0.0,
+    direction_deg: float = 0.0,
+    bake: bool = True,
+    shape_keys: bool = False,
+    key_step: int = 2,
+    loop: bool = False,
+    mass_kg: Optional[float] = None,
+    shape: str = "auto",
+    bounce: float = 0.2,
+    friction: float = 0.5,
+    push: Optional[List[float]] = None,
+    substeps: int = 10,
+    pieces: int = 20,
+    impact: Optional[List[float]] = None,
+    break_frame: Optional[int] = None,
+    blast: float = 0.0,
+    inside_color: Optional[str] = None,
+    size: Any = None,
+    location: Optional[List[float]] = None,
+    count: Optional[int] = None,
+    speed: float = 1.0,
+    strength: float = 1.0,
+    detail: float = 1.0,
+    scale: float = 1.0,
+    drift: Optional[List[float]] = None,
+    foam: float = 0.5,
+    color: Optional[str] = None,
+    seed: int = 0,
+) -> Dict[str, Any]:
+    """Physics and moving nature. See the module text for the kinds.
+
+    cloth: preset cotton, silk, denim, leather, rubber; pin top|bottom|left|right|front|back or a vertex group;
+    collide_with names the bodies it lies on. soft_body: jelly, rubber, balloon, flesh. rigid_body: objects fall,
+    collide_with stand still or follow their own animation; push is a start speed [x, y, z] in m/s. fracture:
+    pieces, impact point, break_frame and blast (m/s) let it burst. shape_keys=True turns cloth into a plain mesh
+    with shape keys for export (loop=True closes the loop)."""
+    if bpy is None or np is None:
+        return {"error": "sim_setup needs Blender's Python with numpy"}
+    kind = str(kind or "").lower()
+    if kind not in _PS_KINDS:
+        return {"error": f"unknown kind '{kind}'", "kinds": list(_PS_KINDS)}
+    sc = bpy.context.scene
+    f0, f1 = _ps_scene_frames(frames)
+    if isinstance(objects, str):
+        objects = [objects]
+
+    if kind == "list":
+        rows = []
+        for o in sc.objects:
+            m, pc = _ps_cache_of(o)
+            if m is not None:
+                rows.append({"object": o.name, "kind": m.type.lower(), "frames": [pc.frame_start, pc.frame_end], "baked": pc.is_baked})
+            elif o.rigid_body is not None:
+                rows.append({"object": o.name, "kind": f"rigid_{o.rigid_body.type.lower()}"})
+            elif o.get("kit_sim"):
+                rows.append({"object": o.name, "kind": o["kit_sim"]})
+        return {"simulations": rows}
+    if kind == "remove":
+        gone = []
+        for n in objects or [o.name for o in sc.objects if o.get("kit_sim")]:
+            o = bpy.data.objects.get(n)
+            if o is None:
+                continue
+            if o.get("kit_sim"):
+                for ch in list(o.children):
+                    if ch.get("kit_sim"):
+                        _fs_remove(ch)
+                _fs_remove(o)
+            else:
+                for m in [m for m in o.modifiers if m.type in ("CLOTH", "SOFT_BODY", "COLLISION") or m.name == "KIT_DENSITY"]:
+                    o.modifiers.remove(m)
+                _ps_rigid_off(o)
+            gone.append(n)
+        return {"removed": gone}
+
+    if kind == "wind":
+        nm = name or "SIM_Wind"
+        old = bpy.data.objects.get(nm)
+        if old:
+            bpy.data.objects.remove(old, do_unlink=True)
+        with bpy.context.temp_override(scene=sc):
+            bpy.ops.object.effector_add(type="WIND", location=tuple(location or (0, 0, 1)))
+        w = bpy.context.object
+        w.name = nm
+        a = math.radians(float(direction_deg))
+        w.rotation_euler = Vector((math.cos(a), math.sin(a), 0)).to_track_quat("Z", "Y").to_euler()
+        w.field.strength = float(wind or 300.0) * float(strength)
+        w.field.flow = 0.5
+        w.field.noise = 3.0
+        w["kit_sim"] = "wind"
+        return {"object": nm, "strength": w.field.strength, "blows_toward_deg": direction_deg}
+
+    if kind in ("ocean", "rain", "snow", "dust", "embers", "smoke", "fire"):
+        col = _get_or_create_collection("COL_Sim")
+        nm = name or {"ocean": "SEA_Ocean"}.get(kind, f"FX_{kind.title()}")
+        if kind == "ocean":
+            s = float(size if isinstance(size, (int, float)) else (size or [60])[0])
+            return _ps_ocean(nm, s, 1.0 * float(strength), 1.0, 12.0 + 8.0 * float(strength), direction_deg, speed, float(foam), 12, color, seed, col)
+        if kind in ("smoke", "fire"):
+            if isinstance(size, (int, float)):
+                size = [size, size, size * (2.4 if kind == "smoke" else 1.8)]
+            size = size or ([2.0, 2.0, 5.0] if kind == "smoke" else [1.0, 1.0, 1.8])
+            return _ps_volume_effect(kind, nm, size, location or (0, 0, 0), strength, speed, detail, color, seed, col)
+        cam = sc.camera
+        if isinstance(size, (int, float)):
+            size = [size, size, size * 0.6]
+        if location is None and size is None and cam is not None:
+            # weather only where it is seen: a box around the line from the camera to its subject
+            bpy.context.view_layer.update()
+            mw = cam.matrix_world
+            fwd = mw.to_quaternion() @ Vector((0, 0, -1))
+            goal = next((k.target for k in cam.constraints if k.type == "TRACK_TO" and k.target), None)
+            d = (goal.matrix_world.translation - mw.translation).length if goal else 6.0
+            near = kind in ("embers", "dust")
+            c = mw.translation + fwd * d * (0.9 if near else 0.6)
+            w = max(2.0, 1.1 * d) if near else max(8.0, 2.0 * d)
+            location, size = [c.x, c.y, c.z], [w, w, w * (0.9 if near else 0.65)]
+        size = size or [12.0, 12.0, 7.0]
+        location = location or [0, 0, size[2] / 2]
+        room = size[0] * size[1] * size[2]
+        n = int(count) if count else int(min(30000, max(60, room * {"rain": 12.0, "snow": 7.0, "dust": 9.0, "embers": 5.0}[kind])))
+        sec = (f1 - f0 + 1) / (sc.render.fps / sc.render.fps_base) if loop else 0.0
+        return _ps_weather(kind, nm, size, location, max(1, min(n, 100000)), speed, drift, scale, seed, color, sec, col)
+
+    objs, missing = _fs_expand(objects or [])
+    objs = [o for o in objs if o.type == "MESH"]
+    if missing or not objs:
+        return {"error": f"mesh objects not found: {missing or objects}"}
+    against, missing = _fs_expand(collide_with or [])
+    if missing:
+        return {"error": f"collide_with not found: {missing}"}
+    against = [o for o in against if o.type == "MESH" and o not in objs]
+
+    if kind == "bake":
+        return {"objects": {o.name: _ps_run_cache(o, _PS_BUDGET_S / len(objs)) for o in objs}}
+
+    if kind in ("cloth", "soft_body"):
+        out: Dict[str, Any] = {"kind": kind, "objects": {}}
+        table = _PS_FABRICS if kind == "cloth" else _PS_SOFT
+        key = str(preset or ("cotton" if kind == "cloth" else "jelly")).lower()
+        if key not in table:
+            return {"error": f"unknown preset '{preset}'", "presets": list(table)}
+        for ob in objs:
+            row: Dict[str, Any] = {}
+            for m in [m for m in ob.modifiers if m.type in ("CLOTH", "SOFT_BODY") or m.name == "KIT_DENSITY"]:
+                ob.modifiers.remove(m)
+            dims = max(max(ob.dimensions), 1e-6)
+            n = len(ob.data.vertices)
+            target_n = 900 if kind == "cloth" else 200
+            if n < target_n:  # a sheet of a few quads cannot fold
+                lv = min(6, max(1, math.ceil(math.log(target_n / max(4, n), 4))))
+                sd = ob.modifiers.new("KIT_DENSITY", "SUBSURF")
+                sd.subdivision_type = "SIMPLE"
+                sd.levels = sd.render_levels = lv
+                row["density"] = f"subdivided {lv}x for folds (modifier KIT_DENSITY)"
+            grp, cnt = _ps_pin_group(ob, pin, pin_share)
+            if cnt == -1:
+                return {"error": f"pin '{pin}' is not a side (top, bottom, left, right, front, back) or a vertex group of {ob.name}"}
+            if kind == "cloth":
+                mass, ten, comp, shear, bend, damp, qual = table[key]
+                m = ob.modifiers.new("KIT_CLOTH", "CLOTH")
+                st, cs = m.settings, m.collision_settings
+                st.quality, st.mass = qual, mass
+                st.tension_stiffness, st.compression_stiffness, st.shear_stiffness, st.bending_stiffness = ten, comp, shear, bend
+                st.tension_damping, st.compression_damping, st.shear_damping, st.bending_damping = damp
+                if grp:
+                    st.vertex_group_mass = grp
+                cs.use_collision = bool(against) or self_collide
+                cs.collision_quality = 3
+                cs.distance_min = max(0.001, 0.004 * dims)
+                cs.use_self_collision = bool(self_collide)
+                if self_collide:
+                    cs.self_distance_min = max(0.001, 0.003 * dims)
+            else:
+                goal, pull, psh, bend, damp, mass = table[key]
+                m = ob.modifiers.new("KIT_SOFT", "SOFT_BODY")
+                st = m.settings
+                st.mass, st.pull, st.push, st.bend, st.damping = mass, pull, psh, bend, damp
+                st.use_goal = goal > 0 or bool(grp)
+                if grp:
+                    st.vertex_group_goal = grp
+                    st.goal_max, st.goal_min = 1.0, 0.0
+                if st.use_goal:
+                    st.goal_default = goal
+                st.use_edges = True
+                st.use_stiff_quads = True
+                st.shear = 0.6
+                st.step_min, st.step_max, st.error_threshold = 12, 300, 0.02
+            for c in against:
+                _ps_collider(c, (0.004 if kind == "cloth" else 0.03) * dims)
+            pc = m.point_cache
+            pc.frame_start, pc.frame_end = f0, f1
+            ob["kit_sim_frame"] = f0 - 1
+            row.update({"preset": key, "pinned_vertices": cnt, "colliders": [c.name for c in against], "frames": [f0, f1]})
+            out["objects"][ob.name] = row
+        if wind:
+            out["wind"] = kit_sim("wind", wind=wind, direction_deg=direction_deg, location=list(_fs_bounds(objs)[0]))
+        if bake or shape_keys:
+            for ob in objs:
+                r = _ps_run_cache(ob, _PS_BUDGET_S / len(objs))
+                out["objects"][ob.name].update(r)
+                if shape_keys and r.get("baked"):
+                    out["objects"][ob.name]["export"] = _ps_shape_keys(ob, (f0, f1), key_step, loop)
+        falls = [o.name for o in objs if out["objects"][o.name]["pinned_vertices"] == 0 and not against]
+        if falls and kind == "cloth":
+            out["warning"] = f"{falls} has no pin and nothing to land on: it falls for ever. Give pin= or collide_with="
+        out["next"] = "look(mode='frames', target=[...]) to judge the motion"
+        return out
+
+    if kind == "fracture":
+        ob = objs[0]
+        res = _ps_fracture(ob, pieces, impact, 1.0, seed, 0.0, inside_color, _PS_BUDGET_S * (0.6 if break_frame else 1.0))
+        if "error" in res:
+            return res
+        parts = [bpy.data.objects[n] for n in res["pieces"]]
+        if break_frame is None:
+            ob.hide_render = ob.hide_viewport = True
+            res["source_hidden"] = ob.name
+            res["next"] = "sim_setup(kind='rigid_body', objects=[the pieces]) to let them fall, or export them"
+            return res
+        bf = int(break_frame)
+        for o, on_from in [(ob, None)] + [(p, bf) for p in parts]:
+            for f, hidden in ((f0, on_from is not None), (bf - 1, on_from is not None), (bf, on_from is None)):
+                o.hide_render = o.hide_viewport = hidden
+                o.keyframe_insert("hide_render", frame=f)
+                o.keyframe_insert("hide_viewport", frame=f)
+        center = Vector(impact) if impact is not None else sum(_fs_bounds([ob]), Vector()) / 2
+        start = {}
+        for p in parts:
+            d = p.matrix_world.translation - center
+            start[p.name] = (d.normalized() if d.length > 1e-6 else Vector((0, 0, 1))) * float(blast) / (1.0 + d.length / max(1e-6, max(ob.dimensions)))
+        run = _ps_rigid(parts, against, ground, bf, f1, mass_kg, "convex", bounce, friction, start, substeps, True)
+        for p in parts:  # keep them hidden and still before the break
+            p.hide_render = p.hide_viewport = False
+        res["motion"] = run
+        res["breaks_at"] = bf
+        return res
+
+    # rigid_body
+    vel = Vector(push) if push is not None else None
+    return _ps_rigid(objs, against, ground, f0, f1, mass_kg, shape, bounce, friction, {o.name: vel for o in objs} if vel else {}, substeps, bake)
+
+
+def _ps_rigid(objs, against, ground, f0, f1, mass_kg, shape, bounce, friction, start, substeps, bake) -> Dict[str, Any]:
+    sc = bpy.context.scene
+    keep = sc.frame_current
+    sc.frame_set(f0)
+    shape = str(shape or "auto").lower()
+    shapes = {"auto": None, "convex": "CONVEX_HULL", "box": "BOX", "sphere": "SPHERE", "cylinder": "CYLINDER", "mesh": "MESH", "capsule": "CAPSULE", "cone": "CONE"}
+    if shape not in shapes:
+        return {"error": f"shape must be one of {list(shapes)}"}
+    lead = 3 if any(v is not None and v.length > 1e-6 for v in start.values()) else 0
+    rw = _ps_rigid_world(f0 - lead, f1, substeps)
+    fps = sc.render.fps / sc.render.fps_base
+    moved_origin = []
+    all_mesh = [o for o in sc.objects if o.type == "MESH"]
+    if ground is None:
+        ground = not against and not any(o.name.startswith("GRD_") for o in all_mesh)
+    for g in [o for o in all_mesh if o.name.startswith("GRD_") and o not in objs and o not in against]:
+        against.append(g)  # a ground is always solid
+    floor_made = None
+    if ground:
+        z = _fs_bounds(objs)[0].z
+        z = min(0.0, z) if z > -1e-3 else z
+        me = bpy.data.meshes.new("GRD_SimFloor")
+        s = 60.0 * max(max(o.dimensions) for o in objs)
+        me.from_pydata([(-s, -s, 0), (s, -s, 0), (s, s, 0), (-s, s, 0), (-s, -s, -0.1 * s), (s, -s, -0.1 * s), (s, s, -0.1 * s), (-s, s, -0.1 * s)], [],
+                       [(0, 1, 2, 3), (7, 6, 5, 4), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)])
+        old = bpy.data.objects.get("GRD_SimFloor")
+        if old:
+            _rm_remove_object(old)
+        fl = bpy.data.objects.new("GRD_SimFloor", me)
+        fl.location.z = z
+        fl.hide_render = True
+        fl.display_type = "WIRE"
+        _get_or_create_collection("COL_Sim").objects.link(fl)
+        against = against + [fl]
+        floor_made = fl.name
+    for ob in objs + against:
+        if ob.name not in rw.collection.objects:
+            rw.collection.objects.link(ob)
+    bpy.context.view_layer.update()
+    small = min(max(1e-6, min(o.dimensions)) for o in objs)
+    for ob in against:
+        rb = ob.rigid_body
+        rb.type = "PASSIVE"
+        rb.kinematic = ob.animation_data is not None and ob.animation_data.action is not None
+        # the BOX shape is centred on the origin, and the kit puts origins at the bottom: a hull sits where the mesh is
+        solid_box = len(ob.data.vertices) == 8 and len(ob.data.polygons) == 6 and min(ob.dimensions) > 0
+        rb.collision_shape = "CONVEX_HULL" if solid_box else "MESH"
+        rb.friction, rb.restitution = float(friction), float(bounce)
+        rb.use_margin, rb.collision_margin = True, 0.0 if solid_box else min(0.01, 0.02 * small)
+        if hasattr(rb, "mesh_source"):
+            rb.mesh_source = "FINAL"
+        if rb.kinematic and hasattr(rb, "use_deform"):
+            rb.use_deform = any(m.type == "ARMATURE" for m in ob.modifiers)
+    vols = {o.name: max(1e-9, abs(_ps_volume(o.data)) * abs(o.matrix_world.to_3x3().determinant())) for o in objs}
+    for ob in objs:
+        if any(abs(s - 1.0) > 1e-5 for s in ob.matrix_world.to_scale()) and ob.data.users == 1 and not ob.modifiers:
+            loc, rot, scl = ob.matrix_basis.decompose()
+            ob.data.transform(Matrix.Diagonal((*scl, 1.0)))
+            ob.scale = (1, 1, 1)
+            bpy.context.view_layer.update()
+        if _ps_center_origin(ob):
+            moved_origin.append(ob.name)
+        rb = ob.rigid_body
+        rb.type = "ACTIVE"
+        kind = shapes[shape]
+        if kind is None:
+            kind = "BOX" if len(ob.data.vertices) == 8 and len(ob.data.polygons) == 6 else "CONVEX_HULL"
+        rb.collision_shape = kind
+        rb.mass = max(0.001, float(mass_kg) if mass_kg else 600.0 * vols[ob.name])
+        rb.friction, rb.restitution = float(friction), float(bounce)
+        rb.use_margin, rb.collision_margin = True, min(0.02, 0.01 * max(1e-6, min(ob.dimensions)))
+        rb.linear_damping, rb.angular_damping = 0.04, 0.1
+        v = start.get(ob.name)
+        if lead and v is not None and v.length > 1e-6:
+            # a start speed: carry the body along by hand for a moment, then let go
+            home = ob.location.copy()
+            rb.kinematic = True
+            rb.keyframe_insert("kinematic", frame=f0 - lead)
+            rb.keyframe_insert("kinematic", frame=f0)
+            rb.kinematic = False
+            rb.keyframe_insert("kinematic", frame=f0 + 1)
+            for f in (f0 - lead, f0, f0 + 1):
+                ob.location = home + v * (f - f0) / fps
+                ob.keyframe_insert("location", frame=f)
+            _fs_set_interp(ob, "LINEAR")
+            ob.location = home
+    out: Dict[str, Any] = {"kind": "rigid_body", "bodies": len(objs), "standing": [o.name for o in against], "frames": [f0, f1]}
+    if moved_origin:
+        out["origin_moved"] = f"{len(moved_origin)} origin(s) now sit in the middle of the body, because it turns around them"
+    if floor_made:
+        out["floor"] = f"{floor_made} (invisible) was added so nothing falls for ever"
+    if bake:
+        out.update(_ps_rigid_bake(objs, f0, f1, lead, _PS_BUDGET_S))
+    else:
+        out["next"] = "play from the first frame, then sim_setup(kind='rigid_body', ..., bake=True) to write keys"
+    sc.frame_set(keep)
+    return out
+
+# --- hair_face.py ---
+"""
+Hair and faces for blender-kit v4.4.
+
+  kit_hair  hair, fur, beards and eyebrows grown from any mesh: real strands for film, chunky locks for cartoon,
+            anime and low-poly characters, or flat cards with UVs for games
+  kit_face  shapes      build face shape keys (jaw, smile, frown, pucker, brows, blink ...) from a few landmarks,
+                        or map the ones a character already has
+            expression  key happy, sad, angry, surprised, scared, disgusted, suspicious, neutral
+            lip_sync    key mouth shapes from written words, timed to the frames you give (no sound is made)
+            blink       natural blinks over a frame range
+            list
+
+Both read the subject's real size; the front of a head faces -Y.
+"""
+import math
+import random
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import bpy
+    import bmesh
+    from mathutils import Matrix, Vector
+    from mathutils.bvhtree import BVHTree as _HfBVH
+except ImportError:
+    bpy = None
+    bmesh = None
+    Matrix = None
+    Vector = None
+    _HfBVH = None
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+# style: length (x head height), strands, lift off the skin, droop, clump, curl (x length), curl turns, frizz, thickness
+_HF_STYLES = {
+    "buzz": (0.035, 9000, 0.9, 0.0, 0.0, 0.0, 0, 0.05, 1.0),
+    "short": (0.20, 7000, 0.45, 0.35, 0.45, 0.0, 0, 0.10, 1.0),
+    "medium": (0.55, 7000, 0.28, 0.9, 0.55, 0.0, 0, 0.06, 1.0),
+    "long": (1.25, 7500, 0.18, 1.5, 0.55, 0.0, 0, 0.03, 1.0),
+    "wavy": (0.90, 7000, 0.22, 1.2, 0.6, 0.030, 3, 0.03, 1.0),
+    "curly": (0.60, 7000, 0.40, 0.8, 0.8, 0.070, 5, 0.04, 1.0),
+    "afro": (0.32, 12000, 1.0, 0.0, 0.25, 0.05, 6, 0.30, 0.9),
+    "spiky": (0.34, 6000, 1.0, 0.0, 0.95, 0.0, 0, 0.03, 1.0),
+    "swept_back": (0.45, 7000, 0.35, 0.35, 0.5, 0.0, 0, 0.05, 1.0),
+    "beard": (0.16, 5000, 0.55, 0.6, 0.45, 0.02, 2, 0.12, 1.1),
+    "fur": (0.09, 20000, 0.45, 0.25, 0.35, 0.0, 0, 0.12, 1.0),
+    "long_fur": (0.28, 20000, 0.35, 0.8, 0.45, 0.0, 0, 0.12, 1.0),
+}
+
+
+def _hf_region(co, tri, nrm, region: str, lo, hi, ob) -> Tuple[Any, Optional[str]]:
+    """Weight per triangle: where hair may grow. Returns (weights, error)."""
+    mid = (co[tri[:, 0]] + co[tri[:, 1]] + co[tri[:, 2]]) / 3.0
+    size = np.maximum(hi - lo, 1e-9)
+    u = (mid - lo) / size  # 0..1 in the bounding box: x left-right, y front-back, z bottom-top
+    r = region.lower()
+    if r in ("all", "body"):
+        return np.ones(len(tri)), None
+    if r == "top":
+        return (nrm[:, 2] > 0.25).astype(float), None
+    if r == "scalp":
+        # above the ears at the sides and the back; the hairline sits higher at the front, so the face stays free
+        line = np.where(u[:, 1] < 0.42, 0.80 - 0.10 * (u[:, 1] / 0.42), 0.42 + (0.28 * np.clip((0.62 - u[:, 1]) / 0.20, 0, 1)))
+        return ((u[:, 2] > line) & (nrm[:, 2] > -0.35)).astype(float), None
+    if r in ("beard", "jaw"):
+        return ((u[:, 2] > 0.02) & (u[:, 2] < 0.34) & (u[:, 1] < 0.62) & (nrm[:, 2] < 0.75)).astype(float), None
+    if r == "upper":
+        return (u[:, 2] > 0.5).astype(float), None
+    vg = ob.vertex_groups.get(region)
+    if vg is None or len(co) != len(ob.data.vertices):
+        return None, (f"region '{region}' is not scalp, beard, top, upper, all or a vertex group of {ob.name}"
+                      + ("" if vg is None else " (the group cannot be read through its modifiers: apply them first)"))
+    w = np.zeros(len(co))
+    for v in ob.data.vertices:
+        for g in v.groups:
+            if g.group == vg.index:
+                w[v.index] = g.weight
+    return w[tri].mean(axis=1), None
+
+
+def _hf_grow(co, tri, weight, count: int, length: float, points: int, style, comb, bvh, size: float, seed: int, length_var: float):
+    """Strand points (count, points, 3): grow from the skin, bend with comb and gravity, clump, curl, stay outside."""
+    lift, droop, clump, curl, turns, frizz = style[2:8]
+    a, b, c = co[tri[:, 0]], co[tri[:, 1]], co[tri[:, 2]]
+    cr = np.cross(b - a, c - a)
+    area2 = np.linalg.norm(cr, axis=1)
+    n = cr / np.maximum(area2, 1e-12)[:, None]
+    p = area2 * weight
+    if p.sum() <= 0:
+        return None, None
+    rng = np.random.default_rng(int(seed))
+    f = np.searchsorted(np.cumsum(p) / p.sum(), rng.random(count), side="right").clip(0, len(p) - 1)
+    r1, r2 = np.sqrt(rng.random(count)), rng.random(count)
+    root = a[f] * (1 - r1)[:, None] + b[f] * (r1 * (1 - r2))[:, None] + c[f] * (r1 * r2)[:, None]
+    nor = n[f]
+    # smooth the root normals of a low-poly head with the direction from its middle
+    mid = (co.min(axis=0) + co.max(axis=0)) / 2
+    out = root - mid
+    out /= np.maximum(np.linalg.norm(out, axis=1), 1e-9)[:, None]
+    nor = nor * 0.6 + out * 0.4
+    nor /= np.maximum(np.linalg.norm(nor, axis=1), 1e-9)[:, None]
+    if isinstance(comb, str):  # "part": away from a parting in the middle and to the back, so the face stays free
+        way = np.stack([np.where(root[:, 0] >= mid[0], 1.0, -1.0), np.full(count, 0.45), np.full(count, -0.35)], axis=1)
+    else:
+        way = np.repeat(np.asarray(comb, dtype=float)[None, :], count, axis=0)
+    way /= np.maximum(np.linalg.norm(way, axis=1), 1e-9)[:, None]
+    tang = way - nor * (nor * way).sum(axis=1)[:, None]
+    tl = np.linalg.norm(tang, axis=1)
+    tang = np.where(tl[:, None] > 1e-6, tang / np.maximum(tl, 1e-6)[:, None], 0.0)
+    ln = length * rng.uniform(1.0 - length_var, 1.0, count)
+    step = ln / (points - 1)
+    P = np.zeros((count, points, 3))
+    P[:, 0] = root
+    d = nor * lift + tang * (1.0 - lift * 0.6)
+    d /= np.maximum(np.linalg.norm(d, axis=1), 1e-9)[:, None]
+    skin = 0.004 * size
+    down = np.array([0.0, 0.0, -1.0])
+    for i in range(1, points):
+        t = i / (points - 1)
+        # weight takes over early, so long hair hangs instead of standing off like a tent
+        d = d + down * droop * (0.18 + 0.62 * t) + rng.normal(0, 1, (count, 3)) * frizz * 0.5
+        d /= np.maximum(np.linalg.norm(d, axis=1), 1e-9)[:, None]
+        q = P[:, i - 1] + d * step[:, None]
+        for k in range(count):  # push out of the head, so long hair lies on it instead of passing through
+            near = bvh.find_nearest(Vector(q[k]))
+            if near[0] is None:
+                continue
+            nn = Vector(near[1])
+            gap = (Vector(q[k]) - near[0]).dot(nn)
+            want = skin * (1.0 + 2.0 * t)
+            if gap < want and near[3] < 0.6 * size:
+                v = near[0] + nn * want
+                q[k] = (v.x, v.y, v.z)
+        nd = q - P[:, i - 1]
+        nl = np.maximum(np.linalg.norm(nd, axis=1), 1e-9)
+        q = P[:, i - 1] + nd / nl[:, None] * step[:, None]
+        d = nd / nl[:, None]
+        P[:, i] = q
+    groups = None
+    if clump > 0:
+        g = max(8, count // 45)
+        lead = rng.choice(count, size=min(g, count), replace=False)
+        d2 = ((root[:, None, :] - root[lead][None, :, :]) ** 2).sum(axis=2) if count * len(lead) < 6_000_000 else None
+        if d2 is None:
+            groups = np.concatenate([((root[s: s + 2000, None, :] - root[lead][None]) ** 2).sum(axis=2).argmin(axis=1) for s in range(0, count, 2000)])
+        else:
+            groups = d2.argmin(axis=1)
+        T = (np.arange(points) / (points - 1)) ** 1.4 * clump
+        P = P * (1 - T)[None, :, None] + (P[lead[groups]] + (root - root[lead[groups]])[:, None, :] * (1 - 0.75 * T)[None, :, None]) * T[None, :, None]
+    if curl > 0 and turns:
+        phase = (rng.uniform(0, 2 * math.pi, int(groups.max()) + 1)[groups] if groups is not None else rng.uniform(0, 2 * math.pi, count))
+        ax = P[:, -1] - P[:, 0]
+        ax /= np.maximum(np.linalg.norm(ax, axis=1), 1e-9)[:, None]
+        ref = np.where(np.abs(ax[:, 2:3]) < 0.9, np.array([[0.0, 0.0, 1.0]]), np.array([[1.0, 0.0, 0.0]]))
+        e1 = np.cross(ax, ref)
+        e1 /= np.maximum(np.linalg.norm(e1, axis=1), 1e-9)[:, None]
+        e2 = np.cross(ax, e1)
+        t = np.arange(points) / (points - 1)
+        ang = 2 * math.pi * turns * t[None, :] + phase[:, None]
+        amp = curl * ln[:, None] * np.minimum(1.0, t * 4)[None, :]
+        P = P + e1[:, None, :] * (np.cos(ang) * amp)[..., None] + e2[:, None, :] * (np.sin(ang) * amp)[..., None]
+        P[:, 0] = root
+    if groups is not None or curl > 0:  # clumps and curls can dip back into the head
+        for i in range(1, points):
+            for k in range(count):
+                q = Vector(P[k, i])
+                near = bvh.find_nearest(q)
+                if near[0] is not None and near[3] < 0.6 * size and (q - near[0]).dot(near[1]) < skin:
+                    v = near[0] + near[1] * skin
+                    P[k, i] = (v.x, v.y, v.z)
+    return P, nor
+
+
+def _hf_material(name: str, color, tip, strands: bool):
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+    try:
+        mat.use_nodes = True
+    except (AttributeError, TypeError):
+        pass
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (-260, 0)
+    bsdf.inputs["Roughness"].default_value = 0.42 if strands else 0.55
+    base = _fs_color(color, (0.045, 0.022, 0.012))
+    end = _fs_color(tip, tuple(min(1.0, c * 1.7 + 0.01) for c in base))
+    nt.links.new(bsdf.outputs[0], out.inputs[0])
+    mat.diffuse_color = (*base, 1.0)
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.location = (-560, 0)
+    ramp.color_ramp.elements[0].color = (*base, 1.0)
+    ramp.color_ramp.elements[1].color = (*end, 1.0)
+    if strands:
+        info = nt.nodes.new("ShaderNodeHairInfo")
+        info.location = (-780, 0)
+        nt.links.new(info.outputs["Intercept"], ramp.inputs[0])
+    else:
+        uv = nt.nodes.new("ShaderNodeUVMap")
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(uv.outputs[0], sep.inputs[0])
+        nt.links.new(sep.outputs[1], ramp.inputs[0])
+    nt.links.new(ramp.outputs[0], bsdf.inputs["Base Color"])
+    return mat
+
+
+def _hf_locks(name: str, P, width: float, sides: int, flat: float, nor):
+    """Mesh locks or cards along the strands: thick in the first half, closing to a point (cards: flat with UVs)."""
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    uv = bm.loops.layers.uv.new("UVMap")
+    n = P.shape[1]
+    for s in range(P.shape[0]):
+        pts = [Vector(q) for q in P[s]]
+        side0 = Vector(nor[s]).cross(pts[1] - pts[0])
+        side0 = side0.normalized() if side0.length > 1e-9 else Vector((1, 0, 0))
+        rings = []
+        for i, p in enumerate(pts):
+            t = i / (n - 1)
+            tan = (pts[min(n - 1, i + 1)] - pts[max(0, i - 1)]).normalized()
+            side = (side0 - tan * side0.dot(tan))
+            side = side.normalized() if side.length > 1e-9 else side0
+            up = tan.cross(side)
+            w = width * (0.72 + 0.28 * math.sin(math.pi * min(1.0, t * 1.6))) * (1.0 - t ** 2.6) if sides > 2 else width * (1.0 - 0.55 * t ** 3)
+            if sides == 2:
+                rings.append([bm.verts.new(p - side * w), bm.verts.new(p + side * w)])
+            elif i == n - 1:
+                rings.append([bm.verts.new(p)])
+            else:
+                rings.append([bm.verts.new(p + side * (math.cos(2 * math.pi * k / sides) * w) + up * (math.sin(2 * math.pi * k / sides) * w * flat)) for k in range(sides)])
+        for i, (r0, r1) in enumerate(zip(rings[:-1], rings[1:])):
+            v0, v1 = i / (n - 1), (i + 1) / (n - 1)
+            if sides == 2:
+                f = bm.faces.new((r0[0], r0[1], r1[1], r1[0]))
+                for l, c in zip(f.loops, ((0, v0), (1, v0), (1, v1), (0, v1))):
+                    l[uv].uv = c
+                continue
+            for k in range(sides):
+                k1 = (k + 1) % sides
+                if len(r1) == 1:
+                    f = bm.faces.new((r0[k], r0[k1], r1[0]))
+                    uvs = ((k / sides, v0), ((k + 1) / sides, v0), ((k + 0.5) / sides, v1))
+                else:
+                    f = bm.faces.new((r0[k], r0[k1], r1[k1], r1[k]))
+                    uvs = ((k / sides, v0), ((k + 1) / sides, v0), ((k + 1) / sides, v1), (k / sides, v1))
+                for l, c in zip(f.loops, uvs):
+                    l[uv].uv = c
+        if sides > 2:
+            bm.faces.new(rings[0][::-1])
+    if sides > 2:
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(me)
+    bm.free()
+    return me
+
+
+def kit_hair(
+    surface: str,
+    style: str = "short",
+    region: str = "scalp",
+    output: str = "strands",
+    name: Optional[str] = None,
+    length: Optional[float] = None,
+    count: Optional[int] = None,
+    comb: Optional[List[float]] = None,
+    color: Optional[str] = None,
+    tip_color: Optional[str] = None,
+    clump: Optional[float] = None,
+    curl: Optional[float] = None,
+    droop: Optional[float] = None,
+    frizz: Optional[float] = None,
+    thickness: float = 1.0,
+    length_variation: float = 0.35,
+    points: int = 8,
+    follow: bool = True,
+    seed: int = 0,
+) -> Dict[str, Any]:
+    """Grow hair or fur from a mesh.
+
+    style: buzz, short, medium, long, wavy, curly, afro, spiky, swept_back, beard, fur, long_fur. region: scalp,
+    beard, top, upper, all or a vertex group (paint one for an exact hairline). output "strands" makes real hair
+    curves for renders, "locks" solid pointed locks for cartoon, anime and low-poly looks, "cards" flat strips
+    with UVs for a hair texture in games. length is metres; without it the head's size decides. comb is the
+    direction the hair is brushed. points = points per strand (more for tight curls). follow parents the hair to the armature's head bone, or to the mesh."""
+    if bpy is None or np is None:
+        return {"error": "hair_groom needs Blender's Python with numpy"}
+    ob = bpy.data.objects.get(surface)
+    if ob is None or ob.type != "MESH":
+        return {"error": f"surface mesh '{surface}' not found"}
+    style = str(style or "short").lower()
+    if style not in _HF_STYLES:
+        return {"error": f"unknown style '{style}'", "styles": list(_HF_STYLES)}
+    output = str(output or "strands").lower()
+    if output not in ("strands", "locks", "cards"):
+        return {"error": "output must be strands, locks or cards"}
+    st = list(_HF_STYLES[style])
+    for i, v in ((3, droop), (4, clump), (5, curl), (7, frizz)):
+        if v is not None:
+            st[i] = float(v)
+    if curl and not st[6]:
+        st[6] = 4
+    if style in ("fur", "long_fur") and region == "scalp":
+        region = "all"
+    if style == "beard" and region == "scalp":
+        region = "beard"
+    bpy.context.view_layer.update()
+    co, tri = _rm_world_arrays([ob])
+    if len(tri) == 0:
+        return {"error": "the surface has no faces"}
+    lo, hi = co.min(axis=0), co.max(axis=0)
+    size = float(hi[2] - lo[2]) if style not in ("fur", "long_fur") else float((hi - lo).max())
+    a, b, c = co[tri[:, 0]], co[tri[:, 1]], co[tri[:, 2]]
+    cr = np.cross(b - a, c - a)
+    nrm = cr / np.maximum(np.linalg.norm(cr, axis=1), 1e-12)[:, None]
+    weight, err = _hf_region(co, tri, nrm, region, lo, hi, ob)
+    if err:
+        return {"error": err}
+    if weight.sum() <= 0:
+        return {"error": f"region '{region}' holds no faces: choose another region or a vertex group"}
+    ln = float(length) if length else st[0] * size
+    n_pts = max(3, min(24, int(points)))
+    if st[6]:
+        n_pts = max(n_pts, int(st[6] * 4) + 2)
+    if output == "strands":
+        k = int(count) if count else st[1]
+        k = max(10, min(60000, k))
+    else:
+        k = int(count) if count else {"fur": 400, "long_fur": 350, "beard": 60, "buzz": 120, "short": 130}.get(style, 90)
+        k = max(3, min(3000, k))
+    way = comb if comb is not None else {"swept_back": [0, 1, 0.25], "spiky": [0, 0, 0.3], "afro": [0, 0, 0], "beard": [0, -0.2, -1], "fur": [0, 1, -0.4],
+                                         "long_fur": [0, 1, -0.6]}.get(style, "part")
+    bvh = _HfBVH.FromPolygons(co.tolist(), tri.tolist(), all_triangles=True)
+    if output != "strands":
+        st[4], st[7] = 0.0, st[7] * 0.4  # one lock is one clump
+    P, nor = _hf_grow(co, tri, weight, k, ln, n_pts, st, way, bvh, size, seed, float(length_variation))
+    if P is None:
+        return {"error": "no place to grow hair in this region"}
+    short = surface.removeprefix("SM_").removeprefix("SK_")
+    name = name or f"HAIR_{short}_{style}"
+    old = bpy.data.objects.get(name)
+    if old:
+        _fs_remove(old)
+    col = (ob.users_collection[0] if ob.users_collection else None) or _get_or_create_collection("COL_Hair")
+    # a head has 100,000 hairs; fewer strands must each be thicker to cover it
+    radius = 0.0011 * size * float(thickness) * st[8] * math.sqrt(st[1] / max(1, k)) if output == "strands" else 0.0
+    mat = _hf_material(f"MAT_{name}", color, tip_color, output == "strands")
+    report: Dict[str, Any] = {"object": name, "style": style, "region": region, "output": output, "count": k, "length_m": round(ln, 4)}
+    if output == "strands":
+        hc = bpy.data.hair_curves.new(name)
+        hc.add_curves([n_pts] * k)
+        hc.attributes["position"].data.foreach_set("vector", P.astype(np.float32).ravel())
+        rad = hc.attributes.get("radius") or hc.attributes.new("radius", "FLOAT", "POINT")
+        taper = radius * (1.0 - 0.85 * (np.arange(n_pts) / (n_pts - 1)) ** 2)
+        rad.data.foreach_set("value", np.tile(taper, k).astype(np.float32))
+        hc.surface = ob
+        hc.materials.append(mat)
+        new = bpy.data.objects.new(name, hc)
+        report["points"] = n_pts * k
+        try:
+            bpy.context.scene.render.hair_type = "STRIP"
+        except (AttributeError, TypeError):
+            pass
+    else:
+        width = float(thickness) * min(size * {"fur": 0.018, "long_fur": 0.03, "beard": 0.045, "buzz": 0.03}.get(style, 0.075), 0.24 * ln)
+        me = _hf_locks(name, P, width, 2 if output == "cards" else 5, 0.45, nor)
+        me.materials.append(mat)
+        for p in me.polygons:
+            p.use_smooth = True
+        new = bpy.data.objects.new(name, me)
+        report["tris"] = sum(len(p.vertices) - 2 for p in me.polygons)
+        if output == "cards":
+            report["next"] = "give MAT_ a strand texture with alpha: UV v runs from root (0) to tip (1)"
+    col.objects.link(new)
+    if follow:
+        arm = next((m.object for m in ob.modifiers if m.type == "ARMATURE" and m.object), None)
+        bone = None
+        if arm is not None:
+            top = Vector(((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, hi[2]))
+            named = [b for b in arm.data.bones if "head" in b.name.lower()]
+            bone = named[0] if named else min(arm.data.bones, key=lambda b: ((arm.matrix_world @ b.tail_local) - top).length)
+        if bone is not None and style not in ("fur", "long_fur"):
+            new.parent, new.parent_type, new.parent_bone = arm, "BONE", bone.name
+            bpy.context.view_layer.update()
+            new.matrix_parent_inverse = (arm.matrix_world @ arm.pose.bones[bone.name].matrix @ Matrix.Translation((0, bone.length, 0))).inverted()
+            report["follows"] = f"bone {bone.name}"
+        else:
+            new.parent = ob
+            new.matrix_parent_inverse = ob.matrix_world.inverted()
+            report["follows"] = ob.name
+    # the claim "it lies on the head" is measured, not assumed
+    ends = P[:: max(1, k // 400), 1:].reshape(-1, 3)
+    deep = sum(1 for q in ends if (lambda h: h[0] is not None and (Vector(q) - h[0]).dot(h[1]) < -0.01 * size and h[3] < 0.5 * size)(bvh.find_nearest(Vector(q))))
+    report["inside_the_mesh_pct"] = round(100.0 * deep / max(1, len(ends)), 1)
+    return report
+
+
+# ---------------------------------------------------------------------------------------------- faces
+# the shapes this tool builds, and names other rigs use for the same thing (ARKit, VRM, visemes)
+_HF_SHAPES = {
+    "jaw_open": ("jawopen", "jaw_open", "mouthopen", "mouth_open", "aa", "a", "viseme_aa", "open"),
+    "mouth_wide": ("mouthstretch", "mouth_wide", "i", "ih", "viseme_i", "ee"),
+    "mouth_pucker": ("mouthpucker", "mouth_pucker", "u", "ou", "viseme_u", "kiss"),
+    "mouth_press": ("mouthclose", "mouthpress", "mouth_press", "viseme_pp", "mbp"),
+    "lip_lower_in": ("mouthrolllower", "viseme_ff", "fv", "lip_lower_in"),
+    "smile_L": ("mouthsmileleft", "mouthsmile_l", "smile_l"), "smile_R": ("mouthsmileright", "mouthsmile_r", "smile_r"),
+    "frown_L": ("mouthfrownleft", "mouthfrown_l", "frown_l"), "frown_R": ("mouthfrownright", "mouthfrown_r", "frown_r"),
+    "brow_up_L": ("browouterupleft", "browup_l", "brow_up_l"), "brow_up_R": ("browouterupright", "browup_r", "brow_up_r"),
+    "brow_down_L": ("browdownleft", "browdown_l", "brow_down_l"), "brow_down_R": ("browdownright", "browdown_r", "brow_down_r"),
+    "brow_sad": ("browinnerup", "brow_sad", "sad"),
+    "blink_L": ("eyeblinkleft", "blink_l", "eyeblink_l"), "blink_R": ("eyeblinkright", "blink_r", "eyeblink_r"),
+    "eye_wide_L": ("eyewideleft", "eyewide_l", "eye_wide_l"), "eye_wide_R": ("eyewideright", "eyewide_r", "eye_wide_r"),
+    "nose_wrinkle": ("nosesneerleft", "nose_wrinkle", "sneer"),
+}
+_HF_EXPRESSIONS = {
+    "neutral": {},
+    "happy": {"smile_L": 0.85, "smile_R": 0.85, "brow_up_L": 0.25, "brow_up_R": 0.25, "blink_L": 0.15, "blink_R": 0.15, "jaw_open": 0.12},
+    "sad": {"frown_L": 0.7, "frown_R": 0.7, "brow_sad": 0.85, "blink_L": 0.25, "blink_R": 0.25},
+    "angry": {"brow_down_L": 0.95, "brow_down_R": 0.95, "frown_L": 0.45, "frown_R": 0.45, "mouth_press": 0.4, "nose_wrinkle": 0.5, "blink_L": 0.1, "blink_R": 0.1},
+    "surprised": {"brow_up_L": 1.0, "brow_up_R": 1.0, "eye_wide_L": 0.9, "eye_wide_R": 0.9, "jaw_open": 0.65, "mouth_pucker": 0.25},
+    "scared": {"brow_sad": 0.9, "brow_up_L": 0.5, "brow_up_R": 0.5, "eye_wide_L": 1.0, "eye_wide_R": 1.0, "mouth_wide": 0.6, "jaw_open": 0.25},
+    "disgusted": {"nose_wrinkle": 1.0, "brow_down_L": 0.5, "brow_down_R": 0.5, "frown_L": 0.6, "frown_R": 0.4, "blink_L": 0.3, "blink_R": 0.3},
+    "suspicious": {"brow_down_L": 0.7, "brow_up_R": 0.7, "blink_L": 0.35, "blink_R": 0.2, "mouth_press": 0.5},
+}
+# mouth shapes for speech: which face shapes make them
+_HF_VISEMES = {
+    "rest": {}, "AA": {"jaw_open": 0.75}, "E": {"jaw_open": 0.4, "mouth_wide": 0.45}, "I": {"jaw_open": 0.2, "mouth_wide": 0.75},
+    "O": {"jaw_open": 0.5, "mouth_pucker": 0.55}, "U": {"jaw_open": 0.2, "mouth_pucker": 0.9}, "MBP": {"mouth_press": 0.8},
+    "FV": {"jaw_open": 0.1, "lip_lower_in": 0.85}, "L": {"jaw_open": 0.32, "mouth_wide": 0.15}, "S": {"jaw_open": 0.1, "mouth_wide": 0.35},
+}
+_HF_LETTERS = {**dict.fromkeys("a", "AA"), **dict.fromkeys("e", "E"), **dict.fromkeys("iy", "I"), **dict.fromkeys("o", "O"), **dict.fromkeys("uw", "U"),
+               **dict.fromkeys("mbp", "MBP"), **dict.fromkeys("fv", "FV"), **dict.fromkeys("ltdnr", "L"), **dict.fromkeys("sczjkgxhq", "S")}
+_HF_PAIRS = {"oo": "U", "ee": "I", "ou": "O", "ea": "I", "ai": "AA", "au": "AA", "sh": "S", "ch": "S", "th": "L", "ng": "S", "ny": "L", "ph": "FV", "wh": "U", "ck": "S", "ll": "L", "ss": "S"}
+
+
+def _hf_find_shapes(ob) -> Dict[str, List[str]]:
+    """Which of our shapes this mesh already has, under our names or under another rig's."""
+    sk = ob.data.shape_keys
+    if sk is None:
+        return {}
+    have = {k.name.lower().replace(" ", "").split(".")[-1]: k.name for k in sk.key_blocks}
+    out = {}
+    for ours, names in _HF_SHAPES.items():
+        hits = [have[n] for n in (ours.lower(),) + names if n in have]
+        if hits:
+            out[ours] = hits[:1]
+    return out
+
+
+def _hf_speech(text: str) -> List[Tuple[str, float]]:
+    """Words -> (mouth shape, relative time). Works for English and Indonesian spelling well enough to read as speech."""
+    out: List[Tuple[str, float]] = []
+    low = text.lower()
+    i = 0
+    while i < len(low):
+        ch = low[i]
+        if ch in ".!?":
+            out.append(("rest", 3.5))
+        elif ch in ",;:\u2014-":
+            out.append(("rest", 1.8))
+        elif ch.isspace():
+            if out and out[-1][0] != "rest":
+                out.append(("rest", 0.25))
+        elif low[i: i + 2] in _HF_PAIRS:
+            v = _HF_PAIRS[low[i: i + 2]]
+            out.append((v, 1.25 if v in ("AA", "E", "I", "O", "U") else 0.7))
+            i += 1
+        elif ch in _HF_LETTERS:
+            v = _HF_LETTERS[ch]
+            if ch == "e" and (i + 1 >= len(low) or not low[i + 1].isalpha()) and i > 1 and low[i - 1].isalpha() and any(x in "aiou" for x in low[max(0, i - 4): i]):
+                pass  # the silent e of "name"
+            else:
+                out.append((v, 1.0 if v in ("AA", "E", "I", "O", "U") else 0.6))
+        i += 1
+    merged: List[Tuple[str, float]] = []
+    for v, t in out:
+        if merged and merged[-1][0] == v:
+            merged[-1] = (v, merged[-1][1] + t * 0.6)
+        else:
+            merged.append((v, t))
+    return merged
+
+
+def _hf_key(kb, frame: float, value: float) -> None:
+    kb.value = max(kb.slider_min, min(kb.slider_max, value))
+    kb.keyframe_insert("value", frame=frame)
+
+
+def _hf_smooth(sk, names, f0: float, f1: float) -> None:
+    want = {f'key_blocks["{n}"].value' for n in names}
+    for fc in _op_fcurves(sk):
+        if fc.data_path in want:
+            for kp in fc.keyframe_points:
+                if f0 - 1 <= kp.co.x <= f1 + 1:
+                    kp.interpolation = "BEZIER"
+                    kp.handle_left_type = kp.handle_right_type = "AUTO_CLAMPED"
+            fc.update()
+
+
+def _hf_clear(sk, names, f0: float, f1: float) -> None:
+    want = {f'key_blocks["{n}"].value' for n in names}
+    for fc in _op_fcurves(sk):
+        if fc.data_path in want:
+            for kp in reversed([k for k in fc.keyframe_points if f0 - 0.01 <= k.co.x <= f1 + 0.01]):
+                fc.keyframe_points.remove(kp, fast=True)
+            fc.update()
+
+
+def _hf_build_shapes(ob, lm: Dict[str, Any], only: Optional[List[str]]) -> Dict[str, Any]:
+    """Shape keys from landmarks (world metres): soft pushes around the mouth, brows and eyes."""
+    need = [k for k in ("mouth_left", "mouth_right") if k not in lm]
+    if need:
+        return {"error": f"landmarks missing: {need}. Give mouth_left, mouth_right, and for brows and blinks eye_left, eye_right "
+                         "(brow_left, brow_right, chin if they are unusual), as world [x, y, z]; left is the character's left (+X)"}
+    me = ob.data
+    inv = ob.matrix_world.inverted()
+    co = np.empty(len(me.vertices) * 3, dtype=np.float32)
+    (me.shape_keys.reference_key.data if me.shape_keys else me.vertices).foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64)
+    mw = np.array(ob.matrix_world)
+    W = co @ mw[:3, :3].T + mw[:3, 3]
+    ml, mr = np.array(lm["mouth_left"], float), np.array(lm["mouth_right"], float)
+    if ml[0] < mr[0]:
+        ml, mr = mr, ml
+    m = (ml + mr) / 2
+    half = max(1e-6, np.linalg.norm(ml - mr) / 2)
+    eyes = {}
+    for side, key in (("L", "eye_left"), ("R", "eye_right")):
+        if key in lm:
+            eyes[side] = np.array(lm[key], float)
+    if len(eyes) == 2 and eyes["L"][0] < eyes["R"][0]:
+        eyes["L"], eyes["R"] = eyes["R"], eyes["L"]
+    gap = np.linalg.norm(eyes["L"] - eyes["R"]) if len(eyes) == 2 else half * 2.4
+    er = float(lm.get("eye_radius", 0.24 * gap))
+    chin = np.array(lm["chin"], float) if "chin" in lm else m + np.array([0, 0.1 * half, -1.35 * half])
+    drop = max(1e-6, m[2] - chin[2])
+
+    def near(p, rx, ry=None, rz=None):
+        ry, rz = ry or rx, rz or rx
+        d = (W - p) / np.array([rx, ry, rz])
+        return np.exp(-(d ** 2).sum(axis=1) * 1.6)
+
+    front = 1.0 / (1.0 + np.exp((W[:, 1] - (m[1] + 1.6 * half)) / (0.25 * half)))  # only the front of the head moves
+    x, z = W[:, 0] - m[0], W[:, 2] - m[2]
+    shapes: Dict[str, Any] = {}
+
+    def add(name, disp):
+        if (only is None or name in only) and float(np.abs(disp).max()) > 1e-7:
+            shapes[name] = disp
+
+    zero = np.zeros_like(W)
+    # jaw: everything under the mouth line swings down and a little back, strongest at the middle
+    below = 1.0 / (1.0 + np.exp((z + 0.02 * half) / (0.045 * half)))
+    wide = np.exp(-(x / (1.45 * half)) ** 4)
+    under = np.clip(1.0 - np.maximum(0.0, -(z + drop * 1.15)) / (0.8 * drop), 0, 1)
+    jaw = below * wide * under * front
+    d = zero.copy()
+    d[:, 2], d[:, 1] = -0.62 * half * jaw, 0.10 * half * jaw
+    upper = np.exp(-((z - 0.16 * half) / (0.20 * half)) ** 2) * np.exp(-(x / (0.8 * half)) ** 2) * front * (1 - below)
+    d[:, 2] += 0.07 * half * upper
+    add("jaw_open", d)
+    lips = near(m, 1.25 * half, 1.2 * half, 0.42 * half) * front
+    d = zero.copy()
+    d[:, 0] = np.sign(x) * np.minimum(1.0, np.abs(x) / half) * 0.24 * half * lips
+    d[:, 1] = 0.06 * half * lips
+    add("mouth_wide", d)
+    d = zero.copy()
+    d[:, 0], d[:, 1] = -0.42 * x * lips, -0.30 * half * lips * np.exp(-(x / (0.7 * half)) ** 2)
+    add("mouth_pucker", d)
+    d = zero.copy()
+    d[:, 2] = -np.clip(z, -0.3 * half, 0.3 * half) * 0.55 * lips
+    d[:, 1] = 0.05 * half * lips
+    add("mouth_press", d)
+    low = np.exp(-((z + 0.14 * half) / (0.16 * half)) ** 2) * np.exp(-(x / (0.75 * half)) ** 2) * front
+    d = zero.copy()
+    d[:, 2], d[:, 1] = 0.16 * half * low, 0.12 * half * low
+    add("lip_lower_in", d)
+    for side, corner, sg in (("L", ml, 1.0), ("R", mr, -1.0)):
+        w = near(corner, 0.75 * half, 0.9 * half, 0.6 * half) * front
+        d = zero.copy()
+        d[:, 0], d[:, 2], d[:, 1] = sg * 0.20 * half * w, 0.30 * half * w, 0.06 * half * w
+        cheek = near(corner + np.array([sg * 0.45 * half, 0, 0.75 * half]), 0.6 * half) * front
+        d[:, 2] += 0.10 * half * cheek
+        add(f"smile_{side}", d)
+        d = zero.copy()
+        d[:, 0], d[:, 2] = sg * 0.06 * half * w, -0.27 * half * w
+        add(f"frown_{side}", d)
+    for side, e in eyes.items():
+        sg = 1.0 if side == "L" else -1.0
+        brow = np.array(lm.get("brow_left" if side == "L" else "brow_right", e + np.array([0, 0, 1.35 * er])), float)
+        w = near(brow, 1.5 * er, 2.0 * er, 0.75 * er) * front
+        inner = w * np.exp(-np.maximum(0, sg * (W[:, 0] - e[0])) / (0.8 * er))
+        d = zero.copy()
+        d[:, 2] = 0.42 * er * w
+        add(f"brow_up_{side}", d)
+        d = zero.copy()
+        d[:, 2], d[:, 0] = -0.42 * er * inner, -sg * 0.14 * er * inner
+        add(f"brow_down_{side}", d)
+        up = near(e, 1.15 * er, 1.6 * er, 1.15 * er) * front
+        dx, dz = (W[:, 0] - e[0]) / er, W[:, 2] - e[2]
+        # lids: everything around the opening closes onto one line below the middle, where real lids meet; the
+        # skin above and below follows less and less
+        h = float(lm.get("eye_open", 0.75 * er))
+        line = -0.45 * h * (1.0 - np.clip((dx / 1.25) ** 2, 0, 1))
+        reach = np.clip((2.3 * h - np.abs(dz)) / (1.15 * h), 0, 1)
+        reach = reach * reach * (3 - 2 * reach) / (1.0 + (dx / 1.55) ** 8) * front
+        d = zero.copy()
+        d[:, 2] = (line - np.clip(dz, -1.1 * h, 1.1 * h)) * reach
+        d[:, 1] = -0.10 * er * reach * np.exp(-(dz / h) ** 2)
+        add(f"blink_{side}", d)
+        d = zero.copy()
+        d[:, 2] = np.where(dz > 0.15 * er, 0.20 * er, 0.0) * up
+        add(f"eye_wide_{side}", d)
+    if len(eyes) == 2:
+        mid = (eyes["L"] + eyes["R"]) / 2 + np.array([0, 0, 1.25 * er])
+        w = near(mid, 0.8 * gap / 2 + er, 2 * er, 0.8 * er) * front
+        d = zero.copy()
+        d[:, 2] = 0.50 * er * w * np.exp(-((W[:, 0] - mid[0]) / (0.55 * gap)) ** 2)
+        add("brow_sad", d)
+        nose = (eyes["L"] + eyes["R"] + 2 * m) / 4
+        w = near(nose, 0.5 * gap, 1.5 * er, 0.8 * er) * front
+        d = zero.copy()
+        d[:, 2] = 0.16 * er * w
+        add("nose_wrinkle", d)
+    if ob.data.shape_keys is None:
+        ob.shape_key_add(name="Basis", from_mix=False)
+    blocks = ob.data.shape_keys.key_blocks
+    r_inv = np.array(inv)[:3, :3]
+    moved = {}
+    for name, disp in shapes.items():
+        kb = blocks.get(name) or ob.shape_key_add(name=name, from_mix=False)
+        kb.data.foreach_set("co", (co + disp @ r_inv.T).astype(np.float32).ravel())
+        kb.value = 0.0
+        moved[name] = {"vertices": int((np.linalg.norm(disp, axis=1) > 0.02 * half).sum()), "max_move_m": round(float(np.linalg.norm(disp, axis=1).max()), 5)}
+    ob.data.update()
+    thin = [k for k, v in moved.items() if v["vertices"] < 6]
+    out: Dict[str, Any] = {"object": ob.name, "shapes": moved}
+    if thin:
+        out["warning"] = f"{thin} move fewer than 6 vertices: the mesh is too coarse there, add loops around the mouth and eyes"
+    if len(eyes) < 2:
+        out["note"] = "no eye landmarks, so no brow and blink shapes"
+    out["next"] = "look(views=['front']) with one shape at 1.0 at a time; smooth or redraw a shape that looks wrong"
+    return out
+
+
+def kit_face(
+    action: str = "list",
+    obj_name: str = "",
+    landmarks: Optional[Dict[str, Any]] = None,
+    shapes: Optional[List[str]] = None,
+    expression: Optional[str] = None,
+    strength: float = 1.0,
+    frame: Optional[int] = None,
+    frames: Optional[List[int]] = None,
+    ease_frames: int = 6,
+    text: Optional[str] = None,
+    openness: float = 1.0,
+    every_s: float = 3.5,
+    eye_objects: Optional[List[str]] = None,
+    seed: int = 0,
+) -> Dict[str, Any]:
+    """Face shapes, expressions, speech and blinks on a mesh with shape keys. See the module text."""
+    if bpy is None or np is None:
+        return {"error": "anim_face needs Blender's Python with numpy"}
+    action = str(action or "list").lower()
+    if action == "list":  # a word that belongs to one action says by itself what is wanted
+        action = "expression" if expression else "lip_sync" if text else "shapes" if landmarks else action
+    ob = bpy.data.objects.get(obj_name)
+    if ob is None or ob.type != "MESH":
+        return {"error": f"mesh '{obj_name}' not found"}
+    sc = bpy.context.scene
+    if action == "shapes":
+        have = _hf_find_shapes(ob)
+        if not landmarks:
+            if len(have) >= 5:
+                return {"object": ob.name, "already_there": have, "missing": [k for k in _HF_SHAPES if k not in have],
+                        "next": "use action='expression' or 'lip_sync' with these"}
+            return {"error": "no face shapes on this mesh yet: give landmarks (mouth_left, mouth_right, eye_left, eye_right in world metres)"}
+        return _hf_build_shapes(ob, landmarks, shapes)
+    have = _hf_find_shapes(ob)
+    if action == "list":
+        return {"object": ob.name, "shapes": have, "missing": [k for k in _HF_SHAPES if k not in have], "expressions": list(_HF_EXPRESSIONS)}
+    sk = ob.data.shape_keys
+    fps = sc.render.fps / sc.render.fps_base
+
+    def blocks(names_vals: Dict[str, float]) -> Dict[str, float]:
+        return {have[k][0]: v for k, v in names_vals.items() if k in have}
+
+    if action == "expression":
+        key = str(expression or "").lower()
+        if key not in _HF_EXPRESSIONS:
+            return {"error": f"unknown expression '{expression}'", "expressions": list(_HF_EXPRESSIONS)}
+        if sk is None or not have:
+            return {"error": "the mesh has no face shapes: run action='shapes' first"}
+        want = blocks(_HF_EXPRESSIONS[key])
+        if key != "neutral" and not want:
+            return {"error": f"none of the shapes for '{key}' exist on this mesh", "needs": list(_HF_EXPRESSIONS[key])}
+        f = int(frame if frame is not None else sc.frame_current)
+        # every expression shape gets a key, so the last expression fades out while the new one comes in
+        mouth_talk = {have[k][0] for k in ("jaw_open", "mouth_wide", "mouth_pucker", "mouth_press", "lip_lower_in") if k in have}
+        used = {have[k][0] for e in _HF_EXPRESSIONS.values() for k in e if k in have} - (mouth_talk - set(want))
+        ease = max(1, int(ease_frames))
+        for n in used:
+            kb = sk.key_blocks[n]
+            sc.frame_set(f - ease)
+            _hf_key(kb, f - ease, kb.value)
+        for n in used:
+            _hf_key(sk.key_blocks[n], f, want.get(n, 0.0) * float(strength))
+        _hf_smooth(sk, used, f - ease, f)
+        _fs_action_name(sk, f"AN_{ob.name}_face")
+        sc.frame_set(f)
+        return {"object": ob.name, "expression": key, "frame": f, "from_frame": f - ease, "values": {k: round(v * strength, 2) for k, v in want.items()},
+                "missing": [k for k in _HF_EXPRESSIONS[key] if k not in have]}
+
+    if action == "blink":
+        f0, f1 = (int(frames[0]), int(frames[1])) if frames else (sc.frame_start, sc.frame_end)
+        eyes = [bpy.data.objects.get(n) for n in (eye_objects or [])]
+        lids = [have[k][0] for k in ("blink_L", "blink_R") if k in have]
+        if not lids and not [e for e in eyes if e]:
+            return {"error": "no blink shapes: run action='shapes' with eye landmarks, or name separate eye objects in eye_objects"}
+        rnd = random.Random(int(seed))
+        times, f = [], f0 + rnd.uniform(0.3, 0.8) * every_s * fps
+        while f < f1 - 4:
+            times.append(int(f))
+            f += max(0.9, rnd.gauss(every_s, every_s * 0.35)) * fps
+        k = fps / 24.0
+        for t in times:
+            steps = ((t, 0.0), (t + 2 * k, 1.0), (t + 3 * k, 1.0), (t + 7 * k, 0.0))
+            for n in lids:
+                rest = sk.key_blocks[n].value if False else 0.0
+                for fr, v in steps:
+                    _hf_key(sk.key_blocks[n], fr, max(rest, v))
+            for e in [e for e in eyes if e]:
+                z0 = e.get("kit_open_z", e.scale.z)
+                e["kit_open_z"] = z0
+                for fr, v in steps:
+                    e.scale.z = z0 * (1.0 - 0.93 * v)
+                    e.keyframe_insert("scale", index=2, frame=fr)
+        if lids:
+            _hf_smooth(sk, lids, f0, f1)
+            _fs_action_name(sk, f"AN_{ob.name}_face")
+        return {"object": ob.name, "blinks": len(times), "frames": times, "lids": lids or [e.name for e in eyes if e]}
+
+    if action != "lip_sync":
+        return {"error": "action must be shapes, expression, lip_sync, blink or list"}
+    if not text or not str(text).strip():
+        return {"error": "lip_sync needs text: the words that are spoken"}
+    if "jaw_open" not in have:
+        return {"error": "the mesh has no mouth shapes: run action='shapes' first (jaw_open at least)"}
+    seq = _hf_speech(str(text))
+    while seq and seq[-1][0] == "rest":
+        seq.pop()
+    if not seq:
+        return {"error": "no letters to speak in that text"}
+    total = sum(t for _, t in seq)
+    f0 = int(frames[0]) if frames else int(frame if frame is not None else sc.frame_current)
+    f1 = int(frames[1]) if frames and len(frames) > 1 else int(round(f0 + total * 0.085 * fps))
+    if f1 <= f0 + 2:
+        return {"error": "frames is too short for this text"}
+    per = (f1 - f0) / total
+    # sounds closer together than two frames only make the mouth buzz: keep the longer one, but never lose a closed mouth
+    events, t = [], 0.0
+    for v, dur in seq:
+        events.append([f0 + (t + dur / 2) * per, v, dur])
+        t += dur
+    kept: List[List[Any]] = []
+    for e in events:
+        if kept and e[0] - kept[-1][0] < 2.0:
+            if (e[1] == "MBP" and kept[-1][1] != "MBP") or (e[2] > kept[-1][2] and kept[-1][1] != "MBP"):
+                kept[-1] = e
+            continue
+        kept.append(e)
+    names = sorted({have[k][0] for vis in _HF_VISEMES.values() for k in vis if k in have})
+    _hf_clear(sk, names, f0 - 3, f1 + 4)
+    for n in names:
+        _hf_key(sk.key_blocks[n], f0 - 2, 0.0)
+        _hf_key(sk.key_blocks[n], f1 + 3, 0.0)
+    for fr, v, _ in kept:
+        vals = blocks(_HF_VISEMES[v])
+        for n in names:
+            _hf_key(sk.key_blocks[n], round(fr, 2), vals.get(n, 0.0) * float(openness))
+    _hf_smooth(sk, names, f0 - 3, f1 + 4)
+    _fs_action_name(sk, f"AN_{ob.name}_face")
+    for n in names:
+        sk.key_blocks[n].value = 0.0
+    return {"object": ob.name, "text": str(text)[:120], "frames": [f0, f1], "seconds": round((f1 - f0) / fps, 2), "mouth_keys": len(kept),
+            "shapes_used": names, "missing": [k for k in ("mouth_wide", "mouth_pucker", "mouth_press", "lip_lower_in") if k not in have],
+            "note": "timed from the spelling, no sound is made. With a recording: give frames=[first, last] of each sentence"}
+
+# --- render_jobs.py ---
+"""
+Final pictures and film for blender-kit v4.4.
+
+  kit_render_output  setup   write size, frame rate, engine, samples, colour and grade into the scene
+                     start   render a still, a shot or the whole timeline in a second, invisible Blender, so the
+                             window stays usable and no call runs into a time limit
+                     status  progress, time left, and a check of every frame (black, blown out, nothing moves)
+                     cancel  stop a job; starting it again carries on where it stopped
+                     edit    cut rendered shots together: cuts, crossfades, fades, titles -> one MP4
+                     sprites one object seen from N directions over some frames -> one sprite sheet with a JSON
+
+Frames are written one by one as PNG (or EXR) and turned into a video at the end, so a crash never costs the film.
+"""
+import array
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    import bpy
+except ImportError:
+    bpy = None
+
+_RJ_PROCS: Dict[str, Any] = {}
+# quality: share of the full size, EEVEE samples, Cycles samples
+_RJ_QUALITY = {"draft": (0.35, 8, 16), "preview": (0.5, 24, 48), "final": (1.0, 64, 160), "master": (1.0, 128, 512)}
+_RJ_ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080), "4:5": (1080, 1350), "2.39:1": (2048, 858),
+               "4:3": (1440, 1080), "4k": (3840, 2160)}
+# colour grades in scene-linear light: gain and gamma tint, saturation, contrast, bloom strength, vignette
+_RJ_GRADES = {
+    "clean": {"sat": 1.0, "con": 0.0, "bloom": 0.0, "vig": 0.0},
+    "cinematic": {"gain": (1.05, 1.0, 0.94), "gamma": (0.97, 1.0, 1.04), "sat": 1.04, "con": 3.0, "bloom": 0.15, "vig": 0.25},
+    "teal_orange": {"gain": (1.12, 1.0, 0.86), "gamma": (0.90, 1.01, 1.10), "sat": 1.12, "con": 4.0, "bloom": 0.12, "vig": 0.25},
+    "warm": {"gain": (1.10, 1.0, 0.86), "sat": 1.05, "con": 1.0, "bloom": 0.15, "vig": 0.15},
+    "cold": {"gain": (0.90, 0.99, 1.12), "sat": 0.92, "con": 2.0, "bloom": 0.08, "vig": 0.2},
+    "noir": {"sat": 0.0, "con": 9.0, "bloom": 0.1, "vig": 0.45},
+    "vintage": {"gain": (1.08, 1.0, 0.84), "gamma": (1.05, 1.0, 0.95), "sat": 0.78, "con": -2.0, "bloom": 0.2, "vig": 0.4},
+    "horror": {"gain": (0.90, 1.04, 0.96), "gamma": (0.94, 1.02, 1.0), "sat": 0.62, "con": 6.0, "bloom": 0.05, "vig": 0.5},
+    "dreamy": {"gain": (1.05, 1.0, 1.04), "sat": 1.05, "con": -3.0, "bloom": 0.55, "vig": 0.0},
+    "neon": {"gain": (1.04, 0.97, 1.08), "sat": 1.28, "con": 4.0, "bloom": 0.6, "vig": 0.3},
+}
+
+_RJ_RUNNER = r'''
+# Written by blender-kit render_output. Renders one job in a Blender without a window.
+import json, os, shutil, sys, threading, time, traceback
+JOB_FILE = sys.argv[-1]
+with open(JOB_FILE, encoding="utf-8") as fh:
+    JOB = json.load(fh)
+DIR = os.path.dirname(os.path.abspath(JOB_FILE))
+STATE = {"state": "starting", "done": 0, "total": 0, "frames": {}, "started": time.time(), "warnings": [], "pid": os.getpid()}
+LOCK = threading.Lock()
+
+def save(**kw):
+    with LOCK:
+        STATE.update(kw)
+        STATE["beat"] = time.time()
+        tmp = os.path.join(DIR, "progress.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(STATE, fh)
+        for _ in range(20):  # Windows refuses to replace a file that is being read
+            try:
+                os.replace(tmp, os.path.join(DIR, "progress.json"))
+                break
+            except OSError:
+                time.sleep(0.05)
+
+def beat():
+    while STATE["state"] in ("starting", "rendering", "encoding"):
+        time.sleep(4)
+        if STATE["state"] in ("starting", "rendering", "encoding"):
+            save()
+
+save()
+threading.Thread(target=beat, daemon=True).start()
+import bpy
+
+def cancelled():
+    return os.path.exists(os.path.join(DIR, "cancel"))
+
+def stats(path):
+    import numpy as np
+    img = bpy.data.images.load(path, check_existing=False)
+    w, h = img.size
+    px = np.empty(w * h * 4, dtype=np.float32)
+    img.pixels.foreach_get(px)
+    bpy.data.images.remove(img)
+    step = max(1, int((w * h / 60000) ** 0.5))
+    px = px.reshape(h, w, 4)[::step, ::step]
+    lum = px[..., 0] * 0.2126 + px[..., 1] * 0.7152 + px[..., 2] * 0.0722
+    if px[..., 3].min() < 0.5 and px[..., 3].max() > 0.5:
+        lum = lum[px[..., 3] > 0.5]
+    return lum, {"mean": round(float(lum.mean()), 4), "std": round(float(lum.std()), 4), "clipped": round(float((lum > 0.985).mean()), 4)}
+
+def gpu():
+    """Use the graphics card for Cycles when there is one."""
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        for kind in ("OPTIX", "CUDA", "HIP", "METAL", "ONEAPI"):
+            try:
+                prefs.compute_device_type = kind
+            except TypeError:
+                continue
+            prefs.get_devices()
+            cards = [d for d in prefs.devices if d.type == kind]
+            if cards:
+                for d in prefs.devices:
+                    d.use = d.type == kind
+                return kind
+        prefs.compute_device_type = "NONE"
+    except Exception:
+        pass
+    return None
+
+def shoot(sc):
+    """Render the picture; a build without the denoiser gets one more try with it switched off."""
+    try:
+        bpy.ops.render.render(write_still=True)
+    except RuntimeError as exc:
+        if "enois" not in str(exc) or not hasattr(sc, "cycles"):
+            raise
+        sc.cycles.use_denoising = False
+        save(note="this Blender has no denoiser: rendered without it, so use more samples")
+        bpy.ops.render.render(write_still=True)
+
+def video_settings(sc, path, crf):
+    im = sc.render.image_settings
+    if hasattr(im, "media_type"):
+        im.media_type = "VIDEO"
+    im.file_format = "FFMPEG"
+    ff = sc.render.ffmpeg
+    ff.format, ff.codec, ff.constant_rate_factor, ff.ffmpeg_preset = "MPEG4", "H264", crf, "GOOD"
+    ff.audio_codec = "NONE"
+    ff.gopsize = 12
+    sc.render.filepath = path
+
+def plain(sc, w, h, fps):
+    """An empty scene for the video editor whose colours pass through unchanged."""
+    sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = w - w % 2, h - h % 2, 100
+    sc.render.fps, sc.render.fps_base = fps[0], fps[1]
+    sc.view_settings.view_transform, sc.view_settings.exposure, sc.view_settings.gamma = "Standard", 0.0, 1.0
+    try:
+        sc.view_settings.look = "None"
+        sc.sequencer_colorspace_settings.name = "sRGB"
+    except TypeError:
+        pass
+    sc.render.use_sequencer, sc.render.use_compositing = True, False
+    se = sc.sequence_editor_create()
+    return se.strips if hasattr(se, "strips") else se.sequences
+
+def add_images(strips, name, files, channel, start):
+    st = strips.new_image(name, files[0], channel, start, fit_method="FIT")
+    for f in files[1:]:
+        st.elements.append(os.path.basename(f))
+    return st
+
+def place(st, start, length):
+    """Exact start and end of a strip, whatever the property is called in this version."""
+    try:
+        st.frame_final_start, st.frame_final_end = start, start + length
+    except AttributeError:
+        st.left_handle, st.right_handle = start, start + length
+
+def effect(strips, name, kind, channel, start, end, a=None, b=None):
+    # the names of these arguments changed twice: 5.x length + input1, 4.5 frame_end + input1, older frame_end + seq1
+    last = None
+    for span in ({"length": end - start}, {"frame_end": end}):
+        for pair in ({"input1": a, "input2": b}, {"seq1": a, "seq2": b}):
+            try:
+                return strips.new_effect(name=name, type=kind, channel=channel, frame_start=start, **span, **pair)
+            except TypeError as exc:
+                last = exc
+    raise last
+
+def only_air(ob):
+    # fog and smoke are a volume in a box: the preview engine would draw the box
+    outs = [next((n for n in s.material.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+            for s in ob.material_slots if s.material and s.material.node_tree]
+    return bool(outs) and all(o and o.inputs["Volume"].is_linked and not o.inputs["Surface"].is_linked for o in outs)
+
+def glance(sc):
+    """A quick small picture of this frame, to see whether anything moved since the last one."""
+    import numpy as np
+    r = sc.render
+    old = (r.resolution_percentage, r.use_compositing, r.filepath, r.image_settings.file_format, r.image_settings.color_mode, getattr(r.image_settings, "media_type", None))
+    cy, ee = getattr(sc, "cycles", None), getattr(sc, "eevee", None)
+    keep = (cy.samples, cy.use_denoising, cy.use_adaptive_sampling) if cy else None, ee.taa_render_samples if ee else None
+    path = os.path.join(DIR, "glance.png")
+    try:
+        r.resolution_percentage, r.use_compositing, r.filepath = max(5, int(old[0] * 0.3)), False, path
+        if old[5] is not None:
+            r.image_settings.media_type = "IMAGE"
+        r.image_settings.file_format, r.image_settings.color_mode = "PNG", "RGBA"
+        if cy:
+            cy.samples, cy.use_denoising, cy.use_adaptive_sampling = 1, False, False
+        if ee:
+            ee.taa_render_samples = 1
+        bpy.ops.render.render(write_still=True)
+        img = bpy.data.images.load(path, check_existing=False)
+        px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        bpy.data.images.remove(img)
+        return px
+    finally:
+        r.resolution_percentage, r.use_compositing, r.filepath = old[:3]
+        if old[5] is not None:
+            r.image_settings.media_type = old[5]
+        r.image_settings.file_format, r.image_settings.color_mode = old[3], old[4]
+        if cy:
+            cy.samples, cy.use_denoising, cy.use_adaptive_sampling = keep[0]
+        if ee:
+            ee.taa_render_samples = keep[1]
+
+def render_frames():
+    sc = bpy.context.scene
+    r = sc.render
+    if r.engine == "BLENDER_WORKBENCH":
+        for ob in sc.objects:
+            if only_air(ob):
+                ob.hide_render = True
+    if JOB.get("camera"):
+        for m in list(sc.timeline_markers):
+            if m.camera is not None:
+                sc.timeline_markers.remove(m)
+        sc.camera = bpy.data.objects[JOB["camera"]]
+    if r.engine == "CYCLES":
+        kind = gpu()
+        sc.cycles.device = "GPU" if kind else "CPU"
+        save(device=kind or "CPU")
+    r.use_file_extension = True
+    r.use_overwrite, r.use_placeholder = True, False
+    frames = JOB["frames"]
+    ext = {"PNG": "png", "JPEG": "jpg", "OPEN_EXR": "exr", "OPEN_EXR_MULTILAYER": "exr"}[r.image_settings.file_format]
+    os.makedirs(os.path.join(DIR, "frames"), exist_ok=True)
+    save(state="rendering", total=len(frames), engine=r.engine)
+    prev, still, spent, fresh = None, 0, 0.0, 0
+    files, seen, copied = [], None, 0
+    if getattr(sc, "rigidbody_world", None) or JOB.get("simulate"):
+        # simulations without a bake only come out right when every frame before is stepped through
+        for f in range(sc.frame_start, frames[0]):
+            sc.frame_set(f)
+    for i, f in enumerate(frames):
+        if cancelled():
+            save(state="cancelled")
+            return None
+        path = os.path.join(DIR, "frames", f"{JOB['name']}_{f:04d}.{ext}")
+        files.append(path)
+        sc.frame_set(f)
+        if not (JOB.get("resume") and os.path.exists(path) and os.path.getsize(path) > 0):
+            if sc.camera is None:
+                raise RuntimeError("no camera in the scene: make one with camera_shot")
+            t = time.time()
+            same = False
+            if JOB.get("reuse"):                                # drawn on twos: the same picture is copied, not rendered again
+                now = glance(sc)
+                same = seen is not None and i > 0 and now.shape == seen.shape and float(abs(now - seen).max()) < 0.002 and os.path.exists(files[-2])
+                seen = now
+            if same:
+                shutil.copyfile(files[-2], path)
+                copied += 1
+            else:
+                r.filepath = path
+                shoot(sc)
+                fresh += 1
+            spent += time.time() - t
+        row = {}
+        if ext != "exr":
+            lum, row = stats(path)
+            if prev is not None and prev.shape == lum.shape and float(abs(prev - lum).max()) < 0.004:
+                still += 1
+            prev = lum
+        STATE["frames"][str(f)] = row
+        save(done=i + 1, last=path, seconds_per_frame=round(spent / max(1, fresh), 2))
+    w = []
+    rows = [(int(f), s) for f, s in STATE["frames"].items() if s]
+    black = [f for f, s in rows if s["mean"] < 0.012]
+    white = [f for f, s in rows if s["mean"] > 0.97]
+    flat = [f for f, s in rows if s["std"] < 0.003 and s["mean"] >= 0.012]
+    hot = [f for f, s in rows if s["clipped"] > 0.25 and s["mean"] <= 0.97]
+    for label, bad in (("almost black", black), ("almost white", white), ("one flat colour", flat), ("more than a quarter blown out", hot)):
+        if bad:
+            w.append(f"{label}: {len(bad)} frame(s), first {bad[:6]}")
+    if len(rows) > 3 and still >= len(rows) - 1:
+        w.append("nothing moves: every frame is the same picture")
+    save(warnings=w, **({"copied_frames": copied} if copied else {}))
+    return files
+
+def frame_files(folder):
+    out = sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.lower().endswith((".png", ".jpg", ".jpeg")))
+    if not out:
+        raise RuntimeError(f"no PNG or JPG frames in {folder}")
+    return out
+
+def encode(files, path):
+    save(state="encoding")
+    img = bpy.data.images.load(files[0])
+    w, h = img.size
+    src = bpy.context.scene.render
+    fps = (JOB["fps"][0], JOB["fps"][1])
+    sc = bpy.data.scenes.new("KIT_ENCODE")
+    strips = plain(sc, w, h, fps)
+    files = [f for f in files for _ in range(int(JOB.get("hold", 1)))]   # step=2: every picture stands for two frames
+    st = add_images(strips, "film", files, 1, 1)
+    place(st, 1, len(files))
+    sc.frame_start, sc.frame_end = 1, len(files)
+    video_settings(sc, path, JOB.get("crf", "HIGH"))
+    bpy.ops.render.render(animation=True, scene=sc.name)
+    return path
+
+def edit():
+    w, h = JOB["size"]
+    fps = (JOB["fps"][0], JOB["fps"][1])
+    save(state="encoding", total=1)
+    sc = bpy.data.scenes.new("KIT_EDIT")
+    strips = plain(sc, w, h, fps)
+    at, prev, plan = 1, None, []
+    rate = fps[0] / fps[1]
+    for i, c in enumerate(JOB["clips"]):
+        ch = 1 + i % 2
+        if c.get("title") is not None and not c.get("source"):
+            n = max(2, int(round(float(c.get("seconds", 2.0)) * rate)))
+            st = effect(strips, f"card{i}", "COLOR", ch, at, at + n)
+            st.color = c.get("background", (0.0, 0.0, 0.0))
+            files = None
+        else:
+            src = c["source"]
+            if os.path.isdir(src):
+                files = frame_files(src)
+                a, b = int(c.get("from", 0)), int(c.get("to", len(files)))
+                files = [f for f in files[a:b] for _ in range(int(c.get("hold", 1)))]
+                n = len(files)
+                st = add_images(strips, f"clip{i}", files, ch, at)
+            else:
+                st = strips.new_movie(f"clip{i}", src, ch, at, fit_method="FIT")
+                n = int(getattr(st, "frame_final_duration", 0) or getattr(st, "duration", 0))
+        kind = str(c.get("transition", "cut")).lower() if prev else "cut"
+        over = 0
+        if kind == "cross":
+            over = min(int(c.get("transition_frames", 12)), n // 2, prev["n"] // 2)
+        begin = at - over
+        try:
+            st.frame_start = begin if kind == "cross" else at
+        except AttributeError:
+            st.content_start = begin if kind == "cross" else at
+        place(st, begin, n)
+        if kind == "cross" and over > 0:
+            effect(strips, f"x{i}", "GAMMA_CROSS", 4, begin, begin + over, prev["st"], st)
+        elif kind == "fade" and prev:
+            k = max(2, int(c.get("transition_frames", 24)) // 2)
+            fade(prev["st"], prev["start"] + prev["n"] - k, prev["start"] + prev["n"] - 1, 1.0, 0.0)
+            fade(st, begin, begin + k, 0.0, 1.0)
+        if c.get("title") is not None:
+            tx = effect(strips, f"title{i}", "TEXT", 5, begin, begin + (n if not c.get("source") else min(n, int(float(c.get("title_seconds", 2.5)) * rate))))
+            tx.text = str(c["title"])
+            tx.font_size = float(c.get("title_size", 0.07 * h))
+            tx.color = (*c.get("title_color", (1.0, 1.0, 1.0)), 1.0)
+            pos = {"center": (0.5, 0.5), "bottom": (0.5, 0.12), "top": (0.5, 0.88)}.get(c.get("title_position", "center" if not c.get("source") else "bottom"), (0.5, 0.5))
+            tx.location = pos
+            for prop, val in (("anchor_x", "CENTER"), ("anchor_y", "CENTER"), ("alignment_x", "CENTER"), ("align_x", "CENTER"), ("align_y", "CENTER")):
+                try:
+                    setattr(tx, prop, val)
+                except (AttributeError, TypeError):
+                    pass
+            k = max(2, int(0.35 * rate))
+            fade(tx, begin, begin + k, 0.0, 1.0)
+        plan.append({"clip": c.get("source") or c.get("title"), "start": begin, "frames": n, "transition": kind})
+        prev = {"st": st, "start": begin, "n": n}
+        at = begin + n
+    if JOB.get("fade_out"):
+        k = int(JOB["fade_out"])
+        fade(prev["st"], at - k, at - 1, 1.0, 0.0)
+    if JOB.get("fade_in"):
+        first = plan[0]
+        fade(strips["card0"] if "card0" in strips else strips["clip0"], 1, 1 + int(JOB["fade_in"]), 0.0, 1.0)
+    sc.frame_start, sc.frame_end = 1, at - 1
+    video_settings(sc, JOB["video"], JOB.get("crf", "HIGH"))
+    bpy.ops.render.render(animation=True, scene=sc.name)
+    save(plan=plan, total_frames=at - 1, seconds=round((at - 1) / rate, 2))
+    return JOB["video"]
+
+def sprites():
+    """The subject alone, from every direction, at one scale, with its foot point on the same pixel of every cell."""
+    import math
+    import numpy as np
+    from mathutils import Vector
+    sc = bpy.context.scene
+    r = sc.render
+    keep = set(JOB["subject"])
+    for o in sc.objects:
+        if o.type not in ("LIGHT", "CAMERA", "EMPTY", "ARMATURE") and o.name not in keep:
+            o.hide_render = True
+    for m in list(sc.timeline_markers):
+        if m.camera is not None:
+            sc.timeline_markers.remove(m)
+    if r.engine == "CYCLES":
+        sc.cycles.device = "GPU" if gpu() else "CPU"
+    frames, n, px = JOB["frames"], JOB["directions"], JOB["cell"]
+    lo, hi = Vector((1e9,) * 3), Vector((-1e9,) * 3)
+    for f in frames:
+        sc.frame_set(f)
+        dg = bpy.context.evaluated_depsgraph_get()
+        for name in keep:
+            o = bpy.data.objects[name].evaluated_get(dg)
+            if o.type in ("EMPTY", "ARMATURE", "LIGHT", "CAMERA"):
+                continue
+            for c in o.bound_box:
+                w = o.matrix_world @ Vector(c)
+                lo = Vector((min(lo[i], w[i]) for i in range(3)))
+                hi = Vector((max(hi[i], w[i]) for i in range(3)))
+    foot = Vector(((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, lo.z))
+    rad = max(1e-6, max((Vector((x, y)) - Vector((foot.x, foot.y))).length for x in (lo.x, hi.x) for y in (lo.y, hi.y)))
+    el = math.radians(JOB["elevation"])
+    height = hi.z - lo.z
+    up_span = height * math.cos(el) + 2 * rad * math.sin(el)
+    scale = max(2 * rad, up_span) * 1.06
+    cam = bpy.data.objects.new("KIT_SPRITE_CAM", bpy.data.cameras.new("KIT_SPRITE_CAM"))
+    sc.collection.objects.link(cam)
+    cam.data.type, cam.data.ortho_scale = "ORTHO", scale
+    cam.data.clip_start, cam.data.clip_end = 0.01 * scale, 40 * scale
+    sc.camera = cam
+    r.resolution_x = r.resolution_y = px
+    r.resolution_percentage, r.film_transparent = 100, not JOB.get("glow")
+    if JOB.get("glow"):
+        # fire and sparks only give light, so their alpha would be near zero: shoot on black, then let brightness be the alpha
+        sc.world = None
+    r.use_compositing = False
+    im = r.image_settings
+    if hasattr(im, "media_type"):
+        im.media_type = "IMAGE"
+    im.file_format, im.color_mode = "PNG", "RGBA"
+    names = {1: ["S"], 2: ["S", "N"], 4: ["S", "W", "N", "E"], 8: ["S", "SW", "W", "NW", "N", "NE", "E", "SE"]}.get(n) or [f"{360.0 * i / n:g}" for i in range(n)]
+    os.makedirs(os.path.join(DIR, "frames"), exist_ok=True)
+    save(state="rendering", total=n * len(frames), engine=r.engine)
+    mid = foot + Vector((0, 0, height / 2))
+    # several directions: one row each. One direction (an effect, a loop): the frames wrap into a grid
+    cols = len(frames) if n > 1 else min(len(frames), JOB.get("columns") or math.ceil(math.sqrt(len(frames))))
+    rows = n if n > 1 else math.ceil(len(frames) / cols)
+    sheet = np.zeros((rows * px, cols * px, 4), dtype=np.float32)
+    done, t0 = 0, time.time()
+    empty = []
+    for i in range(n):
+        a = 2 * math.pi * i / n
+        d = Vector((math.sin(a) * math.cos(el), -math.cos(a) * math.cos(el), math.sin(el)))
+        cam.location = mid + d * 10 * scale
+        cam.rotation_euler = (-d).to_track_quat("-Z", "Y").to_euler() if el < 1.55 else (0, 0, a)
+        for k, f in enumerate(frames):
+            if cancelled():
+                save(state="cancelled")
+                return None
+            sc.frame_set(f)
+            path = os.path.join(DIR, "frames", f"{JOB['name']}_{names[i]}_{f:04d}.png")
+            r.filepath = path
+            shoot(sc)
+            img = bpy.data.images.load(path, check_existing=False)
+            cell = np.empty(px * px * 4, dtype=np.float32)
+            img.pixels.foreach_get(cell)
+            bpy.data.images.remove(img)
+            cell = cell.reshape(px, px, 4)[::-1]
+            if JOB.get("glow"):
+                a = cell[..., :3].max(axis=2)
+                cell = np.dstack([cell[..., :3] / np.maximum(a, 1e-4)[..., None], np.where(a < 0.01, 0.0, a)]).astype(np.float32)
+            if cell[..., 3].max() < 0.05:
+                empty.append(f"{names[i]} frame {f}")
+            y, x = (i, k) if n > 1 else divmod(k, cols)
+            sheet[y * px:(y + 1) * px, x * px:(x + 1) * px] = cell
+            done += 1
+            save(done=done, last=path, seconds_per_frame=round((time.time() - t0) / done, 3))
+    out = os.path.join(DIR, f"{JOB['name']}_sheet.png")
+    img = bpy.data.images.new("KIT_SHEET", width=sheet.shape[1], height=sheet.shape[0], alpha=True)
+    img.pixels.foreach_set(np.ascontiguousarray(sheet[::-1]).ravel())
+    img.filepath_raw, img.file_format = out, "PNG"
+    img.save()
+    foot_y = px / 2 + (height / 2) * math.cos(el) / scale * px
+    info = {"image": os.path.basename(out), "cell": [px, px], "grid": [cols, rows], "directions": names, "frames": frames, "fps": JOB["fps"][0] / JOB["fps"][1],
+            "pivot_px": [round(px / 2, 2), round(foot_y, 2)], "pixels_per_metre": round(px / scale, 3), "elevation_deg": JOB["elevation"]}
+    with open(os.path.join(DIR, f"{JOB['name']}_sheet.json"), "w", encoding="utf-8") as fh:
+        json.dump(info, fh, indent=2)
+    save(sheet=out, sheet_info=info, warnings=[f"empty cells: {empty[:6]}"] if empty else [])
+    return out
+
+def fade(st, f0, f1, v0, v1):
+    st.blend_alpha = v0
+    st.keyframe_insert("blend_alpha", frame=f0)
+    st.blend_alpha = v1
+    st.keyframe_insert("blend_alpha", frame=f1)
+
+try:
+    if JOB["kind"] in ("frames", "sprites"):
+        if os.path.abspath(bpy.data.filepath or "") != os.path.abspath(JOB["blend"]):
+            bpy.ops.wm.open_mainfile(filepath=JOB["blend"])
+        made = render_frames() if JOB["kind"] == "frames" else sprites()
+        if made is not None:
+            if JOB.get("video"):
+                save(video=encode(made, JOB["video"]))
+            save(state="done", finished=time.time())
+    else:
+        out = edit()
+        save(state="done", video=out, done=1, finished=time.time())
+except Exception as exc:
+    save(state="failed", error=str(exc)[-600:], trace=traceback.format_exc()[-1500:])
+    raise
+if not bpy.app.binary_path:  # Blender as a Python module can hang while it closes
+    sys.stdout.flush()
+    os._exit(0)
+'''
+
+
+# ---------------------------------------------------------------------------------------------- scene settings
+def _rj_set_media(im, kind: str) -> None:
+    if hasattr(im, "media_type"):
+        im.media_type = kind
+
+
+def _rj_grade(scene, name: str, strength: float, glow: float = 0.0) -> Dict[str, Any]:
+    """Colour grade as compositor nodes: glow round shining parts, bloom, colour balance, saturation, contrast, vignette."""
+    name = str(name).lower()
+    glow = max(0.0, min(2.0, float(glow or 0.0)))
+    if name not in _RJ_GRADES and name != "none":
+        return {"error": f"unknown grade '{name}'", "grades": ["none"] + list(_RJ_GRADES)}
+    five = hasattr(scene, "compositing_node_group")
+    scene["kit_grade_name"], scene["kit_grade_strength"], scene["kit_glow"] = name, float(strength), glow
+    if name == "none" and not glow:
+        if five:
+            if scene.compositing_node_group and scene.compositing_node_group.name.startswith("KIT_Grade"):
+                scene.compositing_node_group = None
+        elif scene.node_tree and scene.node_tree.get("kit_grade"):
+            scene.node_tree.nodes.clear()
+            scene.use_nodes = False
+        return {"grade": "none", "glow": 0.0}
+    g, k = _RJ_GRADES.get(name, {}), max(0.0, min(1.5, float(strength)))
+    if glow:
+        for vl in scene.view_layers:
+            vl.use_pass_emit = True
+    if five:
+        nt = scene.compositing_node_group
+        if nt is None or not nt.name.startswith("KIT_Grade"):
+            nt = bpy.data.node_groups.new("KIT_Grade", "CompositorNodeTree")
+            nt.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+            scene.compositing_node_group = nt
+        nt.nodes.clear()
+        out = nt.nodes.new("NodeGroupOutput")
+    else:
+        scene.use_nodes = True
+        nt = scene.node_tree
+        nt.nodes.clear()
+        nt["kit_grade"] = True
+        out = nt.nodes.new("CompositorNodeComposite")
+    scene.render.use_compositing = True
+    rl = nt.nodes.new("CompositorNodeRLayers")
+    last = rl.outputs["Image"]
+    x = 260
+
+    def node(kind):
+        nonlocal x
+        n = nt.nodes.new(kind)
+        n.location = (x, 0)
+        x += 240
+        return n
+
+    def put(n, label, value):
+        for s in n.inputs:
+            if s.name == label and s.enabled and s.type not in ("RGBA",) == isinstance(value, (int, float)):
+                try:
+                    s.default_value = value
+                    return True
+                except (TypeError, ValueError):
+                    continue
+        for s in n.inputs:  # menus and colours
+            if s.name == label:
+                try:
+                    s.default_value = value
+                    return True
+                except (TypeError, ValueError):
+                    continue
+        return False
+
+    if glow:  # light from the shining parts only: it also shows on a white background and in transparent pictures
+        shine = next((rl.outputs[s] for s in ("Emission", "Emit") if s in rl.outputs), None)
+        if shine is None:
+            return {"error": "this render engine gives no emission picture for the glow: use eevee or cycles"}
+        wide = scene.render.resolution_x * scene.render.resolution_percentage / 100.0
+        soft = None
+        for share, part in ((0.012, 0.6), (0.05, 0.8)):
+            b = node("CompositorNodeBlur")
+            if "Size" in b.inputs and b.inputs["Size"].type == "VECTOR":
+                b.inputs["Size"].default_value = (wide * share, wide * share)
+            else:
+                b.filter_type = "FAST_GAUSS"
+                b.size_x = b.size_y = max(1, int(wide * share))
+            nt.links.new(shine, b.inputs["Image"])
+            soft = _rj_mix(nt, node, "ADD", part * glow, soft, b.outputs[0])
+
+        def calc(op, a, b, clamp=False):
+            m = node("ShaderNodeMath" if five else "CompositorNodeMath")
+            m.operation, m.use_clamp = op, clamp
+            for sock, v in ((m.inputs[0], a), (m.inputs[1], b)):
+                if isinstance(v, (int, float)):
+                    sock.default_value = v
+                else:
+                    nt.links.new(v, sock)
+            return m.outputs[0]
+
+        def strongest(colour):
+            parts = node("CompositorNodeSeparateColor")
+            nt.links.new(colour, parts.inputs[0])
+            return calc("MAXIMUM", calc("MAXIMUM", parts.outputs[0], parts.outputs[1]), parts.outputs[2])
+
+        power = strongest(soft)
+        amount = calc("MINIMUM", power, 1.0)
+        light = node("CompositorNodeRGBToBW")
+        nt.links.new(last, light.inputs[0])
+        # over a bright background the eye needs far more of it than over a dark one
+        amount = calc("ADD", amount, calc("MULTIPLY", calc("MINIMUM", light.outputs[0], 1.0),
+                                          calc("SUBTRACT", calc("POWER", amount, 0.45), amount)))
+        amount = calc("MULTIPLY", amount, calc("SUBTRACT", 1.0, strongest(shine), True))  # the shining part itself stays as it is
+        tint = _rj_mix(nt, node, "MULTIPLY", 1.0, soft, calc("DIVIDE", amount, calc("MAXIMUM", power, 1e-6)))
+        sa = node("CompositorNodeSetAlpha")
+        if hasattr(sa, "mode"):
+            sa.mode = "REPLACE_ALPHA"
+        else:
+            put(sa, "Type", "Replace Alpha")
+        nt.links.new(tint, sa.inputs["Image"])
+        nt.links.new(amount, sa.inputs["Alpha"])
+        over = node("CompositorNodeAlphaOver")
+        pics = [s for s in over.inputs if s.type == "RGBA"]  # background, foreground
+        nt.links.new(last, pics[0])
+        nt.links.new(sa.outputs[0], pics[1])
+        last = over.outputs[0]
+    if g.get("bloom"):
+        n = node("CompositorNodeGlare")
+        if not put(n, "Type", "Bloom") and hasattr(n, "glare_type"):
+            n.glare_type = "FOG_GLOW"
+        put(n, "Threshold", 0.9)
+        put(n, "Strength", g["bloom"] * k)
+        put(n, "Size", 0.6)
+        nt.links.new(last, n.inputs["Image"])
+        last = n.outputs["Image"] if "Image" in n.outputs else n.outputs[0]
+    if g.get("gain") or g.get("gamma"):
+        n = node("CompositorNodeColorBalance")
+        mix = lambda c: tuple(1.0 + (v - 1.0) * k for v in c) + (1.0,)
+        cols = [s for s in n.inputs if s.type == "RGBA"]
+        for label in ("gain", "gamma"):
+            if not g.get(label):
+                continue
+            sock = next((s for s in cols if s.name.lower() == label), None)
+            if sock is not None:
+                sock.default_value = mix(g[label])
+            elif hasattr(n, label):
+                setattr(n, label, mix(g[label])[:3])
+        nt.links.new(last, next(s for s in n.inputs if s.name == "Image"))
+        last = n.outputs[0]
+    if g.get("sat", 1.0) != 1.0:
+        n = node("CompositorNodeHueSat")
+        put(n, "Saturation", 1.0 + (g["sat"] - 1.0) * min(1.0, k))
+        nt.links.new(last, n.inputs["Image"])
+        last = n.outputs[0]
+    if g.get("con"):
+        n = node("CompositorNodeBrightContrast")
+        con = next((s for s in n.inputs if s.name == "Contrast"), None)
+        if con is not None:
+            # 5.x takes contrast as a share, 4.x as points
+            con.default_value = g["con"] * k * (0.012 if five else 1.0)
+        nt.links.new(last, n.inputs["Image"])
+        last = n.outputs[0]
+    if g.get("vig"):
+        mask, blur = node("CompositorNodeEllipseMask"), node("CompositorNodeBlur")
+        if "Size" in mask.inputs:
+            mask.inputs["Size"].default_value = (0.92, 0.92)
+        else:
+            mask.width, mask.height = 0.92, 0.92
+        if "Size" in blur.inputs and blur.inputs["Size"].type == "VECTOR":
+            blur.inputs["Size"].default_value = (scene.render.resolution_x * 0.22, scene.render.resolution_x * 0.22)
+            if "Extend Bounds" in blur.inputs:
+                blur.inputs["Extend Bounds"].default_value = False
+        else:
+            blur.size_x = blur.size_y = int(scene.render.resolution_x * 0.22)
+        nt.links.new(mask.outputs[0], blur.inputs["Image"])
+        if hasattr(bpy.types, "CompositorNodeMixRGB"):  # up to Blender 4.x
+            m = node("CompositorNodeMixRGB")
+            m.blend_type = "MULTIPLY"
+            fac, a, b, res = m.inputs[0], m.inputs[1], m.inputs[2], m.outputs[0]
+        else:
+            m = node("ShaderNodeMix")
+            m.data_type, m.blend_type = "RGBA", "MULTIPLY"
+            fac = next(s for s in m.inputs if s.name == "Factor" and s.enabled)
+            a, b = [s for s in m.inputs if s.name in ("A", "B") and s.enabled][:2]
+            res = next(s for s in m.outputs if s.enabled)
+        fac.default_value = min(1.0, g["vig"] * k)
+        nt.links.new(last, a)
+        nt.links.new(blur.outputs[0], b)
+        last = res
+    out.location = (x, 0)
+    nt.links.new(last, out.inputs[0])
+    return {"grade": name, "strength": k, "glow": glow}
+
+
+def _rj_mix(nt, node, kind: str, factor: float, a, b):
+    """a and b mixed; the node has another name since Blender 5. a may be nothing (black)."""
+    if hasattr(bpy.types, "CompositorNodeMixRGB"):
+        m = node("CompositorNodeMixRGB")
+        m.blend_type = kind
+        fac, ia, ib, res = m.inputs[0], m.inputs[1], m.inputs[2], m.outputs[0]
+    else:
+        m = node("ShaderNodeMix")
+        m.data_type, m.blend_type = "RGBA", kind
+        m.clamp_factor = False
+        fac = next(s for s in m.inputs if s.name == "Factor" and s.enabled)
+        ia, ib = [s for s in m.inputs if s.name in ("A", "B") and s.enabled][:2]
+        res = next(s for s in m.outputs if s.enabled)
+    fac.default_value = factor
+    if a is None:
+        ia.default_value = (0.0, 0.0, 0.0, 0.0)
+    else:
+        nt.links.new(a, ia)
+    nt.links.new(b, ib)
+    return res
+
+
+def _rj_setup(scene, s: Dict[str, Any]) -> Dict[str, Any]:
+    """Write the settings that were given; everything else stays as the scene has it."""
+    r = scene.render
+    q = str(s.get("quality") or "").lower()
+    if q and q not in _RJ_QUALITY:
+        return {"error": f"quality must be one of {list(_RJ_QUALITY)}"}
+    size = s.get("resolution")
+    if isinstance(size, str):
+        if size not in _RJ_ASPECTS:
+            return {"error": f"resolution must be [width, height] or one of {list(_RJ_ASPECTS)}"}
+        size = _RJ_ASPECTS[size]
+    if size:
+        r.resolution_x, r.resolution_y = int(size[0]) - int(size[0]) % 2, int(size[1]) - int(size[1]) % 2
+    if q:
+        r.resolution_percentage = int(_RJ_QUALITY[q][0] * 100)
+    if s.get("fps"):
+        r.fps, r.fps_base = int(round(float(s["fps"]))), 1.0
+    eng = str(s.get("engine") or "auto").lower()
+    have = _engine_ids()
+    eevee = next((e for e in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT") if e in have), None)
+    npr = _needs_eevee()
+    note = None
+    if eng == "auto":
+        if npr:
+            r.engine = eevee
+        elif q in ("draft", "preview") and eevee and not bpy.app.background:
+            r.engine = eevee
+        elif r.engine == "BLENDER_WORKBENCH":
+            r.engine = eevee or r.engine
+    else:
+        want = {"eevee": eevee, "cycles": "CYCLES" if "CYCLES" in have else None, "workbench": "BLENDER_WORKBENCH"}.get(eng)
+        if want is None:
+            return {"error": f"engine '{eng}' is not in this Blender", "engines": have}
+        if want == "CYCLES" and npr:
+            note = "toon, cel and halftone materials render black in Cycles, so EEVEE stays on"
+            want = eevee
+        r.engine = want
+    n = s.get("samples")
+    ev, cy = getattr(scene, "eevee", None), getattr(scene, "cycles", None)
+    if n or q:
+        if cy is not None:
+            cy.samples = int(n or _RJ_QUALITY[q][2])
+        if ev is not None and hasattr(ev, "taa_render_samples"):
+            ev.taa_render_samples = int(n or _RJ_QUALITY[q][1])
+    if cy is not None and q:                                    # on a processor the best noise filter takes longer than the picture itself
+        for attr, value in (("denoising_quality", {"draft": "FAST", "preview": "FAST", "master": "HIGH"}.get(q, "BALANCED")),
+                            ("denoising_prefilter", "ACCURATE" if q == "master" else "FAST")):
+            if hasattr(cy, attr):
+                try:
+                    setattr(cy, attr, value)
+                except TypeError:
+                    pass
+    if cy is not None and s.get("denoise") is not None:
+        cy.use_denoising = bool(s["denoise"])
+    if s.get("motion_blur") is not None:
+        r.use_motion_blur = bool(s["motion_blur"])
+        if hasattr(r, "motion_blur_shutter"):
+            r.motion_blur_shutter = 0.5
+    if s.get("transparent") is not None:
+        r.film_transparent = bool(s["transparent"])
+    if s.get("view"):
+        try:
+            scene.view_settings.view_transform = s["view"]
+        except TypeError:
+            return {"error": f"view transform '{s['view']}' is not in this Blender (AgX, Standard, Filmic ...)"}
+    if s.get("exposure") is not None:
+        scene.view_settings.exposure = float(s["exposure"])
+    grade = None
+    if s.get("grade") or s.get("glow") is not None:  # one of the two alone keeps the other as it was
+        power = s["grade_strength"] if s.get("grade_strength") is not None else 1.0 if s.get("grade") else scene.get("kit_grade_strength", 1.0)
+        grade = _rj_grade(scene, s.get("grade") or scene.get("kit_grade_name", "none"), power,
+                          s["glow"] if s.get("glow") is not None else scene.get("kit_glow", 0.0))
+        if "error" in grade:
+            return grade
+    if s.get("frames") and len(s["frames"]) == 2:
+        scene.frame_start, scene.frame_end = int(s["frames"][0]), int(s["frames"][1])
+    pct = r.resolution_percentage / 100.0
+    out = {"engine": r.engine, "size": [int(r.resolution_x * pct), int(r.resolution_y * pct)], "fps": round(r.fps / r.fps_base, 3),
+           "samples": (cy.samples if r.engine == "CYCLES" and cy else getattr(ev, "taa_render_samples", None)),
+           "view": scene.view_settings.view_transform, "exposure": round(scene.view_settings.exposure, 3),
+           "motion_blur": r.use_motion_blur, "transparent": r.film_transparent,
+           "frame_range": [scene.frame_start, scene.frame_end],
+           "seconds": round((scene.frame_end - scene.frame_start + 1) / (r.fps / r.fps_base), 2)}
+    if grade:
+        out.update(grade)
+    if note:
+        out["note"] = note
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- jobs
+def _rj_root(asset_name: str) -> Path:
+    d = Path(resolve_session_dir(asset_name)) / "renders"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _rj_clean(name: str) -> str:
+    keep = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(name).strip())
+    return keep.strip("_") or "render"
+
+
+def _rj_launch(job_dir: Path, job: Dict[str, Any]) -> Dict[str, Any]:
+    for f in ("cancel", "progress.json"):
+        p = job_dir / f
+        if p.exists():
+            p.unlink()
+    job_file = job_dir / "job.json"
+    job_file.write_text(json.dumps(job, indent=2), encoding="utf-8")
+    runner = job_dir / "render_job.py"
+    runner.write_text(_RJ_RUNNER, encoding="utf-8")
+    exe = bpy.app.binary_path
+    if exe and "blender" in Path(exe).name.lower():
+        # factory settings: the second Blender must not start this add-on's server on the same port
+        cmd = [exe, "--factory-startup", "-b"]
+        if job["kind"] != "edit":
+            cmd.append(job["blend"])
+        cmd += ["--python-exit-code", "1", "--python", str(runner), "--", str(job_file)]
+    else:  # bpy as a Python module
+        cmd = [sys.executable, "-I", str(runner), str(job_file)]
+    log = open(job_dir / "render.log", "w", encoding="utf-8", errors="replace")
+    kw: Dict[str, Any] = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL, "cwd": str(job_dir)}
+    if sys.platform == "win32":
+        kw["creationflags"] = 0x08000000 | 0x00004000  # no console window, below-normal priority
+    else:
+        kw["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(cmd, **kw)
+    except OSError as exc:
+        return {"error": f"could not start the render Blender: {exc}"}
+    finally:
+        log.close()
+    _RJ_PROCS[str(job_dir)] = proc
+    return {"pid": proc.pid}
+
+
+def _rj_foreign(job_dir: Path) -> int:
+    """Process id of a render that another Blender session started and that still works (it writes a sign of life every 4 s), or 0."""
+    if _RJ_PROCS.get(str(job_dir)) is not None:
+        return 0
+    try:
+        st = json.loads((job_dir / "progress.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if st.get("state") in ("starting", "rendering", "encoding") and time.time() - st.get("beat", 0) < 15:
+        return int(st.get("pid") or -1)
+    return 0
+
+
+def _rj_busy(job_dir: Path) -> bool:
+    """True while a job really works. A Blender that has written "done" and is only closing gets a few seconds."""
+    proc = _RJ_PROCS.get(str(job_dir))
+    if proc is None:
+        return _rj_foreign(job_dir) != 0      # Blender was closed and opened again, the render went on
+    if proc.poll() is not None:
+        return False
+    try:
+        state = json.loads((job_dir / "progress.json").read_text(encoding="utf-8")).get("state")
+    except (OSError, ValueError):
+        state = None
+    if state not in ("done", "failed", "cancelled"):
+        return True
+    end = time.time() + 6
+    while proc.poll() is None and time.time() < end:
+        time.sleep(0.1)
+    if proc.poll() is None:
+        proc.terminate()
+        time.sleep(0.3)
+    return False
+
+
+def _rj_reap(job_dir: Path, st: Dict[str, Any]):
+    """A Blender that has finished its job but does not go away would keep its memory: end it after a while."""
+    proc = _RJ_PROCS.get(str(job_dir))
+    if proc is not None and proc.poll() is None and st.get("state") in ("done", "failed", "cancelled") and time.time() - st.get("beat", time.time()) > 12:
+        proc.terminate()
+
+
+def _rj_status(job_dir: Path) -> Dict[str, Any]:
+    name = job_dir.name
+    if not (job_dir / "job.json").is_file():
+        return {"error": f"no render job '{name}'"}
+    job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    st: Dict[str, Any] = {}
+    for _ in range(5):
+        try:
+            st = json.loads((job_dir / "progress.json").read_text(encoding="utf-8"))
+            break
+        except (OSError, ValueError):
+            time.sleep(0.05)
+    _rj_reap(job_dir, st)
+    proc = _RJ_PROCS.get(str(job_dir))
+    alive = proc is not None and proc.poll() is None
+    state = st.get("state", "starting")
+    if state in ("starting", "rendering", "encoding") and not alive:
+        if proc is not None or time.time() - st.get("beat", 0) > 60:
+            state = "failed" if proc is not None and proc.returncode else "stopped"
+    out: Dict[str, Any] = {"job": name, "state": state, "folder": str(job_dir)}
+    total, done = st.get("total", 0), st.get("done", 0)
+    if job["kind"] != "edit":
+        out.update({"done": done, "total": total, "percent": round(100.0 * done / total, 1) if total else 0.0,
+                    "frames_dir": str(job_dir / "frames"), "engine": st.get("engine"), "last_picture": st.get("last")})
+        if st.get("device"):
+            out["device"] = st["device"]
+        if st.get("note"):
+            out["note"] = st["note"]
+        if st.get("seconds_per_frame") and total:
+            out["seconds_per_frame"] = st["seconds_per_frame"]
+            if state == "rendering":
+                out["seconds_left"] = int((total - done) * st["seconds_per_frame"])
+        rows = [v for v in st.get("frames", {}).values() if v]
+        if rows:
+            out["brightness"] = {"lowest": min(v["mean"] for v in rows), "highest": max(v["mean"] for v in rows)}
+        if state == "done":
+            out["warnings"] = st.get("warnings", [])
+            out["pass"] = done == total and not st.get("warnings")
+    else:
+        out.update({"plan": st.get("plan"), "seconds": st.get("seconds")})
+        if state == "done":
+            out["pass"] = True
+    if st.get("sheet"):
+        out["sheet"], out["sheet_info"] = st["sheet"], st.get("sheet_info")
+    if st.get("video") and Path(st["video"]).is_file():
+        out["video"] = st["video"]
+        out["video_kb"] = round(Path(st["video"]).stat().st_size / 1024)
+    if state in ("failed", "stopped"):
+        out["error"] = st.get("error") or "the render Blender ended without a message"
+        try:
+            tail = (job_dir / "render.log").read_text(encoding="utf-8", errors="replace").strip().splitlines()
+            out["log_tail"] = [x[:300] for x in tail if "Warning" not in x][-8:]
+        except OSError:
+            pass
+        out["next"] = "fix the cause, then start the job again with the same name: finished frames are kept"
+    elif state in ("starting", "rendering", "encoding"):
+        out["next"] = f"render_output(action='status', name='{name}') again later"
+    return out
+
+
+def _rj_digest(scene) -> int:
+    """A number that changes with models, motion, light and materials: a job that goes on later must never mix pictures
+    of two states of the scene."""
+    n = 0
+
+    def add(*v):
+        nonlocal n
+        n = zlib.crc32(repr(v).encode(), n)
+
+    def values(tree):
+        for node in (tree.nodes if tree else ()):
+            add(node.name, node.bl_idname, node.mute, getattr(getattr(node, "image", None), "name", ""))
+            for i in node.inputs:
+                v = getattr(i, "default_value", None)
+                add(round(v, 5) if isinstance(v, float) else tuple(round(x, 5) for x in v) if hasattr(v, "__len__") and not isinstance(v, str) else v if isinstance(v, (int, str)) else 0, i.is_linked)
+    used = set()
+    for o in sorted(scene.objects, key=lambda o: o.name):
+        if o.hide_render and not (o.animation_data and o.animation_data.action):
+            continue
+        used |= {s.material for s in o.material_slots if s.material}
+        ad = o.animation_data
+        still = not (ad and (ad.action or len(ad.drivers) or len(ad.nla_tracks)))
+        add(o.name, o.type, o.parent.name if o.parent else "", [(m.type, m.show_render) for m in o.modifiers], [s.material.name if s.material else "" for s in o.material_slots],
+            [round(x, 5) for row in o.matrix_basis for x in row] if still else ad.action.name if ad.action else "")
+        if o.type == "MESH":
+            for data, what, size in ((o.data.vertices, "co", 3 * len(o.data.vertices)), (o.data.loops, "vertex_index", len(o.data.loops))):
+                row = array.array("f" if what == "co" else "i", [0]) * size
+                data.foreach_get(what, row)
+                n = zlib.crc32(row.tobytes(), n)
+        elif o.type == "LIGHT":
+            add(o.data.type, round(o.data.energy, 4), tuple(round(c, 4) for c in o.data.color))
+        elif o.type == "CAMERA":
+            add(o.data.type, round(o.data.lens, 4), round(o.data.ortho_scale, 4), round(o.data.shift_x, 4), round(o.data.shift_y, 4), o.data.dof.use_dof)
+    for act in sorted((a for a in bpy.data.actions if a.users), key=lambda a: a.name):
+        for fc in _iter_action_fcurves(act):
+            row = array.array("f", [0]) * (2 * len(fc.keyframe_points))
+            fc.keyframe_points.foreach_get("co", row)
+            n = zlib.crc32(row.tobytes(), zlib.crc32(f"{act.name}{fc.data_path}{fc.array_index}".encode(), n))
+    for m in sorted(used, key=lambda m: m.name):
+        add(m.name)
+        values(m.node_tree)
+    if scene.world:
+        values(scene.world.node_tree)
+    return n
+
+
+def _rj_held_drawings() -> bool:
+    """True when something in the scene moves in held poses: drawn effects, stepped or held keys (anime, comic, voxel, pixel)."""
+    if any(o.get("kit_fx_drawn") for o in bpy.context.scene.objects):
+        return True
+    for act in bpy.data.actions:
+        for fc in _iter_action_fcurves(act):
+            if any(m.type == "STEPPED" and m.frame_step >= 2 for m in fc.modifiers):
+                return True
+            keys = fc.keyframe_points
+            if len(keys) > 3 and all(k.interpolation == "CONSTANT" for k in keys):
+                return True
+    return False
+
+
+def kit_render_output(
+    action: str = "start",
+    name: Optional[str] = None,
+    camera: Optional[str] = None,
+    frame: Optional[int] = None,
+    frames: Optional[List[int]] = None,
+    step: int = 1,
+    resolution: Any = None,
+    fps: Optional[float] = None,
+    quality: Optional[str] = None,
+    engine: Optional[str] = None,
+    samples: Optional[int] = None,
+    denoise: Optional[bool] = None,
+    motion_blur: Optional[bool] = None,
+    transparent: Optional[bool] = None,
+    view: Optional[str] = None,
+    exposure: Optional[float] = None,
+    grade: Optional[str] = None,
+    grade_strength: Optional[float] = None,
+    glow: Optional[float] = None,
+    file_format: str = "png",
+    video: Optional[bool] = None,
+    passes: Optional[List[str]] = None,
+    clips: Optional[List[Dict[str, Any]]] = None,
+    fade_in_s: float = 0.0,
+    fade_out_s: float = 0.0,
+    subject: Any = None,
+    directions: int = 8,
+    elevation_deg: float = 30.0,
+    cell_px: int = 128,
+    columns: Optional[int] = None,
+    resume: bool = True,
+    wait_s: float = 0.0,
+    asset_name: str = "Film",
+    reuse: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Render stills, shots and films in the background, watch them, and cut them together.
+
+    quality: draft, preview, final or master (size and samples in one word). resolution: [w, h] or 16:9, 9:16,
+    1:1, 4:5, 2.39:1, 4:3, 4k. grade: clean, cinematic, teal_orange, warm, cold, noir, vintage, horror, dreamy,
+    neon. glow 0-2 lets shining parts light up their surroundings in the picture. One frame gives a still, more give frames plus an MP4 (video=False for frames only). camera renders that
+    shot alone. passes (EXR): z, mist, normal, vector, cryptomatte, emission, shadow, ao.
+    edit takes clips in order: {"source": job name or folder or video, "transition": cut|cross|fade,
+    "transition_frames", "title", "title_position"} or a title card {"title", "seconds", "background"}.
+    sprites shows the subject alone from `directions` sides (rows S, SW, W ... , columns = frames), seen from
+    elevation_deg above the horizon, each cell cell_px wide, all at one scale with the foot point on one pixel.
+    directions=1 is a flipbook: the frames wrap into a grid with `columns` cells per row (default square)."""
+    if bpy is None:
+        return {"error": "render_output needs Blender"}
+    action = str(action or "start").lower()
+    scene = bpy.context.scene
+    root = _rj_root(asset_name)
+    if action == "list":
+        return {"jobs": [_rj_status(d) for d in sorted(root.iterdir()) if (d / "job.json").is_file()], "folder": str(root)}
+    if action in ("status", "cancel"):
+        if not name:
+            jobs = [d for d in root.iterdir() if (d / "job.json").is_file()]
+            if not jobs:
+                return {"error": "no render jobs yet"}
+            job_dir = max(jobs, key=lambda d: (d / "job.json").stat().st_mtime)
+        else:
+            job_dir = root / _rj_clean(name)
+        if action == "cancel" and (job_dir / "job.json").is_file():
+            (job_dir / "cancel").write_text("1", encoding="utf-8")
+            proc = _RJ_PROCS.get(str(job_dir))
+            end = time.time() + 8
+            while proc is not None and proc.poll() is None and time.time() < end:
+                time.sleep(0.2)
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+            if proc is None:                    # started by another Blender session: it reads the cancel file after its picture
+                while _rj_foreign(job_dir) and time.time() < end:
+                    time.sleep(0.5)
+                pid = _rj_foreign(job_dir)
+                if pid > 0:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    st = json.loads((job_dir / "progress.json").read_text(encoding="utf-8"))
+                    st["state"] = "cancelled"
+                    (job_dir / "progress.json").write_text(json.dumps(st), encoding="utf-8")
+            out = _rj_status(job_dir)
+            out["state"] = "cancelled" if out.get("state") != "done" else "done"
+            out.pop("error", None)
+            return out
+        end = time.time() + max(0.0, min(75.0, float(wait_s)))
+        out = _rj_status(job_dir)
+        while out.get("state") in ("starting", "rendering", "encoding") and time.time() < end:
+            time.sleep(0.5)
+            out = _rj_status(job_dir)
+        return out
+    settings = {"resolution": resolution, "fps": fps, "quality": quality, "engine": engine, "samples": samples, "denoise": denoise,
+                "motion_blur": motion_blur, "transparent": transparent, "view": view, "exposure": exposure, "grade": grade,
+                "grade_strength": grade_strength, "glow": glow}
+    if action == "setup":
+        out = _rj_setup(scene, {**settings, "frames": frames})
+        if "error" not in out:
+            out["next"] = "look(mode='shots', shading='rendered') to see it, then render_output(action='start')"
+        return out
+    if action not in ("start", "edit", "sprites"):
+        return {"error": "action must be setup, start, status, cancel, edit, sprites or list"}
+
+    if action == "edit":
+        if not clips:
+            return {"error": "edit needs clips: a list of rendered shots and title cards in order"}
+        rows, size = [], None
+        for c in clips:
+            c = dict(c)
+            if c.get("source"):
+                src = Path(str(c["source"]))
+                if not src.exists():
+                    job = root / _rj_clean(str(c["source"]))
+                    src = job / "frames"
+                if not src.exists():
+                    return {"error": f"clip '{c['source']}' is not a finished job, a folder or a video"}
+                if src.is_dir() and not any(p.suffix.lower() in (".png", ".jpg", ".jpeg") for p in src.iterdir()):
+                    return {"error": f"clip '{c['source']}' has no PNG or JPG frames"}
+                if "hold" not in c and (src.parent / "job.json").is_file():   # a shot rendered with step=2 keeps its speed
+                    try:
+                        c["hold"] = max(1, int(json.loads((src.parent / "job.json").read_text(encoding="utf-8")).get("hold", 1)))
+                    except (OSError, ValueError):
+                        pass
+                c["source"] = str(src)
+                if size is None and src.is_dir():
+                    first = next(p for p in sorted(src.iterdir()) if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
+                    img = bpy.data.images.load(str(first), check_existing=False)
+                    size = [int(img.size[0]), int(img.size[1])]
+                    bpy.data.images.remove(img)
+            elif c.get("title") is None:
+                return {"error": "every clip needs a source or a title"}
+            for k in ("title_color", "background"):
+                if c.get(k):
+                    c[k] = list(_fs_color(c[k]))
+            rows.append(c)
+        if isinstance(resolution, str):
+            resolution = _RJ_ASPECTS.get(resolution)
+        size = [int(v) for v in resolution] if resolution else size or [scene.render.resolution_x, scene.render.resolution_y]
+        name = _rj_clean(name or "film")
+        job_dir = root / name
+        if _rj_busy(job_dir):
+            return {"error": f"job '{name}' is still running: wait, cancel it, or use another name"}
+        job_dir.mkdir(parents=True, exist_ok=True)
+        rate = float(fps) if fps else scene.render.fps / scene.render.fps_base
+        job = {"kind": "edit", "name": name, "clips": rows, "size": size, "fps": [int(round(rate)), 1.0], "video": str(job_dir / f"{name}.mp4"),
+               "fade_in": int(fade_in_s * rate), "fade_out": int(fade_out_s * rate)}
+        run = _rj_launch(job_dir, job)
+        if "error" in run:
+            return run
+        return kit_render_output(action="status", name=name, wait_s=wait_s or 60.0, asset_name=asset_name)
+
+    if action == "sprites":
+        objs, missing = _fs_subjects([subject] if isinstance(subject, str) else subject)
+        if missing or not objs:
+            return {"error": f"subject not found: {missing or subject}"}
+        n = int(directions)
+        if not 1 <= n <= 32:
+            return {"error": "directions must be 1 to 32 (1, 4, 8 and 16 are usual)"}
+        arms = {m.object for o in objs for m in o.modifiers if m.type == "ARMATURE" and m.object}
+        family = {o.name for o in objs} | {c.name for a in list(arms) + objs for c in a.children_recursive}  # hair, held things
+        todo = list(range(int(frames[0]), int(frames[1]) + 1, max(1, int(step)))) if frames and len(frames) == 2 else [int(frame if frame is not None else scene.frame_current)]
+        wide = len(todo) if n > 1 else min(len(todo), int(columns or math.ceil(math.sqrt(len(todo)))))
+        if n * len(todo) > 2048 or max(n if n > 1 else math.ceil(len(todo) / wide), wide) * int(cell_px) > 16384:
+            return {"error": f"{n} x {len(todo)} cells of {cell_px} px are too many for one sheet: use step, fewer directions or smaller cells"}
+        name = _rj_clean(name or f"sprites_{objs[0].name}")
+        job_dir = root / name
+        if _rj_busy(job_dir):
+            return {"error": f"job '{name}' is still running: wait, cancel it, or use another name"}
+        (job_dir / "frames").mkdir(parents=True, exist_ok=True)
+        for p in (job_dir / "frames").iterdir():
+            if p.is_file():
+                p.unlink()
+        eng = _rj_setup(scene, {"engine": engine, "samples": samples, "quality": None, "view": view, "exposure": exposure})
+        if "error" in eng:
+            return eng
+        blend = job_dir / "scene.blend"
+        bpy.ops.wm.save_as_mainfile(filepath=str(blend), copy=True)
+        rate = float(fps) if fps else scene.render.fps / scene.render.fps_base
+        job = {"kind": "sprites", "name": name, "blend": str(blend), "subject": sorted(family), "frames": todo, "directions": n, "cell": int(cell_px), "columns": int(columns) if columns else None,
+               "glow": all(o.get("kit_sim") in ("fire", "embers") for o in objs),
+               "elevation": max(0.0, min(90.0, float(elevation_deg))), "fps": [int(round(rate / max(1, int(step)))) or 1, 1.0]}
+        run = _rj_launch(job_dir, job)
+        if "error" in run:
+            return run
+        return kit_render_output(action="status", name=name, wait_s=wait_s or 60.0, asset_name=asset_name)
+
+    # ---- start
+    done = _rj_setup(scene, settings)
+    if "error" in done:
+        return done
+    shots = _fs_shots(scene)
+    if camera:
+        cam = bpy.data.objects.get(camera)
+        if cam is None or cam.type != "CAMERA":
+            return {"error": f"camera '{camera}' not found", "cameras": [o.name for o in scene.objects if o.type == "CAMERA"]}
+        row = next((s for s in shots if s["camera"] == camera), None)
+        span = frames or (row["frames"] if row else [scene.frame_start, scene.frame_end])
+    else:
+        if scene.camera is None and not shots:
+            return {"error": "no camera in the scene: make one with camera_shot"}
+        span = frames or [scene.frame_start, scene.frame_end]
+    todo = [int(frame)] if frame is not None else list(range(int(span[0]), int(span[1]) + 1, max(1, int(step))))
+    if not todo:
+        return {"error": "no frames to render: check frames and step"}
+    fmt = {"png": "PNG", "jpg": "JPEG", "jpeg": "JPEG", "exr": "OPEN_EXR_MULTILAYER" if passes else "OPEN_EXR"}.get(str(file_format).lower())
+    if fmt is None:
+        return {"error": "file_format must be png, jpg or exr"}
+    name = _rj_clean(name or (camera or ("still" if len(todo) == 1 else "film")))
+    job_dir = root / name
+    if _rj_busy(job_dir):
+        return {"error": f"job '{name}' is still running: wait, cancel it, or use another name"}
+    (job_dir / "frames").mkdir(parents=True, exist_ok=True)
+    pct = scene.render.resolution_percentage / 100.0
+    stamp = {"size": done["size"], "engine": done["engine"], "samples": done["samples"], "format": fmt, "camera": camera, "grade": done.get("grade"),
+             "view": done["view"], "exposure": done["exposure"], "transparent": done["transparent"], "scene": _rj_digest(scene)}
+    old = {}
+    try:
+        old = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    state = {}
+    try:
+        state = json.loads((job_dir / "progress.json").read_text(encoding="utf-8")).get("state")
+    except (OSError, ValueError, AttributeError):
+        pass
+    keep = bool(resume) and old.get("stamp") == stamp and state in ("cancelled", "rendering", "failed", "starting")
+    if not keep:  # a new take: never mix it with the frames of an older one
+        for p in (job_dir / "frames").iterdir():
+            if p.is_file():
+                p.unlink()
+    vl = bpy.context.view_layer
+    pass_props = {"z": "use_pass_z", "mist": "use_pass_mist", "normal": "use_pass_normal", "vector": "use_pass_vector", "emission": "use_pass_emit",
+                  "shadow": "use_pass_shadow", "ao": "use_pass_ambient_occlusion", "cryptomatte": "use_pass_cryptomatte_object"}
+    bad = [p for p in (passes or []) if p not in pass_props]
+    if bad:
+        return {"error": f"unknown passes {bad}", "passes": list(pass_props)}
+    im = scene.render.image_settings
+    before = {"fmt": im.file_format, "media": getattr(im, "media_type", None), "mode": im.color_mode, "path": scene.render.filepath}
+    passes_before = {pass_props[p]: getattr(vl, pass_props[p]) for p in (passes or [])}
+    packed = []
+    for img in bpy.data.images:  # pictures that live only in memory would be blank in the copy
+        if img.is_dirty and img.users and img.source in ("GENERATED", "FILE") and img.name not in ("Render Result", "Viewer Node"):
+            try:
+                img.pack()
+                packed.append(img.name)
+            except RuntimeError:
+                pass
+    blend = job_dir / "scene.blend"
+    try:
+        _rj_set_media(im, "MULTI_LAYER_IMAGE" if fmt == "OPEN_EXR_MULTILAYER" else "IMAGE")
+        im.file_format = fmt
+        if fmt != "JPEG":
+            im.color_mode = "RGBA" if scene.render.film_transparent or fmt.startswith("OPEN_EXR") else "RGB"
+        for p in passes or []:
+            setattr(vl, pass_props[p], True)
+        bpy.ops.wm.save_as_mainfile(filepath=str(blend), copy=True)
+    finally:
+        if before["media"] is not None:
+            im.media_type = before["media"]
+        im.file_format = before["fmt"]
+        try:
+            im.color_mode = before["mode"]
+        except TypeError:
+            pass
+        for k, v in passes_before.items():
+            setattr(vl, k, v)
+    want_video = (len(todo) > 1 and fmt in ("PNG", "JPEG") and not scene.render.film_transparent) if video is None else bool(video) and len(todo) > 1
+    blur = done.get("motion_blur")
+    job = {"kind": "frames", "name": name, "blend": str(blend), "camera": camera, "frames": todo, "resume": keep, "stamp": stamp, "hold": max(1, int(step)),
+           "reuse": len(todo) > 2 and not blur and (_rj_held_drawings() if reuse is None else bool(reuse)),
+           "fps": [scene.render.fps, scene.render.fps_base], "video": str(job_dir / f"{name}.mp4") if want_video else None,
+           "simulate": any(m.type in ("CLOTH", "SOFT_BODY", "FLUID", "DYNAMIC_PAINT", "PARTICLE_SYSTEM") for o in scene.objects for m in o.modifiers)}
+    run = _rj_launch(job_dir, job)
+    if "error" in run:
+        return run
+    out = kit_render_output(action="status", name=name, wait_s=wait_s, asset_name=asset_name)
+    out["settings"] = {k: done[k] for k in ("engine", "size", "fps", "samples", "view") if k in done}
+    out["seconds_of_film"] = round(len(todo) * max(1, int(step)) / (scene.render.fps / scene.render.fps_base), 2)
+    if job["reuse"]:
+        out["reuse"] = "frames that look like the one before are copied, not rendered again (reuse=False switches it off)"
+    if keep:
+        out["resumed"] = "frames that were finished before are kept"
+    if done.get("note"):
+        out["note"] = done["note"]
+    if packed:
+        out["packed_images"] = packed
+    if pct < 1:
+        out["size_note"] = f"rendered at {int(pct * 100)}% of the full size; quality='final' for the real one"
+    return out
+
+# --- surfaces.py ---
+"""
+Surfaces of real things as procedural materials: metal, wood, stone, glass, water, skin, cloth, food, light.
+Patterns are sized in metres (a brick stays 25 cm on a wall and on a tower), work in EEVEE and Cycles, and need no UVs.
+"""
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import bpy
+    from mathutils import Vector
+except ImportError:
+    bpy = None
+    Vector = None
+
+
+# col, col2: main and second colour | mix: how they are mixed | size: size of the pattern in metres
+# rough: lowest and highest roughness | bump: depth of the relief (0-1) | fine: size of the small grain in metres
+_SF: Dict[str, Dict[str, Any]] = {
+    # metal
+    "metal_steel": {"group": "metal", "col": "#B4B8BD", "col2": "#8E949B", "mix": "noise", "size": 0.4, "rough": (0.24, 0.42), "metal": 1.0, "bump": 0.05, "fine": 0.004},
+    "brushed_steel": {"group": "metal", "col": "#B9BCC0", "col2": "#A4A8AD", "mix": "brushed", "size": 0.0025, "rough": (0.22, 0.44), "metal": 1.0, "bump": 0.06},
+    "chrome": {"group": "metal", "col": "#D9DCE0", "rough": (0.03, 0.06), "metal": 1.0, "size": 0.5},
+    "aluminium": {"group": "metal", "col": "#CDD0D3", "col2": "#BABDC1", "mix": "noise", "size": 0.3, "rough": (0.32, 0.46), "metal": 1.0, "bump": 0.05, "fine": 0.0015},
+    "gold_trim": {"group": "metal", "col": "#F2C14E", "col2": "#D99A2B", "mix": "noise", "size": 0.12, "rough": (0.14, 0.3), "metal": 1.0, "bump": 0.03, "fine": 0.004},
+    "copper": {"group": "metal", "col": "#C9764A", "col2": "#9A4F2E", "mix": "noise", "size": 0.12, "rough": (0.2, 0.4), "metal": 1.0, "bump": 0.04, "fine": 0.004},
+    "bronze_old": {"group": "metal", "col": "#7A5A34", "col2": "#4F8272", "mix": "patches", "size": 0.12, "cover": 0.4, "rough": (0.3, 0.8), "metal": 1.0, "metal2": 0.0, "bump": 0.15, "fine": 0.006},
+    "iron_rusty": {"group": "metal", "col": "#5E6064", "col2": "#7A3B1C", "col3": "#B5622B", "mix": "patches", "size": 0.18, "cover": 0.55, "rough": (0.38, 0.95), "metal": 1.0, "metal2": 0.0, "bump": 0.3, "fine": 0.005},
+    "painted_metal": {"group": "metal", "col": "#2F6DA8", "col2": "#6B6E72", "mix": "patches", "size": 0.09, "cover": 0.16, "rough": (0.34, 0.6), "metal": 0.0, "metal2": 1.0, "bump": 0.2, "fine": 0.006, "sharp": 0.95},
+    "car_paint": {"group": "metal", "col": "#A31621", "rough": (0.32, 0.36), "metal": 0.45, "coat": 1.0, "size": 0.5, "flakes": 0.0012},
+    # wood
+    "wood_warm": {"group": "wood", "col": "#A8713F", "col2": "#6E4121", "mix": "wood", "size": 0.03, "rough": (0.42, 0.68), "bump": 0.18},
+    "wood_dark": {"group": "wood", "col": "#5A3620", "col2": "#2E1A0F", "mix": "wood", "size": 0.03, "rough": (0.32, 0.56), "bump": 0.15},
+    "wood_light": {"group": "wood", "col": "#D9B98A", "col2": "#B98F5C", "mix": "wood", "size": 0.035, "rough": (0.45, 0.7), "bump": 0.14},
+    "bark": {"group": "wood", "col": "#5B4635", "col2": "#2C211A", "mix": "bark", "size": 0.05, "rough": (0.85, 1.0), "bump": 0.9},
+    # stone, building, ground
+    "stone_slate": {"group": "stone", "col": "#6B6F75", "col2": "#474B52", "mix": "noise", "size": 0.35, "rough": (0.7, 0.95), "bump": 0.45, "fine": 0.02},
+    "marble": {"group": "stone", "col": "#EDEBE6", "col2": "#6F747C", "mix": "veins", "size": 0.6, "rough": (0.08, 0.2), "sss": 0.05, "sss_m": 0.01},
+    "concrete": {"group": "stone", "col": "#A3A19C", "col2": "#83817C", "mix": "noise", "size": 0.7, "rough": (0.72, 0.95), "bump": 0.22, "fine": 0.012},
+    "brick": {"group": "stone", "col": "#9A4A35", "col2": "#7A3527", "col3": "#B9B2A6", "mix": "brick", "size": 0.25, "rough": (0.8, 0.98), "bump": 0.7, "fine": 0.01},
+    "plaster": {"group": "stone", "col": "#E6E0D4", "col2": "#D3CBBB", "mix": "noise", "size": 1.2, "rough": (0.8, 0.95), "bump": 0.12, "fine": 0.008},
+    "asphalt": {"group": "stone", "col": "#3C3D40", "col2": "#55565A", "mix": "noise", "size": 0.9, "rough": (0.75, 0.95), "bump": 0.5, "fine": 0.009},
+    "sand": {"group": "stone", "col": "#D9BE8C", "col2": "#C2A06B", "mix": "ripples", "size": 0.12, "rough": (0.85, 1.0), "bump": 0.4, "fine": 0.003},
+    "dirt": {"group": "stone", "col": "#6A4E37", "col2": "#46321F", "mix": "noise", "size": 0.3, "rough": (0.85, 1.0), "bump": 0.6, "fine": 0.015},
+    "cracked_earth": {"group": "stone", "col": "#B08D67", "col2": "#3A2A1C", "mix": "cracks", "size": 0.18, "rough": (0.85, 1.0), "bump": 0.9, "fine": 0.01},
+    "snow": {"group": "stone", "col": "#F3F7FC", "col2": "#DDE8F5", "mix": "noise", "size": 0.5, "rough": (0.5, 0.75), "bump": 0.35, "fine": 0.02, "sss": 0.25, "sss_m": 0.02},
+    # clear things
+    "glass": {"group": "clear", "col": "#FFFFFF", "rough": (0.0, 0.0), "trans": 1.0, "ior": 1.5, "size": 0.5},
+    "frosted_glass": {"group": "clear", "col": "#F4F8FA", "rough": (0.28, 0.4), "trans": 1.0, "ior": 1.45, "size": 0.05, "bump": 0.06, "fine": 0.002},
+    "window": {"group": "clear", "col": "#EAF4F6", "thin": True, "size": 0.5},
+    "water": {"group": "clear", "col": "#D8F0F2", "rough": (0.0, 0.03), "trans": 1.0, "ior": 1.333, "size": 0.35, "mix": "waves", "bump": 0.2},
+    "ice": {"group": "clear", "col": "#D5ECF7", "col2": "#FFFFFF", "mix": "veins", "size": 0.25, "rough": (0.05, 0.35), "trans": 0.85, "ior": 1.31, "bump": 0.25, "fine": 0.03},
+    "jelly": {"group": "clear", "col": "#E23B4E", "rough": (0.08, 0.14), "trans": 0.7, "ior": 1.36, "sss": 0.3, "sss_m": 0.03, "size": 0.2},
+    # made by people
+    "plastic": {"group": "made", "col": "#D9382E", "rough": (0.22, 0.32), "size": 0.3, "bump": 0.02, "fine": 0.001},
+    "plastic_matte": {"group": "made", "col": "#3A3D42", "rough": (0.5, 0.62), "size": 0.3, "bump": 0.08, "fine": 0.0008},
+    "rubber": {"group": "made", "col": "#1C1D1F", "col2": "#2A2B2E", "mix": "noise", "size": 0.15, "rough": (0.65, 0.88), "bump": 0.1, "fine": 0.002},
+    "ceramic": {"group": "made", "col": "#F0ECE4", "rough": (0.06, 0.12), "coat": 0.6, "size": 0.2, "bump": 0.02, "fine": 0.03},
+    "paper": {"group": "made", "col": "#F2EDE1", "col2": "#E6DECB", "mix": "noise", "size": 0.1, "rough": (0.85, 0.95), "bump": 0.06, "fine": 0.0006},
+    "cardboard": {"group": "made", "col": "#B78E5E", "col2": "#A47C4D", "mix": "noise", "size": 0.08, "rough": (0.85, 0.98), "bump": 0.1, "fine": 0.0012},
+    # cloth
+    "cotton": {"group": "cloth", "col": "#5B7FA6", "mix": "weave", "size": 0.0012, "rough": (0.85, 0.98), "bump": 0.35, "sheen": 0.1},
+    "denim": {"group": "cloth", "col": "#2B4570", "col2": "#5F7596", "mix": "twill", "size": 0.0016, "rough": (0.85, 0.98), "bump": 0.45, "sheen": 0.08},
+    "wool": {"group": "cloth", "col": "#B7472A", "mix": "knit", "size": 0.008, "rough": (0.9, 1.0), "bump": 1.0, "sheen": 0.35},
+    "velvet": {"group": "cloth", "col": "#5C0F2B", "rough": (0.9, 1.0), "sheen": 1.0, "size": 0.15, "bump": 0.1, "fine": 0.0008},
+    "silk": {"group": "cloth", "col": "#C9A0B8", "mix": "brushed", "size": 0.0008, "rough": (0.26, 0.4), "sheen": 0.4, "aniso": 0.6, "bump": 0.03},
+    "leather": {"group": "cloth", "col": "#6B3E23", "col2": "#4A2816", "mix": "grain", "size": 0.004, "rough": (0.38, 0.62), "bump": 0.4},
+    # living things
+    "skin": {"group": "living", "col": "#D9A184", "col2": "#CE8D74", "mix": "blotches", "size": 0.05, "rough": (0.36, 0.52), "bump": 0.15, "fine": 0.0012, "sss": 0.2, "sss_m": 0.008, "sss_rgb": (1.0, 0.35, 0.2)},
+    "scales": {"group": "living", "col": "#4E7A45", "col2": "#26402A", "mix": "scales", "size": 0.02, "rough": (0.3, 0.5), "bump": 0.7},
+    "foliage_leaf": {"group": "living", "col": "#4F8F3A", "col2": "#2F6426", "mix": "noise", "size": 0.08, "rough": (0.42, 0.62), "bump": 0.15, "fine": 0.006, "sss": 0.15, "sss_m": 0.004},
+    "grass": {"group": "living", "col": "#5E8B34", "col2": "#3C6423", "mix": "noise", "size": 0.8, "rough": (0.75, 0.95), "bump": 0.6, "fine": 0.02},
+    "moss": {"group": "living", "col": "#5B7326", "col2": "#33491A", "mix": "noise", "size": 0.12, "rough": (0.9, 1.0), "bump": 0.9, "fine": 0.006, "sheen": 0.5},
+    # food
+    "bread": {"group": "food", "col": "#C98A45", "col2": "#8A4F20", "mix": "blotches", "size": 0.06, "rough": (0.6, 0.85), "bump": 0.35, "fine": 0.004, "sss": 0.08, "sss_m": 0.004},
+    "chocolate": {"group": "food", "col": "#4B2A1A", "col2": "#3A1F12", "mix": "noise", "size": 0.05, "rough": (0.28, 0.42), "bump": 0.05, "fine": 0.004, "sss": 0.05, "sss_m": 0.002},
+    "fruit": {"group": "food", "col": "#C6281F", "col2": "#D0471F", "mix": "blotches", "size": 0.07, "rough": (0.2, 0.34), "coat": 0.25, "bump": 0.04, "fine": 0.002, "sss": 0.12, "sss_m": 0.004},
+    "meat": {"group": "food", "col": "#8E3A2E", "col2": "#D9A08F", "mix": "veins", "size": 0.04, "rough": (0.25, 0.5), "bump": 0.25, "fine": 0.004, "sss": 0.15, "sss_m": 0.004},
+    # things that glow
+    "glow": {"group": "light", "col": "#FFE94A", "rough": (1.0, 1.0), "emit": 1.0, "flat": True, "size": 0.3},  # shows exactly its colour, day and night
+    "crystal_glow": {"group": "light", "col": "#5CC8F2", "rough": (0.05, 0.15), "trans": 0.6, "ior": 1.6, "emit": 2.0, "size": 0.3},
+    "neon": {"group": "light", "col": "#FF2D78", "rough": (0.3, 0.3), "emit": 12.0, "size": 0.3},
+    "screen": {"group": "light", "col": "#BFD9FF", "rough": (0.1, 0.15), "emit": 3.0, "size": 0.3},
+    "lava": {"group": "light", "col": "#1E1512", "col2": "#FF5A0A", "mix": "cracks", "size": 0.35, "rough": (0.8, 1.0), "bump": 0.8, "fine": 0.03, "emit_cracks": 14.0},
+    "hologram": {"group": "light", "col": "#37D0FF", "holo": True, "emit": 2.5, "size": 0.012},
+    # own values
+    "stylized_pbr": {"group": "own", "col": None, "mix": "noise", "size": 0.35, "rough": None},
+}
+
+
+class _SfNodes:
+    """Small helper that places nodes in columns and links by socket name."""
+
+    def __init__(self, nt):
+        self.nt, self.x = nt, -1500
+
+    def add(self, kind: str, y: int = 0, **props):
+        n = self.nt.nodes.new(kind)
+        n.location = (self.x, y)
+        self.x += 40
+        for k, v in props.items():
+            setattr(n, k, v)
+        return n
+
+    def put(self, sock, value):
+        if hasattr(value, "is_output"):
+            self.nt.links.new(value, sock)
+        elif sock.type == "RGBA" and len(tuple(value)) == 3:
+            sock.default_value = (*value, 1.0)
+        else:
+            sock.default_value = value
+
+    def math(self, op: str, a, b=None, clamp: bool = False):
+        n = self.add("ShaderNodeMath", -300, operation=op, use_clamp=clamp)
+        self.put(n.inputs[0], a)
+        if b is not None:
+            self.put(n.inputs[1], b)
+        return n.outputs[0]
+
+    def mix(self, fac, a, b, blend: str = "MIX"):
+        n = self.add("ShaderNodeMix", 200, data_type="RGBA", blend_type=blend)
+        ins = [s for s in n.inputs if s.enabled]
+        self.put(next(s for s in ins if s.name == "Factor"), fac)
+        self.put(next(s for s in ins if s.name == "A"), a)
+        self.put(next(s for s in ins if s.name == "B"), b)
+        return next(s for s in n.outputs if s.enabled)
+
+    def span(self, value, lo: float, hi: float, a: float = 0.0, b: float = 1.0):
+        n = self.add("ShaderNodeMapRange", -200, clamp=True)
+        for i, v in enumerate((value, a, b, lo, hi)):
+            self.put(n.inputs[i], v)
+        return n.outputs[0]
+
+    def noise(self, vec, detail: float = 5.0, rough: float = 0.55, distort: float = 0.0, scale: float = 1.0):
+        n = self.add("ShaderNodeTexNoise", 0)
+        self.put(n.inputs["Vector"], vec)
+        for k, v in (("Scale", scale), ("Detail", detail), ("Roughness", rough), ("Distortion", distort)):
+            n.inputs[k].default_value = v
+        return n.outputs[0]
+
+    def cells(self, vec, feature: str = "F1", scale: float = 1.0):
+        n = self.add("ShaderNodeTexVoronoi", 0, feature=feature)
+        self.put(n.inputs["Vector"], vec)
+        n.inputs["Scale"].default_value = scale
+        return n
+
+    def bands(self, vec, distort: float, detail: float, detail_scale: float, direction: str = "X", profile: str = "SIN"):
+        n = self.add("ShaderNodeTexWave", 0, wave_type="BANDS", bands_direction=direction, wave_profile=profile)
+        self.put(n.inputs["Vector"], vec)
+        for k, v in (("Scale", 1.0), ("Distortion", distort), ("Detail", detail), ("Detail Scale", detail_scale)):
+            n.inputs[k].default_value = v
+        return n.outputs["Fac"]
+
+
+def _sf_pattern(g: _SfNodes, kind: str, vec, along, cfg: Dict[str, Any]):
+    """(mixing factor, height) for one kind of pattern. vec is measured in pattern sizes, along runs on the longest side."""
+    if kind == "wood":  # growth rings cut lengthwise, plus thin fibres
+        ring = g.bands(along, 5.0, 3.0, 1.2)
+        fib = g.add("ShaderNodeMapping", -100)
+        g.put(fib.inputs["Vector"], along)
+        fib.inputs["Scale"].default_value = (9.0, 9.0, 0.25)
+        fibre = g.noise(fib.outputs[0], 4.0, 0.6)
+        fac = g.math("ADD", g.math("MULTIPLY", ring, 0.65), g.math("MULTIPLY", g.span(fibre, 0.0, 1.0, 0.3, 0.7), 0.45), True)
+        return fac, g.math("SUBTRACT", 1.0, fac)
+    if kind == "bark":
+        m = g.add("ShaderNodeMapping", -100)
+        g.put(m.inputs["Vector"], along)
+        m.inputs["Scale"].default_value = (1.0, 1.0, 0.22)
+        warp = g.noise(m.outputs[0], 3.0, 0.6)
+        v = g.add("ShaderNodeVectorMath", -100, operation="ADD")
+        g.put(v.inputs[0], m.outputs[0])
+        g.put(v.inputs[1], warp)
+        cell = g.cells(v.outputs[0], "DISTANCE_TO_EDGE").outputs["Distance"]
+        ridge = g.span(cell, 0.0, 1.0, 0.0, 0.3)
+        return g.math("SUBTRACT", 1.0, ridge), ridge
+    if kind == "veins":
+        n = g.noise(vec, 9.0, 0.62, 1.6)
+        thin = g.math("SUBTRACT", 1.0, g.math("MULTIPLY", g.math("ABSOLUTE", g.math("SUBTRACT", n, 0.5)), 14.0), True)
+        cloud = g.span(g.noise(vec, 4.0, 0.5, 0.0, 0.7), 0.0, 0.35, 0.45, 0.75)
+        fac = g.math("MAXIMUM", g.math("MULTIPLY", g.math("POWER", thin, 1.6), 0.75), cloud)
+        return fac, fac
+    if kind == "brick":  # walls along X or Y: x + y runs along both; tops and floors are laid flat
+        s = g.add("ShaderNodeSeparateXYZ", -100)
+        g.put(s.inputs[0], vec)
+        nrm = g.add("ShaderNodeSeparateXYZ", -300)
+        g.put(nrm.inputs[0], g.add("ShaderNodeTexCoord", -300).outputs["Normal"])
+        flat = g.math("GREATER_THAN", g.math("ABSOLUTE", nrm.outputs[2]), 0.72)
+        wall = g.math("SUBTRACT", 1.0, flat)
+        c = g.add("ShaderNodeCombineXYZ", -100)
+        g.put(c.inputs[0], g.math("ADD", s.outputs[0], g.math("MULTIPLY", s.outputs[1], wall)))
+        g.put(c.inputs[1], g.math("ADD", g.math("MULTIPLY", s.outputs[2], wall), g.math("MULTIPLY", s.outputs[1], flat)))
+        b = g.add("ShaderNodeTexBrick", 0)
+        g.put(b.inputs["Vector"], c.outputs[0])
+        for k, v in (("Scale", 1.0), ("Mortar Size", 0.02), ("Mortar Smooth", 0.3), ("Bias", 0.0), ("Brick Width", 1.0), ("Row Height", 0.3)):
+            b.inputs[k].default_value = v
+        for k, v in (("Color1", (0, 0, 0)), ("Color2", (1, 1, 1)), ("Mortar", (0, 0, 0))):
+            g.put(b.inputs[k], v)
+        cfg["_mortar"] = b.outputs["Fac"]
+        return b.outputs["Color"], g.math("SUBTRACT", 1.0, b.outputs["Fac"])
+    if kind == "brushed":
+        m = g.add("ShaderNodeMapping", -100)
+        g.put(m.inputs["Vector"], along)
+        m.inputs["Scale"].default_value = (1.0, 1.0, 0.004)
+        n = g.noise(m.outputs[0], 3.0, 0.7)
+        return n, n
+    if kind == "patches":  # rust, old bronze, flaked paint: two materials with a ragged border
+        big = g.noise(vec, 8.0, 0.62, 0.4)
+        at = 0.5 + 0.17 * (1.0 - 2.0 * float(cfg.get("cover", 0.4)))
+        soft = 0.02 if cfg.get("sharp") else 0.06
+        fac = g.span(big, 0.0, 1.0, at - soft, at + soft)
+        return fac, (g.math("SUBTRACT", 1.0, fac) if cfg.get("sharp") else fac)
+    if kind == "blotches":
+        fac = g.span(g.noise(vec, 3.0, 0.5, 0.3), 0.0, 1.0, 0.38, 0.72)
+        return fac, None
+    if kind == "waves":
+        a = g.noise(vec, 3.0, 0.45, 0.6)
+        b = g.noise(vec, 2.0, 0.4, 0.2, 3.3)
+        h = g.math("ADD", a, g.math("MULTIPLY", b, 0.35))
+        return None, h
+    if kind == "ripples":
+        h = g.bands(vec, 3.5, 2.0, 0.8, "DIAGONAL")
+        return h, h
+    if kind == "cracks":
+        warp = g.add("ShaderNodeVectorMath", -100, operation="ADD")
+        g.put(warp.inputs[0], vec)
+        g.put(warp.inputs[1], g.noise(vec, 5.0, 0.6, 0.0, 1.8))
+        d = g.cells(warp.outputs[0], "DISTANCE_TO_EDGE").outputs["Distance"]
+        plate = g.span(d, 0.0, 1.0, 0.012, 0.09)
+        return g.math("SUBTRACT", 1.0, plate), plate
+    if kind in ("weave", "twill", "knit"):
+        a = g.bands(vec, 0.0, 0.0, 1.0, "DIAGONAL")
+        if kind == "twill":
+            h = a
+        else:
+            flip = g.add("ShaderNodeMapping", -100)
+            g.put(flip.inputs["Vector"], vec)
+            flip.inputs["Scale"].default_value = (1.0, -1.0, 1.0)
+            b = g.bands(flip.outputs[0], 0.0, 0.0, 1.0, "DIAGONAL")
+            h = g.math("MAXIMUM", a, b) if kind == "weave" else g.math("MULTIPLY", a, b)
+        return g.math("SUBTRACT", 1.0, h), h
+    if kind == "grain":
+        d = g.cells(vec, "DISTANCE_TO_EDGE").outputs["Distance"]
+        bump = g.span(d, 0.0, 1.0, 0.0, 0.25)
+        return g.math("SUBTRACT", 1.0, bump), bump
+    if kind == "scales":
+        d = g.cells(vec, "F1").outputs["Distance"]
+        return g.span(d, 0.0, 1.0, 0.25, 0.7), g.math("SUBTRACT", 1.0, d)
+    n = g.span(g.noise(vec), 0.0, 1.0, 0.32, 0.68)  # noise
+    return n, None
+
+
+def _sf_look_flags(mat, clear: bool):
+    """Glass and water need refraction switched on for EEVEE; its name depends on the version."""
+    scene = bpy.context.scene
+    if not clear:
+        return
+    for attr in ("use_raytrace_refraction", "use_screen_refraction"):
+        if hasattr(mat, attr):
+            setattr(mat, attr, True)
+    ee = getattr(scene, "eevee", None)
+    for attr in ("use_raytracing", "use_ssr", "use_ssr_refraction"):
+        if ee is not None and hasattr(ee, attr):
+            try:
+                setattr(ee, attr, True)
+            except Exception:
+                pass
+
+
+def _sf_transparent(mat):
+    if hasattr(mat, "surface_render_method"):
+        mat.surface_render_method = "BLENDED"
+    elif hasattr(mat, "blend_method"):
+        mat.blend_method = "BLEND"
+        if hasattr(mat, "shadow_method"):
+            mat.shadow_method = "HASHED"
+
+
+def _sf_build(mat, name: str, cfg: Dict[str, Any], size: float, axis: int, wear: float, dirt: float) -> Dict[str, Any]:
+    nt = mat.node_tree
+    nt.nodes.clear()
+    g = _SfNodes(nt)
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (700, 0)
+    col = cfg["col"]
+    coord = g.add("ShaderNodeTexCoord", 0)
+    obj_co = coord.outputs["Object"]
+
+    if cfg.get("holo"):
+        s = g.add("ShaderNodeSeparateXYZ", -100)
+        g.put(s.inputs[0], obj_co)
+        lines = g.math("SINE", g.math("MULTIPLY", s.outputs[2], 2 * math.pi / size))
+        lay = g.add("ShaderNodeLayerWeight", -200)
+        lay.inputs[0].default_value = 0.35
+        rim = lay.outputs["Facing"]
+        amount = g.math("ADD", g.math("MULTIPLY", g.math("ADD", lines, 1.0), 0.12), g.math("MULTIPLY", rim, 0.7), True)
+        em, tr, mx = g.add("ShaderNodeEmission", 100), g.add("ShaderNodeBsdfTransparent", -50), g.add("ShaderNodeMixShader", 0)
+        g.put(em.inputs[0], col)
+        em.inputs[1].default_value = float(cfg.get("emit", 2.5))
+        g.put(mx.inputs[0], amount)
+        nt.links.new(tr.outputs[0], mx.inputs[1])
+        nt.links.new(em.outputs[0], mx.inputs[2])
+        nt.links.new(mx.outputs[0], out.inputs["Surface"])
+        _sf_transparent(mat)
+        return {"bump": False, "shader": "emission"}
+    if cfg.get("thin"):  # a pane without thickness: clear in the middle, mirror at flat angles
+        fr = g.add("ShaderNodeFresnel", -200)
+        fr.inputs[0].default_value = 1.5
+        tr, gl, mx = g.add("ShaderNodeBsdfTransparent", 100), g.add("ShaderNodeBsdfGlossy", -50), g.add("ShaderNodeMixShader", 0)
+        g.put(tr.inputs[0], col)
+        g.put(gl.inputs[0], (1.0, 1.0, 1.0))
+        gl.inputs["Roughness"].default_value = 0.02
+        nt.links.new(fr.outputs[0], mx.inputs[0])
+        nt.links.new(tr.outputs[0], mx.inputs[1])
+        nt.links.new(gl.outputs[0], mx.inputs[2])
+        nt.links.new(mx.outputs[0], out.inputs["Surface"])
+        _sf_transparent(mat)
+        return {"bump": False, "shader": "thin glass"}
+
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    bsdf.location = (400, 0)
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    mp = g.add("ShaderNodeMapping", 0)
+    g.put(mp.inputs["Vector"], obj_co)
+    mp.inputs["Scale"].default_value = (1.0 / size,) * 3
+    vec = mp.outputs[0]
+    # a second copy whose Z runs along the longest side of the object: grain and brush lines follow it
+    turn = g.add("ShaderNodeMapping", 200)
+    g.put(turn.inputs["Vector"], vec)
+    turn.inputs["Rotation"].default_value = {0: (0.0, math.pi / 2, 0.0), 1: (math.pi / 2, 0.0, 0.0)}.get(axis, (0.0, 0.0, 0.0))
+    along = turn.outputs[0]
+
+    fac = height = None
+    if cfg.get("mix"):
+        fac, height = _sf_pattern(g, cfg["mix"], vec, along, cfg)
+    base = col
+    if cfg.get("col2") is not None and fac is not None:
+        base = g.mix(fac, col, cfg["col2"])
+        if cfg.get("col3") is not None:
+            if "_mortar" in cfg:
+                base = g.mix(cfg["_mortar"], base, cfg["col3"])
+            else:  # a third tone inside the second material
+                spots = g.span(g.noise(vec, 6.0, 0.6, 0.0, 3.0), 0.0, 1.0, 0.45, 0.7)
+                base = g.mix(g.math("MULTIPLY", spots, fac), base, cfg["col3"])
+    elif cfg.get("mix") in ("weave", "knit") and fac is not None:
+        base = g.mix(g.math("MULTIPLY", fac, 0.45), col, tuple(c * 0.35 for c in col))
+
+    lo, hi = cfg["rough"]
+    if cfg.get("mix") == "patches":
+        rough = g.span(fac, lo, hi)
+    elif hi > lo:
+        rough = g.span(fac if cfg.get("mix") in ("brushed", "wood") else g.noise(vec, 4.0, 0.6, 0.0, 1.7), lo, hi, 0.3, 0.7)
+    else:
+        rough = lo
+    metal = float(cfg.get("metal", 0.0))
+    metallic = g.span(fac, metal, float(cfg["metal2"])) if "metal2" in cfg and fac is not None else metal
+
+    if cfg.get("flakes"):  # metallic paint: tiny mirrors under a clear coat
+        fl = g.cells(obj_co, "F1", 1.0 / float(cfg["flakes"]))
+        base = g.mix(g.math("MULTIPLY", g.span(fl.outputs["Color"], 0.0, 1.0, 0.55, 1.0), 0.35), base, tuple(min(1.0, c * 2.2 + 0.05) for c in col))
+
+    if dirt > 0:  # dust and grease collect where little light gets in
+        ao = g.add("ShaderNodeAmbientOcclusion", 300)
+        ao.inputs["Distance"].default_value = max(size * 0.6, 0.004)
+        broken = g.span(g.noise(vec, 6.0, 0.65, 0.0, 2.3), 0.35, 1.0, 0.3, 0.7)
+        amount = g.math("MULTIPLY", g.math("MULTIPLY", g.span(ao.outputs["AO"], 1.0, 0.0, 0.25, 0.95), broken), 0.95 * dirt, True)
+        base = g.mix(amount, base, _fs_color("#2A2119"))
+        rough = g.math("ADD", rough, g.math("MULTIPLY", amount, 0.35), True)
+    if wear > 0:  # edges are rubbed first: a rounded normal differs from the real one only at an edge (EEVEE has no such node: patches only)
+        bev = g.add("ShaderNodeBevel", 450, samples=6)
+        bev.inputs["Radius"].default_value = max(0.0008, cfg.get("_span", 1.0) * 0.012)
+        same = g.add("ShaderNodeVectorMath", 450, operation="DOT_PRODUCT")
+        g.put(same.inputs[0], bev.outputs[0])
+        g.put(same.inputs[1], g.add("ShaderNodeNewGeometry", 450).outputs["Normal"])
+        edge = g.span(g.math("SUBTRACT", 1.0, same.outputs["Value"]), 0.0, 1.0, 0.015, 0.16)
+        broken = g.noise(vec, 7.0, 0.7, 0.0, 3.1)
+        rubbed = g.math("MULTIPLY", edge, g.span(broken, 0.15, 1.0, 0.38, 0.56))
+        spots = g.math("MULTIPLY", g.span(broken, 0.0, 1.0, 0.655, 0.70), 0.6)
+        amount = g.math("MULTIPLY", g.math("MAXIMUM", rubbed, spots), min(1.0, wear * 1.4), True)
+        under = cfg.get("under") or ("#8C8F93" if cfg["group"] == "metal" else None)
+        base = g.mix(amount, base, _fs_color(under) if under else tuple(min(1.0, c * 1.55 + 0.06) for c in col))
+        if cfg["group"] == "metal" and metal < 1.0:
+            metallic = g.math("MAXIMUM", metallic, amount)
+
+    def put(alias: str, value):
+        sock = _resolve_socket(bsdf.inputs, alias)
+        if sock is not None and value is not None:
+            sock.default_value = (*col, 1.0) if alias == "base_color" and hasattr(value, "is_output") else sock.default_value
+            g.put(sock, value)
+        return sock
+
+    put("base_color", base)
+    put("roughness", rough)
+    put("metallic", metallic)
+    if "ior" in cfg:
+        put("IOR", float(cfg["ior"]))
+    put("transmission", float(cfg.get("trans", 0.0)))
+    put("coat", float(cfg.get("coat", 0.0)))
+    if cfg.get("coat"):
+        put("Coat Roughness", 0.03)
+    if cfg.get("sheen"):
+        put("Sheen Weight", float(cfg["sheen"]))
+        put("Sheen Roughness", 0.35)
+        put("Sheen Tint", tuple(min(1.0, c * 1.6 + 0.1) for c in col))
+    if cfg.get("aniso"):
+        put("Anisotropic", float(cfg["aniso"]))
+    if cfg.get("sss"):
+        put("subsurface", float(cfg["sss"]))
+        put("Subsurface Radius", tuple(cfg.get("sss_rgb", (1.0, 0.7, 0.5))))
+        put("Subsurface Scale", float(cfg.get("sss_m", 0.01)) * cfg.get("_k", 1.0))
+    if cfg.get("flat"):  # lamps would add their light to the glow and bleach it
+        put("base_color", (0.0, 0.0, 0.0))
+        put("specular", 0.0)
+    if cfg.get("emit"):
+        put("emission", col)
+        put("emission_strength", float(cfg["emit"]))
+    if cfg.get("emit_cracks") and fac is not None:
+        put("emission", cfg["col2"])
+        glow = g.math("MULTIPLY", g.math("POWER", fac, 1.5), float(cfg["emit_cracks"]))
+        put("emission_strength", glow)
+
+    bump = float(cfg.get("bump", 0.0) or 0.0)
+    if bump > 0:
+        normal = None
+        if height is not None:
+            b = g.add("ShaderNodeBump", -400)
+            b.inputs["Strength"].default_value = min(1.0, bump)
+            b.inputs["Distance"].default_value = size * {"brick": 0.03, "bark": 0.35, "cracks": 0.12, "scales": 0.18, "waves": 0.08, "ripples": 0.12,
+                                                         "wood": 0.03, "knit": 0.4, "veins": 0.02, "brushed": 0.25}.get(cfg.get("mix"), 0.2)
+            g.put(b.inputs["Height"], height)
+            normal = b.outputs[0]
+        if cfg.get("fine"):
+            fine = float(cfg["fine"]) * cfg.get("_k", 1.0)
+            m2 = g.add("ShaderNodeMapping", -500)
+            g.put(m2.inputs["Vector"], obj_co)
+            m2.inputs["Scale"].default_value = (1.0 / fine,) * 3
+            b2 = g.add("ShaderNodeBump", -500)
+            b2.inputs["Strength"].default_value = min(1.0, bump)
+            b2.inputs["Distance"].default_value = fine * 0.25
+            g.put(b2.inputs["Height"], g.noise(m2.outputs[0], 6.0, 0.65))
+            if normal is not None:
+                g.put(b2.inputs["Normal"], normal)
+            normal = b2.outputs[0]
+        if normal is not None:
+            g.put(_resolve_socket(bsdf.inputs, "normal"), normal)
+    _sf_look_flags(mat, cfg.get("trans", 0.0) > 0.3)
+    return {"bump": bump > 0, "shader": "principled"}
+
+
+def kit_material_preset(
+    obj_name: Optional[str] = None,
+    preset: str = "stylized_pbr",
+    base_color: Any = None,
+    secondary_color: Any = None,
+    roughness: Optional[float] = None,
+    metallic: Optional[float] = None,
+    emission_strength: Optional[float] = None,
+    material_name: Optional[str] = None,
+    scale: float = 1.0,
+    wear: float = 0.0,
+    dirt: float = 0.0,
+    slot: int = 0,
+    bake_to_texture: bool = False,
+    texture_size: int = 1024,
+) -> Dict[str, Any]:
+    """Give an object (or only a new material) the surface of a real thing.
+
+    preset: any name of _SF ("list" returns them by group). base_color and secondary_color ("#RRGGBB" or linear
+    [r, g, b]), roughness, metallic and emission_strength replace the preset's own values. scale makes the pattern
+    larger or smaller, wear rubs the edges, dirt fills the corners (both 0-1). Patterns are measured in metres and
+    never larger than the object. slot picks the material slot of a mesh with several materials."""
+    if bpy is None:
+        return {"error": "material_apply_preset needs Blender"}
+    key = str(preset or "").strip().lower().replace(" ", "_").replace("-", "_")
+    groups: Dict[str, List[str]] = {}
+    for k, v in _SF.items():
+        groups.setdefault(v["group"], []).append(k)
+    if key == "list":
+        return {"presets": groups, "count": len(_SF)}
+    if key not in _SF:
+        return {"error": f"unknown surface '{preset}'", "presets": groups,
+                "next": "take the nearest one and change base_color, roughness and scale, or build it with node_graph_build"}
+    obj = bpy.data.objects.get(obj_name) if obj_name else None
+    if obj_name and (obj is None or not hasattr(obj.data, "materials")):
+        return {"error": f"Mesh object '{obj_name}' not found"}
+
+    cfg = dict(_SF[key])
+    own = key == "stylized_pbr"
+    first = _fs_color(base_color, _fs_color(cfg["col"]) if cfg["col"] else (0.75, 0.25, 0.22))
+    if secondary_color is not None:
+        second = _fs_color(secondary_color)
+    elif cfg.get("col2") and base_color is None:
+        second = _fs_color(cfg["col2"])
+    elif cfg.get("col2") and cfg.get("mix") not in ("patches", "veins", "cracks"):  # the second tone follows a new first tone
+        a, b = _fs_color(cfg["col"]), _fs_color(cfg["col2"])
+        second = tuple(min(1.0, f * (y + 0.02) / (x + 0.02)) for f, x, y in zip(first, a, b))
+    elif cfg.get("col2"):
+        second = _fs_color(cfg["col2"])
+    else:
+        second = None
+    cfg["col"], cfg["col2"] = first, second
+    if cfg.get("col3"):
+        cfg["col3"] = _fs_color(cfg["col3"])
+    if own:
+        r = 0.65 if roughness is None else float(roughness)
+        cfg["rough"] = (r, r)
+        if second is None:
+            cfg["mix"] = None
+    elif roughness is not None and cfg.get("rough"):
+        lo, hi = cfg["rough"]
+        half = (hi - lo) / 2
+        cfg["rough"] = (max(0.0, float(roughness) - half), min(1.0, float(roughness) + half))
+    if metallic is not None:
+        cfg["metal"] = float(metallic)
+    if emission_strength:
+        cfg["emit"] = float(emission_strength)
+
+    dims = [1.0, 1.0, 1.0]
+    if obj is not None and obj.type == "MESH" and len(obj.data.vertices):
+        cs = [Vector(c) for c in obj.bound_box]
+        dims = [max(c[i] for c in cs) - min(c[i] for c in cs) for i in range(3)]
+        big = max(dims)
+        sc = [abs(s) for s in obj.scale]
+        real = big * max(sc)
+    else:
+        big = real = 0.0
+    want = float(cfg["size"]) * max(1e-3, float(scale))
+    # a doll's house gets small bricks and a palace in the distance no invisible ones
+    size = min(max(want, real / 400.0), real / 1.5) if real else want
+    k = size / want if want else 1.0
+    cfg["_k"] = k * float(scale)
+    cfg["_span"] = max(dims) if obj is not None else 1.0
+    if obj is not None and real and big:  # object coordinates are measured before the object's scale
+        f = big / real
+        size, cfg["_k"] = size * f, cfg["_k"] * f
+
+    mat_name = material_name or (f"MAT_{obj.name}_{key}" if obj else f"MAT_{key}")
+    mat = bpy.data.materials.get(mat_name) or bpy.data.materials.new(name=mat_name)
+    if not mat.node_tree or not getattr(mat, "use_nodes", True):
+        mat.use_nodes = True
+    built = _sf_build(mat, key, cfg, size, dims.index(max(dims)), max(0.0, min(1.0, float(wear))), max(0.0, min(1.0, float(dirt))))
+    mat.diffuse_color = (*first, 1.0)
+    mat.metallic, mat.roughness = float(cfg.get("metal", 0.0)), float((cfg.get("rough") or (0.4, 0.4))[0])
+    mat["kit_surface"] = key
+
+    if obj is not None:
+        mats = obj.data.materials
+        while len(mats) <= int(slot):
+            mats.append(None)
+        mats[int(slot)] = mat
+
+    baked = None
+    if bake_to_texture and obj is not None:
+        maps = ["DIFFUSE", "ROUGHNESS"] + (["METALLIC"] if cfg.get("metal") or cfg.get("metal2") else []) + (["NORMAL"] if built["bump"] else [])
+        maps += ["EMIT"] if cfg.get("emit") or cfg.get("emit_cracks") else []
+        baked = kit_bake_maps(lp_obj_name=obj.name, maps=maps, texture_size=int(texture_size), asset_name=obj.name, apply=True)
+
+    out = {
+        "object": obj.name if obj else None,
+        "material": mat.name,
+        "preset": key,
+        "group": cfg["group"],
+        "pattern_m": round(size * (real / big if big else 1.0), 5),
+        "bake_to_texture": bool(baked and baked.get("pass")),
+        "texture_size": texture_size,
+        "baked": baked,
+    }
+    notes = []
+    if cfg.get("trans", 0.0) > 0.3:
+        notes.append("clear things need something around and behind them: a sky (scene_light_rig world) and a background; Cycles shows them best")
+        if obj is not None and obj.type == "MESH" and min(dims) < 1e-6:
+            notes.append("this mesh has no thickness: use preset='window', or mesh_modifier(recipe='shell') first")
+    if cfg.get("group") == "metal" and cfg.get("metal", 0.0) > 0.9:
+        notes.append("metal mirrors its surroundings: without a sky or lamps around it, it looks black")
+    if wear > 0 and bpy.context.scene.render.engine != "CYCLES":
+        notes.append("rubbed edges show in Cycles; EEVEE shows only the worn spots")
+    if notes:
+        out["notes"] = notes
+    if not baked:
+        out["export"] = "lives in Blender only: bake_to_texture=True (or bake_maps with apply=True) before the file leaves Blender"
+    return out
+
+# --- drawn_fx.py ---
+"""
+Effects drawn frame by frame, for blender-kit v4.4.
+
+  kit_fx_drawn   fire, smoke and energy in the look of hand-drawn animation: flat shapes, sharp licks, soft light round
+                 them, about 12 drawings per second. One object plays its drawings by itself and can be moved, turned, copied.
+
+How a drawing is made: licks (curved paths with a width) are melted together in a distance field, so tips stay sharp and
+the gaps between them round; the outline of that field is one flat shape. The same licks, shorter and thinner, give the
+hotter layers inside. Every shape is a mesh, so it stays sharp at any size.
+"""
+import math
+import random
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+try:
+    import bpy
+    from mathutils.geometry import tessellate_polygon
+except ImportError:
+    bpy = None
+    tessellate_polygon = None
+
+_DX_TAU = 2 * math.pi
+
+# core = hottest, inside; mid; rim = outer edge; each from its foot (0) to its tip (1)
+_DX_PALETTES: Dict[str, Dict[str, str]] = {
+    "fire": {"core0": "#FFF02E", "core1": "#FFC81E", "mid0": "#FFC21A", "mid1": "#FA7A14", "rim0": "#FF9A12", "rim1": "#EE3A18",
+             "glow": "#FF2A22", "smoke": "#93797A", "shade": "#4B3A40", "edge": "#C6ABA6", "deep": "#5A1D22", "spark": "#FFD21E"},
+    "hellfire": {"core0": "#FFC83C", "core1": "#FF8A20", "mid0": "#FF7A24", "mid1": "#D8281C", "rim0": "#E8381A", "rim1": "#8E0F20",
+                 "glow": "#E0101E", "smoke": "#6E5058", "shade": "#33222A", "edge": "#A07C82", "deep": "#3A0A14", "spark": "#FFA632"},
+    "blue": {"core0": "#F4FFFF", "core1": "#A8F0FF", "mid0": "#74E2FF", "mid1": "#3A8CFF", "rim0": "#3FB4FF", "rim1": "#2A4BF0",
+             "glow": "#2A5BFF", "smoke": "#74829A", "shade": "#39435A", "edge": "#B4C4DC", "deep": "#14235A", "spark": "#C8F6FF"},
+    "green": {"core0": "#F6FFB0", "core1": "#D8FA5A", "mid0": "#B6F02A", "mid1": "#5CCB22", "rim0": "#7BE01E", "rim1": "#1E9A3C",
+              "glow": "#3CE04A", "smoke": "#6E8064", "shade": "#36453A", "edge": "#B4C8A4", "deep": "#14401E", "spark": "#E6FF7A"},
+    "purple": {"core0": "#FFF0FF", "core1": "#F2B4FF", "mid0": "#DA7CFF", "mid1": "#8E3CF5", "rim0": "#B44CFF", "rim1": "#5A1EC8",
+               "glow": "#9A2AFF", "smoke": "#6E6484", "shade": "#38304E", "edge": "#B6A8D2", "deep": "#2A1050", "spark": "#F0B4FF"},
+    "gold": {"core0": "#FFFFF0", "core1": "#FFF2A8", "mid0": "#FFE678", "mid1": "#FFC02A", "rim0": "#FFC83C", "rim1": "#E08A14",
+             "glow": "#FFB428", "smoke": "#A89C84", "shade": "#5E5344", "edge": "#E0D4B8", "deep": "#6A4410", "spark": "#FFF4B4"},
+    "dust": {"core0": "#FFF6E0", "core1": "#F0DDB8", "mid0": "#E6CFA2", "mid1": "#C8A878", "rim0": "#CDAE80", "rim1": "#A48258",
+             "glow": "#D8B888", "smoke": "#C4AE8C", "shade": "#7E6A50", "edge": "#EADBBE", "deep": "#5E4A34", "spark": "#F2E2C0"},
+}
+_DX_COLOUR_WORDS = {"core": ("core0", "core1"), "mid": ("mid0", "mid1"), "rim": ("rim0",), "tip": ("rim1",), "glow": ("glow",),
+                    "smoke": ("smoke",), "smoke_dark": ("shade",), "smoke_edge": ("edge",), "dark": ("deep",), "spark": ("spark",)}
+_DX_LOOKS = ("cel", "ink", "facet")
+
+
+# ---------------------------------------------------------------- small helpers
+def _dx_smooth(a: float, b: float, x):
+    x = np.clip((np.asarray(x, dtype=float) - a) / (b - a), 0, 1)
+    return x * x * (3 - 2 * x)
+
+
+def _dx_ease(x: float, p: float = 2.2) -> float:
+    """Quick start, soft end."""
+    return 1 - (1 - min(max(x, 0.0), 1.0)) ** p
+
+
+def _dx_cycle(t: float, shift: float, times: int = 1) -> float:
+    return (t * times + shift) % 1
+
+
+def _dx_fill(loops, c0, c1=None, axis=None, a: float = 1.0, kind: str = "flat") -> Dict[str, Any]:
+    """One flat shape: colour c0, running to c1 along axis. kind: flat (each loop by itself), field (loops with holes), ribbon."""
+    return {"loops": [p for p in loops if len(p) > 2], "c0": display_rgb(c0), "c1": display_rgb(c1 or c0), "axis": axis, "a": a, "kind": kind}
+
+
+# ---------------------------------------------------------------- field and outline
+class _DxGrid:
+    def __init__(self, box: Sequence[float], cell: float):
+        self.x0, self.y0 = box[0], box[1]
+        self.c = cell
+        self.w, self.h = int(round((box[2] - box[0]) / cell)) + 1, int(round((box[3] - box[1]) / cell)) + 1
+        x, y = np.meshgrid(self.x0 + np.arange(self.w) * cell, self.y0 + np.arange(self.h) * cell)
+        self.X, self.Y = x.astype(np.float32), y.astype(np.float32)
+
+
+def _dx_noise(seed: int, freq: float, terms: int = 7) -> Callable:
+    """A soft vector noise that repeats after t = 1: (x, y, t) -> dx, dy, about -1 to 1."""
+    r = random.Random(seed)
+    waves = []
+    for _ in range(terms):
+        a, f = r.uniform(0, _DX_TAU), freq * r.uniform(0.55, 1.45)
+        waves.append((math.cos(a) * f, math.sin(a) * f, r.choice((-2, -1, 1, 2)), r.uniform(0, _DX_TAU), r.uniform(0, _DX_TAU)))
+
+    def noise(x, y, t):
+        dx = dy = 0.0
+        for kx, ky, m, p, q in waves:
+            ph = kx * x + ky * y - _DX_TAU * m * t
+            dx, dy = dx + np.sin(ph + p), dy + np.sin(ph + q)
+        s = 1.6 / terms ** 0.5
+        return dx * s, dy * s
+    return noise
+
+
+def _dx_melt(g: _DxGrid, licks, k: float, warp=None):
+    """Signed distance to all licks melted together (k = how round the gaps become). A lick = (points, radii)."""
+    field = np.full((g.h, g.w), 9.0, np.float32)
+    gx, gy = (g.X, g.Y) if warp is None else warp
+    for pts, rad in licks:
+        if len(pts) < 2 or rad.max() <= 0:
+            continue
+        m = float(rad.max()) + 2.2 * k + 0.05
+        lo, hi = pts.min(axis=0) - m, pts.max(axis=0) + m
+        i0, i1 = max(0, int((lo[0] - g.x0) / g.c)), min(g.w, int((hi[0] - g.x0) / g.c) + 2)
+        j0, j1 = max(0, int((lo[1] - g.y0) / g.c)), min(g.h, int((hi[1] - g.y0) / g.c) + 2)
+        if i0 >= i1 or j0 >= j1:
+            continue
+        q = np.full((j1 - j0, i1 - i0), 9.0, np.float32)
+        for k0 in range(0, len(pts) - 1, 6):                    # piece by piece: an arc fills only a small part of its frame
+            part, rp = pts[k0:k0 + 7].astype(np.float32), rad[k0:k0 + 7].astype(np.float32)
+            lo, hi = part.min(axis=0) - m, part.max(axis=0) + m
+            u0, u1 = max(i0, int((lo[0] - g.x0) / g.c)), min(i1, int((hi[0] - g.x0) / g.c) + 2)
+            v0, v1 = max(j0, int((lo[1] - g.y0) / g.c)), min(j1, int((hi[1] - g.y0) / g.c) + 2)
+            if u0 >= u1 or v0 >= v1:
+                continue
+            a, d, ra, rd = part[:-1], part[1:] - part[:-1], rp[:-1], rp[1:] - rp[:-1]
+            px, py = gx[v0:v1, u0:u1, None] - a[:, 0], gy[v0:v1, u0:u1, None] - a[:, 1]
+            h = np.clip((px * d[:, 0] + py * d[:, 1]) / np.maximum((d * d).sum(axis=1), 1e-9), 0, 1)
+            near = (np.sqrt((px - h * d[:, 0]) ** 2 + (py - h * d[:, 1]) ** 2) - (ra + h * rd)).min(axis=2)
+            cell = q[v0 - j0:v1 - j0, u0 - i0:u1 - i0]
+            np.minimum(cell, near, out=cell)
+        old = field[j0:j1, i0:i1]
+        e = np.maximum(k - np.abs(old - q), 0) / k
+        field[j0:j1, i0:i1] = np.minimum(old, q) - e * e * k * 0.25
+    return field
+
+
+# corners 1 2 4 8 = lower left, lower right, upper right, upper left; sides 0-3 = bottom, right, top, left
+_DX_CELL = {1: ((0, 3),), 2: ((1, 0),), 3: ((1, 3),), 4: ((2, 1),), 5: ((2, 3), (0, 1)), 6: ((2, 0),), 7: ((2, 3),),
+            8: ((3, 2),), 9: ((0, 2),), 10: ((3, 0), (1, 2)), 11: ((1, 2),), 12: ((3, 1),), 13: ((0, 1),), 14: ((3, 0),)}
+
+
+def _dx_outline(g: _DxGrid, field, level: float = 0.0, tol: float = 0.0014, smallest: float = 0.00022) -> List[Any]:
+    """Closed outlines of field < level, the inside on the left (holes run the other way round)."""
+    v = (level - field).astype(np.float64)
+    v[0, :] = v[-1, :] = v[:, 0] = v[:, -1] = -1e-6
+    s = v > 0
+    code = s[:-1, :-1] * 1 + s[:-1, 1:] * 2 + s[1:, 1:] * 4 + s[1:, :-1] * 8
+    rows, cols = np.nonzero((code > 0) & (code < 15))
+    w = g.w
+    after: Dict[int, List[int]] = {}
+
+    def side(j, i, e):
+        if e == 0:
+            return (j * w + i) * 2
+        if e == 2:
+            return ((j + 1) * w + i) * 2
+        return (j * w + i + (1 if e == 1 else 0)) * 2 + 1
+
+    for j, i, c in zip(rows.tolist(), cols.tolist(), code[rows, cols].tolist()):
+        for a, b in _DX_CELL[c]:
+            after.setdefault(side(j, i, a), []).append(side(j, i, b))
+
+    def point(e):
+        n, up = divmod(e, 2)
+        j, i = divmod(n, w)
+        v0, v1 = v[j, i], v[j + 1, i] if up else v[j, i + 1]
+        h = v0 / (v0 - v1)
+        return g.x0 + (i + (0 if up else h)) * g.c, g.y0 + (j + (h if up else 0)) * g.c
+
+    out = []
+    while after:
+        first = next(iter(after))
+        loop, cur = [], first
+        while cur in after:
+            ways = after[cur]
+            nxt = ways.pop()
+            if not ways:
+                del after[cur]
+            loop.append(cur)
+            cur = nxt
+            if cur == first:
+                break
+        if len(loop) < 4:
+            continue
+        p = np.array([point(e) for e in loop])
+        if abs(_dx_area(p)) >= smallest:
+            out.append(_dx_simplify(p, tol))
+    return out
+
+
+def _dx_area(p) -> float:
+    x, y = p[:, 0], p[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y))
+
+
+def _dx_simplify(p, tol: float):
+    """Fewer points on a closed outline, nowhere further off than tol."""
+    n = len(p)
+    if n < 6 or tol <= 0:
+        return p
+    a = int(np.argmin(p[:, 0]))
+    b = int(np.argmax(((p - p[a]) ** 2).sum(axis=1)))
+    keep = np.zeros(n, bool)
+    keep[a] = keep[b] = True
+    twice = np.vstack([p, p])
+    todo = [(min(a, b), max(a, b)), (max(a, b), min(a, b) + n)]
+    while todo:
+        i, j = todo.pop()
+        if j - i < 2:
+            continue
+        s, d = twice[i], twice[j] - twice[i]
+        ln = math.hypot(*d)
+        m = twice[i + 1:j] - s
+        q = np.abs(m[:, 0] * d[1] - m[:, 1] * d[0]) / ln if ln > 1e-12 else np.hypot(m[:, 0], m[:, 1])
+        k = int(np.argmax(q))
+        if q[k] > tol:
+            k += i + 1
+            keep[k % n] = True
+            todo += [(i, k), (k, j)]
+    return p[keep]
+
+
+# ---------------------------------------------------------------- licks
+def _dx_path(base, heading: float, length: float, curl: float = 0.0, wave: float = 0.0, waves: float = 1.2, phase: float = 0.0, t: float = 0.0, n: int = 26):
+    """The way a lick takes: starts at base with a heading (radians), curls, and a wave runs along it."""
+    s = np.linspace(0, 1, n)
+    th = heading + curl * s ** 1.2 + wave * s ** 0.8 * np.sin(_DX_TAU * (waves * s - t) + phase)
+    step = length / (n - 1)
+    p = np.zeros((n, 2))
+    p[1:, 0], p[1:, 1] = np.cumsum(np.cos(th[:-1])) * step, np.cumsum(np.sin(th[:-1])) * step
+    return p + np.asarray(base, float)
+
+
+def _dx_lick(path, s0: float, s1: float, width: float, held: float = 1.0, n: int = 20, belly: float = 0.35):
+    """Part s0-s1 of a path as a lick: wide foot and sharp tip while it is held, sharp at both ends once it has let go."""
+    s0, s1 = max(0.0, s0), min(1.0, s1)
+    if s1 - s0 < 0.02:
+        return np.zeros((0, 2)), np.zeros(0)
+    q = np.linspace(0, 1, n)
+    m = len(path) - 1
+    s = (s0 + (s1 - s0) * q) * m
+    i = np.minimum(s.astype(int), m - 1)
+    f = (s - i)[:, None]
+    foot = (1 - q) ** 1.25 * (1 + belly * 4 * q * (1 - q))
+    free = np.sin(np.pi * q ** 0.62) ** 1.15
+    return path[i] * (1 - f) + path[i + 1] * f, np.maximum(width * (held * foot + (1 - held) * 0.72 * free), 0)
+
+
+def _dx_flow(path, u: float, w: float, hold: float = 0.52, first: float = 0.30):
+    """A lick that grows out of its foot, lets go and burns up at the end of its path; u = 0-1 of its life."""
+    s1 = first + (1 - first) * _dx_ease(u / 0.55, 1.7)
+    s0 = max(0.0, (u - hold) / (1 - hold)) ** 1.1 * 0.97
+    return path, s0, s1, w * (1 - 0.35 * float(_dx_smooth(0.6, 1, u))), 1 - float(_dx_smooth(0, 0.14, s0))
+
+
+def _dx_ribbon(p, r):
+    """Outline of a lick on its own: both sides of its path."""
+    d = np.gradient(p, axis=0)
+    n = np.stack([-d[:, 1], d[:, 0]], axis=1) / np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-9)[:, None]
+    return np.vstack([p - n * r[:, None], (p + n * r[:, None])[::-1]])
+
+
+def _dx_flame(g, o, licks, bodies, k, axis, pal, t, noise, amp=0.014, clip=None, glow=0.5, reach=0.32, inner=((0.80, 0.60), (0.58, 0.34))):
+    """Rim, middle and core of one fire, and the light round it."""
+    dx, dy = noise(g.X, g.Y, t)
+    warp = (g.X + amp * dx, g.Y + amp * dy)
+
+    def field(long, wide, kk):
+        s = []
+        for path, s0, s1, w, held in licks:
+            if w <= 0:
+                continue
+            p, r = _dx_lick(path, s0 + (1 - held) * (1 - long) * 0.35 * (s1 - s0), s0 + (s1 - s0) * long, w * wide, held)
+            if len(p):                                          # a short lick is also thin, never a ball
+                top = (0.13 + 0.10 * held) * np.hypot(*np.diff(p, axis=0).T).sum() * max(wide, 0.5)
+                s.append((p, r * min(1, top / max(r.max(), 1e-9))))
+        s += [(p, r * (wide * 0.45 + 0.55)) for p, r in bodies]
+        return _dx_melt(g, s, kk, warp)
+
+    whole = field(1, 1, k)
+    ground = (lambda d: d) if clip is None else (lambda d: np.maximum(d, clip))
+    d0 = ground(whole)
+    return _dx_layers(g, o, d0, [ground(np.maximum(field(long, wide, k * 0.85), whole + 0.007 * (n + 1))) for n, (long, wide) in enumerate(inner)], axis, pal, glow, reach)
+
+
+def _dx_layers(g, o, d0, inside, axis, pal, glow, reach):
+    out = []
+    if glow * o["glow"] > 0:
+        out.append(_dx_light(g, d0, pal, reach, glow * o["glow"]))
+    if o["ink"]:
+        out.append(_dx_fill(_dx_outline(g, d0, o["ink"], o["tol"]), "#1A0F16", kind="field"))
+    out.append(_dx_fill(_dx_outline(g, d0, 0, o["tol"]), pal["rim0"], pal["rim1"], axis, kind="field"))
+    for d, c in zip(inside, ("mid", "core")):
+        out.append(_dx_fill(_dx_outline(g, d, 0, o["tol"]), pal[c + "0"], pal[c + "1"], axis, kind="field"))
+    return out
+
+
+def _dx_box(a, r: int):
+    """Mean over 2r+1 cells in both directions; outside counts as empty."""
+    for ax in (0, 1):
+        c = np.cumsum(np.pad(a, [(r + 1, r) if k == ax else (0, 0) for k in (0, 1)]), axis=ax)
+        n = a.shape[ax]
+        a = (np.take(c, range(2 * r + 1, 2 * r + 1 + n), axis=ax) - np.take(c, range(0, n), axis=ax)) / (2 * r + 1)
+    return a
+
+
+def _dx_light(g, field, pal, reach, a, step=6) -> Dict[str, Any]:
+    """Light round the fire: the fire itself, blurred on a coarse sheet. Fat flames shine further than thin tips."""
+    h, w = (g.h + step - 1) // step, (g.w + step - 1) // step
+    m = np.zeros((h * step, w * step))
+    m[:g.h, :g.w] = field < 0
+    c = g.c * step
+    pad = int(math.ceil(2.6 * reach / c))
+    m = np.pad(m.reshape(h, step, w, step).mean(axis=(1, 3)), pad)
+    s = np.zeros_like(m)
+    for r, k in ((0.18, 0.60), (0.42, 0.62), (0.85, 0.42)):
+        b = m
+        for _ in range(3):
+            b = _dx_box(b, max(1, int(round(reach * r / c))))
+        s += k * b
+    return {"sheet": np.clip(a * 1.25 * s ** 0.8, 0, 0.85), "x0": g.x0 + g.c * (step - 1) / 2 - pad * c, "y0": g.y0 + g.c * (step - 1) / 2 - pad * c,
+            "cell": c, "c0": display_rgb(pal["glow"]), "loops": []}
+
+
+# ---------------------------------------------------------------- smoke
+def _dx_edge(a, b, h, rho):
+    """The point between a (inside the bite) and b (outside) that lies on its circle."""
+    lo, hi = 0.0, 1.0
+    for _ in range(18):
+        m = (lo + hi) / 2
+        if math.hypot(*(a + (b - a) * m - h)) > rho:
+            hi = m
+        else:
+            lo = m
+    return a + (b - a) * hi
+
+
+def _dx_cut(p, h, rho: float) -> List[Any]:
+    """What is left of a roundish outline after a round bite (centre h, radius rho): crescents."""
+    if rho <= 0:
+        return [p]
+    h = np.asarray(h, float)
+    on = np.hypot(*(p - h).T) > rho
+    n = len(p)
+    if on.all():
+        return [p]
+    if not on.any():
+        return []
+    out, run, k = [], [], int(np.argmin(on))
+    for j in [(k + q) % n for q in range(n + 1)]:
+        if on[j]:
+            run.append(j)
+            continue
+        if len(run) > 1:
+            a, b = _dx_edge(p[(run[0] - 1) % n], p[run[0]], h, rho), _dx_edge(p[(run[-1] + 1) % n], p[run[-1]], h, rho)
+            t0, t1 = math.atan2(*(b - h)[::-1]), math.atan2(*(a - h)[::-1])
+            mid, dt = p[run].mean(axis=0) - h, (t1 - t0) % _DX_TAU
+            if math.cos(t0 + dt / 2) * mid[0] + math.sin(t0 + dt / 2) * mid[1] < 0:      # the way back runs on the side of the rest
+                dt -= _DX_TAU
+            m = max(3, int(abs(dt) / 0.12))
+            out.append(np.vstack([a[None], p[run], b[None], np.array([h + rho * np.array([math.cos(t0 + dt * q / m), math.sin(t0 + dt * q / m)]) for q in range(1, m)])]))
+        run = []
+    return out
+
+
+def _dx_puff(o, c, r: float, u: float, seed: int, pal, t: float, a: float = 0.58, squash: float = 0.86, away=None) -> List[Dict[str, Any]]:
+    """One lobe of smoke: flat fill, two darker steps on the lower side, a light edge. From the middle of its life (u) it is
+    eaten up from the side it came from until only a crescent is left."""
+    fade = a * o["smoke"] * float(1 - _dx_smooth(0.86, 1.0, u)) * float(_dx_smooth(0, 0.05, u))
+    if fade <= 0.01 or r <= 0:
+        return []
+    rnd = random.Random(seed)
+    ang = np.linspace(0, _DX_TAU, o["round"], endpoint=False)
+    q = np.ones(len(ang))
+    for k in (2, 3, 4):
+        q = q + 0.05 / k ** 0.5 * np.sin(k * ang + rnd.uniform(0, _DX_TAU) + _DX_TAU * t * rnd.choice((-1, 1)))
+    c = np.asarray(c, float)
+    p = np.stack([c[0] + r * q * np.cos(ang), c[1] + r * q * np.sin(ang) * squash], axis=1)
+    light = np.array([-0.591, 0.806])
+    side = -light if away is None else -np.asarray(away, float) / max(math.hypot(*away), 1e-9)
+    e = max(0.0, (u - 0.45) / 0.55)
+    rho, hole = (0.0 if e <= 0 else r * (0.35 + 1.95 * e ** 1.1)), c + side * r * 1.36
+    out = [_dx_fill(_dx_cut(p, hole, rho), pal["smoke"], a=fade)]
+    for off, size, k in ((0.42, 1.02, 0.62), (0.95, 1.36, 0.55)):
+        for piece in _dx_cut(p, c + light * r * off, r * size):
+            out.append(_dx_fill(_dx_cut(piece, hole, rho), pal["shade"], a=fade * k))
+    lit = (((p - c) @ light) / r > 0.15) & (np.hypot(*(p - hole).T) > rho * 1.03)
+    if lit.sum() > 4 and not lit.all():
+        i = next(q for q in range(len(p)) if lit[q] and not lit[q - 1])
+        run = []
+        while lit[i] and len(run) < len(p):
+            run.append(i)
+            i = (i + 1) % len(p)
+        if len(run) > 3:
+            rim = p[run]
+            th = 0.018 * r ** 0.5 / r * np.sin(np.linspace(0, np.pi, len(run)))[:, None]
+            out.append(_dx_fill([np.vstack([rim, (rim - (rim - c) * th)[::-1]])], pal["edge"], a=fade * 0.9, kind="ribbon"))
+    return out
+
+
+def _dx_stack(puffs) -> List[Dict[str, Any]]:
+    """Old smoke lies behind young smoke."""
+    return [s for _, shapes in sorted(puffs, key=lambda q: -q[0]) for s in shapes]
+
+
+def _dx_sparks(o, rnd, n, c, t, t0, pal, speed=(0.7, 1.5), arc=(-10, 190), fall=0.45, wide=(0.010, 0.022), life=(0.45, 0.8)):
+    out = []
+    for _ in range(n if o["sparks"] else 0):
+        a, v, last, late, w = math.radians(rnd.uniform(*arc)), rnd.uniform(*speed), rnd.uniform(*life), rnd.uniform(0, 0.10), rnd.uniform(*wide)
+        u = (t - t0 - late) / last
+        if not 0 < u < 1:
+            continue
+        way = [max(0.0, u - 0.10 * q) for q in np.linspace(0, 1, 9)]
+        p = np.array([[c[0] + math.cos(a) * v * _dx_ease(q, 1.8), c[1] + math.sin(a) * v * _dx_ease(q, 1.8) - fall * q * q] for q in way])
+        s, r = _dx_lick(p, 0, 1, w * (1 - 0.6 * u), 0, n=12)
+        out.append(_dx_fill([_dx_ribbon(s, r)], pal["core0"] if u < 0.5 else pal["mid0"], kind="ribbon"))
+    return out
+
+
+# ---------------------------------------------------------------- the effects: shapes of one drawing, back to front; t = 0-1
+def _dx_eruption(g, o, t, pal, seed):
+    r = random.Random(seed)
+    licks, puffs = [], []
+    spec = [(-.98, 50, .30, .050, .3), (-.84, 56, .40, .062, -.2), (-.70, 58, .55, .075, .25), (-.55, 60, .74, .090, -.2), (-.38, 62, 1.00, .110, .18), (-.20, 61, 1.38, .130, -.12),
+            (-.03, 60, 1.62, .125, .16), (.14, 66, 1.32, .105, -.22), (.30, 72, 1.18, .085, .25), (.43, 78, .86, .065, -.25), (.53, 64, .50, .050, .2)]
+    for i, (x, deg, length, w, curl) in enumerate(spec):
+        path = _dx_path((x, -.03), math.radians(deg), length, curl, .50, 1.0, i * 1.7, t)
+        licks += [_dx_flow(path, _dx_cycle(t, r.random() * .35 + h * .5 + i * .13, 2), w) for h in range(2)]
+    body = (np.array([[-1.06, .012], [-.6, .05], [-.2, .085], [.2, .08], [.5, .03], [.64, .0]]), np.array([.010, .05, .085, .08, .04, .01]))
+    for i in range(12):
+        u = _dx_cycle(t, i / 12 + r.random() * .04)
+        x, y, vx, vy, size, e = r.uniform(-.45, .55), r.uniform(.15, .35), r.uniform(.30, .70), r.uniform(.60, 1.0), r.uniform(.20, .33), _dx_ease(u, 1.8)
+        puffs.append((u, _dx_puff(o, (x + vx * e, y + vy * e), size * (.45 + .55 * _dx_ease(u * 1.6)), u, seed * 50 + i, pal, t)))
+    return _dx_stack(puffs) + _dx_flame(g, o, licks, [body], .050, ((-.2, .0), (.35, 1.25)), pal, t, _dx_noise(seed, 7.5), clip=-g.Y)
+
+
+def _dx_campfire(g, o, t, pal, seed):
+    r = random.Random(seed)
+    licks, puffs = [], []
+    for i in range(9):
+        k = (i + .5) / 9 * 2 - 1
+        path = _dx_path((k * .34, .02), math.radians(90 - k * 20), 1.28 - .72 * abs(k) + r.uniform(-.08, .12), k * .55, .52, 1.1, i * 2.3, t)
+        licks += [_dx_flow(path, _dx_cycle(t, r.random() * .3 + h * .5 + i * .19, 2), .125 - .05 * abs(k)) for h in range(2)]
+    body = (np.array([[-.42, .03], [-.18, .10], [.18, .10], [.42, .03]]), np.array([.03, .12, .12, .03]))
+    for i in range(9):
+        u = _dx_cycle(t, i / 9 + r.random() * .04)
+        x, vx, size, e = r.uniform(-.14, .14), r.uniform(-.10, .34), r.uniform(.15, .25), _dx_ease(u, 1.5)
+        puffs.append((u, _dx_puff(o, (x + vx * e, .72 + .95 * e), size * (.45 + .55 * _dx_ease(u * 1.6)), u, seed * 60 + i, pal, t, a=.50)))
+    out = _dx_stack(puffs) + _dx_flame(g, o, licks, [body], .050, ((0, .0), (0, 1.25)), pal, t, _dx_noise(seed, 7), clip=-g.Y)
+    for i in range(7 if o["sparks"] else 0):
+        u = _dx_cycle(t, i / 7 + .05, 1)
+        s, w = _dx_lick(_dx_path((r.uniform(-.25, .25), .3), math.radians(90 + r.uniform(-18, 18)), 1.25, 0, .8, 1.3, i, t), u * .86, u * .86 + .09, .014 * (1 - .5 * u), 0, n=10)
+        out.append(_dx_fill([_dx_ribbon(s, w)], pal["spark"], a=1 - float(_dx_smooth(.8, 1, u)), kind="ribbon"))
+    return out
+
+
+def _dx_ring_path(a0, a1, off=0.0, n=44, wob=0.0, ph=0.0, flare=0.0, c=(0, .60), ab=(.86, .50), turn=0.471):
+    a = np.linspace(a0, a1, n)
+    q = 1 + off + wob * np.sin(3 * a + ph) + flare * np.linspace(0, 1, n) ** 2.2
+    x, y = ab[0] * q * np.cos(a), ab[1] * q * np.sin(a)
+    return np.stack([c[0] + x * math.cos(turn) - y * math.sin(turn), c[1] + x * math.sin(turn) + y * math.cos(turn)], axis=1), a
+
+
+def _dx_ring(g, o, t, pal, seed, wisps=False):
+    r = random.Random(seed)
+    near = math.radians(205)                                    # the side towards the viewer is thicker
+    size = lambda a: .50 + .85 * (.5 + .5 * np.cos(a - near)) ** 1.3
+    spec = [(0, 150, .0, .062, 0), (75, 120, .03, .042, .10), (130, 150, -.03, .055, 0), (200, 110, .03, .036, .13), (250, 140, .01, .060, 0), (310, 120, -.04, .036, -.09),
+            (20, 62, .06, .022, .16), (165, 66, .06, .024, .18), (285, 70, -.05, .018, -.15), (100, 48, .05, .020, .20), (232, 52, .05, .020, .17), (345, 55, .05, .022, .19)]
+    if wisps:
+        spec = [(0, 170, .0, .038, 0), (60, 140, .03, .028, .07), (120, 170, -.02, .042, 0), (185, 130, .04, .028, .08), (240, 170, .0, .038, 0), (300, 140, -.04, .026, -.07),
+                (330, 70, .06, .016, .12), (90, 80, .07, .018, .13), (210, 70, -.06, .013, -.13), (150, 50, .05, .015, .16), (275, 55, .05, .015, .15)]
+    strokes, out, axis = [], [], ((-.75, .15), (.85, 1.10))
+    for i, (deg, span, off, w, flare) in enumerate(spec):
+        h = math.radians(deg) + _DX_TAU * t
+        p, _ = _dx_ring_path(h, h - math.radians(span), off, wob=.008, ph=i, flare=flare)
+        s, rad = _dx_lick(p, 0, 1, w * 1.45, 0, n=34)
+        strokes.append((s, rad * size(np.linspace(h, h - math.radians(span), 34))))
+    p, a = _dx_ring_path(0, _DX_TAU, n=120)
+    strokes.append((p, .017 * size(a) * (1 + .35 * np.sin(2 * a - _DX_TAU * t * 2))))
+    if not wisps:
+        puffs = []
+        for i in range(11):
+            u, right = _dx_cycle(t, i / 11), i % 2
+            (x, y), (vx, vy) = ((-.45, .85), (.45, 1.0))[right], ((-.42, .20), (.45, .22))[right]
+            jx, jy, rad, e = r.uniform(-.16, .16), r.uniform(-.14, .14), r.uniform(.20, .30), _dx_ease(u, 1.8)
+            puffs.append((u, _dx_puff(o, (x + jx + vx * e, y + jy + vy * e), rad * (.5 + .5 * _dx_ease(u * 1.7)), u, seed * 70 + i, pal, t, away=(vx, vy))))
+        out += _dx_stack(puffs)
+    elif o["smoke"] > 0:                                        # smoke dragged along: half a turn per loop, every wisp has a partner opposite
+        w_ = []
+        for i, (deg, span, off, w) in enumerate(((0, 95, .20, .070), (55, 70, .30, .045), (110, 100, .16, .060), (150, 60, .36, .030))):
+            for q in (0, 180):
+                h = math.radians(deg + q) + math.pi * t
+                p, _ = _dx_ring_path(h, h - math.radians(span), off, wob=.03, ph=i)
+                w_.append(_dx_lick(p, 0, 1, w * 1.4, 0, n=24))
+        dx, dy = _dx_noise(seed + 9, 5)(g.X, g.Y, t)
+        d = _dx_melt(g, w_, .05, (g.X + .03 * dx, g.Y + .03 * dy))
+        out += [_dx_fill(_dx_outline(g, d, 0, o["tol"]), pal["smoke"], a=.50 * o["smoke"], kind="field"), _dx_fill(_dx_outline(g, d, -.028, o["tol"]), pal["edge"], a=.22 * o["smoke"], kind="field")]
+    dx, dy = _dx_noise(seed, 8)(g.X, g.Y, t)
+    warp = (g.X + .006 * dx, g.Y + .006 * dy)
+    d0 = _dx_melt(g, strokes, .022, warp)
+    out += _dx_layers(g, o, d0, [np.maximum(_dx_melt(g, [(s, rad * q) for s, rad in strokes], .016, warp), d0 + e) for q, e in ((.62, .006), (.34, .013))], axis, pal, .5, .30)
+    for deg, span, off, w in ((40, 42, -.24, .007), (150, 30, -.30, .006), (215, 55, .20, .007), (262, 24, .26, .006), (330, 36, -.20, .006), (100, 40, .21, .007)) if o["sparks"] else ():
+        h = math.radians(deg) + _DX_TAU * t
+        s, rad = _dx_lick(_dx_ring_path(h, h - math.radians(span), off)[0], 0, 1, w * 1.4, 0, n=18)
+        out.append(_dx_fill([_dx_ribbon(s, rad)], pal["spark"], pal["rim1"], axis, kind="ribbon"))
+    return out
+
+
+def _dx_portal(g, o, t, pal, seed):
+    return _dx_ring(g, o, t, pal, seed, wisps=True)
+
+
+def _dx_cooler(pal, t, a=.28, b=.72):
+    """Fire loses heat: yellow turns orange, orange turns red."""
+    k = float(_dx_smooth(a, b, t))
+    mix = lambda x, y: tuple(p * (1 - k) + q * k for p, q in zip(display_rgb(x), display_rgb(y)))
+    return dict(pal, rim0=mix(pal["rim0"], pal["rim1"]), mid0=mix(pal["mid0"], pal["mid1"]), core0=mix(pal["core0"], pal["core1"]))
+
+
+def _dx_explosion(g, o, t, pal, seed):
+    c, out, grow = np.array([0, .10]), [], _dx_ease(t / .40, 3)
+    r, puffs = random.Random(seed * 1000 + 1), []
+    for i in range(17):
+        a, t0, turn, size = math.radians(-14 + 208 * (i + .5) / 17 + r.uniform(-5, 5)), .03 + r.uniform(0, .13), r.uniform(-.7, .7), r.uniform(.19, .29)
+        q, u = _dx_ease((t - t0) / .60, 2.4), (t - t0) / (1.02 - t0)
+        d, lift = (.16 + .80 * q) * (1.0 if i % 2 else .72), .34 * q * max(0, math.sin(a))
+        if u > 0:
+            puffs.append((i % 2, _dx_puff(o, (math.cos(a) * d * .92, c[1] + .06 + math.sin(a) * d + lift + .06 * u), .09 + size * q, .08 + .92 * u, seed * 90 + i, pal, t, a=.64,
+                                          away=(math.cos(a + turn), math.sin(a + turn) + .15))))
+    out += _dx_stack(puffs)
+    r, petals, dark = random.Random(seed * 1000 + 2), [], []
+    for i in range(12):                                         # it opens like a flower: outwards, then up
+        a = math.radians(8 + 164 * i / 11 + r.uniform(-5, 5))
+        up = math.pi / 2 - a
+        length, curl, t0 = (1.12 + .22 * math.cos(up) + r.uniform(-.12, .12)) * (.20 + .80 * grow), up * r.uniform(.75, 1.15), .17 + r.uniform(0, .10)
+        s0, w = _dx_ease((t - t0) / .56, 1.35) * .93, .155 * (1 - .30 * grow) * (1 - float(_dx_smooth(.52, .86, t)))
+        if w > .004:
+            petals.append((_dx_path(c, a - up * .22, length, curl, .26, .9, i * 2.1, t * .7), s0, 1, w, 1 - float(_dx_smooth(0, .12, s0))))
+        v = float(_dx_smooth(.15, .36, t)) * (1 - float(_dx_smooth(.55, .84, t)))
+        if v > .02 and i < 11:
+            dark.append(_dx_ribbon(*_dx_lick(_dx_path(c, a - up * .22 - .13, length * .80 * (.35 + .65 * v), curl, n=24), .03, 1, .125 * v, 1, n=24, belly=1.1)))
+    r = random.Random(seed * 1000 + 3)
+    for i in range(13):
+        a, late, extra, curl = math.radians(-20 + 220 * i / 12 + r.uniform(-5, 5)), r.uniform(0, .06), r.uniform(0, .26), r.uniform(-.6, .6)
+        u = (t - .04 - late) / .74
+        if 0 < u < 1:
+            path = _dx_path(c + [0, -.02], a, (.32 + extra + .22 * max(0, math.sin(a)) ** 3) * (.5 + .5 * _dx_ease(u * 2.5)), curl, .5, phase=i, t=t * 2)
+            petals.append((path, max(0, (u - .55) / .45) * .9, 1, .066 * (1 - u * .5), 1 - float(_dx_smooth(.55, .7, u))))
+    core = [(np.array([c + [-.04, 0], c + [.04, .01]]), np.ones(2) * (.04 + .24 * _dx_ease(t / .10) * (1 - float(_dx_smooth(.08, .34, t)))))] if t < .36 else []
+    if petals:
+        fire = _dx_flame(g, o, petals, core, .040, (tuple(c), (c[0], c[1] + 1.35)), _dx_cooler(pal, t), t, _dx_noise(seed, 6.5), amp=.016,
+                         glow=.56 * (1 - float(_dx_smooth(.45, .86, t))), reach=.42, inner=((.88, .60), (.70, .34)))
+        lit = 1 if fire and "sheet" in fire[0] else 0
+        out += fire[:lit] + [_dx_fill([d], pal["deep"], a=.50, kind="ribbon") for d in dark] + fire[lit:]
+    if t < .12:                                                 # two or three drawings of pure flash
+        r, k, n = random.Random(seed * 1000 + 4), t / .12, 17
+        rad = np.array([r.uniform(.8, 1.25) if i % 2 == 0 else r.uniform(.34, .44) for i in range(n * 2)]) * (.42 + .62 * _dx_ease(k, 1.6)) * (1 if k < .7 else .72)
+        a = np.linspace(0, _DX_TAU, n * 2, endpoint=False) + .1
+        star = np.stack([np.cos(a) * rad, np.sin(a) * rad], axis=1)
+        out += [_dx_fill([c + [0, .16] + star * q], col) for q, col in ((1, pal["mid1"]), (.76, pal["core0"]), (.50, "#FFFFE6"))]
+    return out + _dx_sparks(o, random.Random(seed * 1000 + 5), 20, c, t, .05, pal)
+
+
+def _dx_fireball(g, o, t, pal, seed):
+    r = random.Random(seed)
+    head, back = np.array([-.52, .30]), math.radians(37)
+    b, n_ = np.array([math.cos(back), math.sin(back)]), np.array([-math.sin(back), math.cos(back)])
+    licks, puffs = [], []
+    for i in range(12):
+        k = (i + .5) / 12 * 2 - 1
+        path = _dx_path(head + n_ * k * .20 - b * .10 * (1 - k * k), back + k * .62, 1.45 - .75 * abs(k) + r.uniform(-.1, .15), -k * .75, .42, 1.15, i * 1.9, t)
+        licks += [_dx_flow(path, _dx_cycle(t, r.random() * .3 + h * .5 + i * .17, 2), .125 - .05 * abs(k), first=.35) for h in range(2)]
+    for i in range(8):                                          # short licks round the front, swept back by the flight
+        k = (i + .5) / 8 * 2 - 1
+        a, z, late, length = back + math.pi + k * 1.5, (1 if k > 0 else -1), r.random(), r.uniform(0, .20)
+        path = _dx_path(head + np.array([math.cos(a), math.sin(a)]) * .12, a + .25 * z, .36 + length, 1.9 * z * (1.1 - abs(k) * .5), .25, phase=i * 2.7, t=t, n=22)
+        licks.append(_dx_flow(path, _dx_cycle(t, late + i * .29, 2), .050, first=.25))
+    body = (np.array([head + [-.02, -.02], head + [.06, .05], head + [.22, .17]]), np.array([.165, .180, .11]))
+    for i in range(11):
+        u = _dx_cycle(t, i / 11 + r.random() * .03)
+        j, size, e = r.uniform(-.24, .24), r.uniform(.18, .28), _dx_ease(u, 1.5)
+        puffs.append((u, _dx_puff(o, head + b * (.45 + 1.0 * e) + n_ * j * (1 + e), size * (.5 + .5 * _dx_ease(u * 1.6)), u, seed * 30 + i, pal, t, away=b)))
+    out = _dx_stack(puffs) + _dx_flame(g, o, licks, [body], .050, (tuple(head), tuple(head + [1.15, .87])), pal, t, _dx_noise(seed, 7))
+    for i in range(9 if o["sparks"] else 0):
+        u, k = _dx_cycle(t, i / 9, 2), r.uniform(-1, 1)
+        s, w = _dx_lick(_dx_path(head + n_ * k * .26, back + k * .9, 1.1, -k * .9, .5, phase=i, t=t), u * .85, u * .85 + .12, .016, 0, n=10)
+        out.append(_dx_fill([_dx_ribbon(s, w)], pal["spark"], a=1 - float(_dx_smooth(.8, 1, u)), kind="ribbon"))
+    return out
+
+
+def _dx_dash(g, o, t, pal, seed):
+    r = random.Random(seed)
+    licks, puffs = [], []
+    spec = [(-1.05, 9, .60, .040, .15), (-.92, 16, .75, .055, .2), (-.75, 20, .95, .075, .2), (-.55, 26, 1.08, .095, .22), (-.32, 30, 1.12, .110, .25), (-.10, 36, 1.05, .110, .3),
+            (.10, 40, .90, .095, .35), (.28, 34, .72, .080, .4), (.42, 22, .50, .060, .5), (-.40, 14, .80, .060, -.2), (.05, 10, .70, .055, -.25)]
+    for i, (x, deg, length, w, curl) in enumerate(spec):
+        path = _dx_path((x, .02), math.radians(deg), length, curl, .42, 1.0, i * 2.3, t)
+        licks += [_dx_flow(path, _dx_cycle(t, r.random() * .3 + h * .5 + i * .19, 2), w) for h in range(2)]
+    body = (np.array([[-1.16, .004], [-.80, .03], [-.40, .065], [.0, .085], [.35, .07], [.62, .02]]), np.array([.003, .030, .062, .085, .070, .012]))
+    for i in range(11):
+        u = _dx_cycle(t, i / 11 + r.random() * .03)
+        x, y, vx, vy, size, e = r.uniform(-.15, .45), r.uniform(.10, .26), r.uniform(.35, .70), r.uniform(.18, .62), r.uniform(.18, .30), _dx_ease(u, 1.7)
+        puffs.append((u, _dx_puff(o, (x + vx * e, y + vy * e), size * (.45 + .55 * _dx_ease(u * 1.6)), u, seed * 40 + i, pal, t, squash=.74)))
+    # its underside is a row of cusps that lag behind
+    under = .012 + .085 * (1 - np.abs(np.sin(g.X * 3.9 + 1.1 - math.pi * t))) ** 1.8 * np.clip(g.X + 1.05, 0, 1) + .022 * (1 - np.abs(np.sin(g.X * 9.7 + math.pi * 2 * t))) ** 1.5
+    return _dx_stack(puffs) + _dx_flame(g, o, licks, [body], .045, ((-.6, .0), (.75, .85)), pal, t, _dx_noise(seed, 7.5), clip=-(g.Y + under))
+
+
+def _dx_slash(g, o, t, pal, seed):
+    """A sweep: the arc shoots round, breaks into licks that fly on, and is gone."""
+    r = random.Random(seed)
+    a0, a1 = math.radians(205), math.radians(-28)               # from the lower left over the top to the right
+    head, tail = _dx_ease(t / .30, 2.0), _dx_ease((t - .20) / .70, 1.6)
+    arc = lambda off, flare=0.0: _dx_ring_path(a0, a1, off, n=60, flare=flare, c=(0, .34), ab=(.92, .80), turn=.0)[0]
+    licks, w = [], .165 * (1 - float(_dx_smooth(.28, .92, t)))
+    for off, k, lag in ((0, 1.0, 0), (.10, .52, .03), (-.12, .46, .06), (.19, .20, .01), (-.20, .18, .10)):
+        s1, s0 = head * (1 - lag), min(head * .96, max(0.0, tail - lag * .5))
+        if w * k > .003 and s1 - s0 > .03:
+            p, _ = _dx_lick(arc(off), s0, s1, 1, 0, n=44)
+            q = np.linspace(0, 1, len(p))
+            licks.append((p, w * k * np.sin(np.pi * q ** 1.45) ** 1.15))                       # fattest just behind the front
+    path = arc(0)
+    for i in range(20):
+        s, late, length, lean, wide = (i + r.random()) / 20 * .92 + .04, r.uniform(0, .10), r.uniform(.26, .54), r.uniform(.25, .80), r.uniform(.026, .056)
+        u = (t - .12 - s * .24 - late) / .56
+        if 0 < u < 1:
+            j = min(int(s * 59), 58)
+            d = path[j + 1] - path[j]
+            fly = _dx_path(path[j], math.atan2(d[1], d[0]) + lean, length * 1.5, -.7, .4, phase=i, t=t)
+            p, rad = _dx_lick(fly, .10 + .75 * u, min(1, .42 + .75 * u), wide * (1 - u * .7), 0)
+            licks.append((p, rad))
+    out = []
+    if o["smoke"] > 0:
+        puffs = []
+        for i in range(17):
+            s, size, late, jump = (i + .5) / 17, r.uniform(.11, .21), r.uniform(0, .10), r.uniform(-.09, .12)
+            u, j = (t - .13 - s * .18 - late) / (.80 - s * .16), min(int(s * 59), 58)
+            if 0 < u < 1:
+                o_ = path[j] - [0, .34]
+                puffs.append((u, _dx_puff(o, path[j] + o_ * (jump + .22 * _dx_ease(u)), size * (.35 + .65 * _dx_ease(u * 2)), .08 + .92 * u, seed * 80 + i, pal, t, a=.42, away=o_)))
+        out += _dx_stack(puffs)
+    licks = [(p, rad) for p, rad in licks if len(p) and rad.max() > .002]
+    if licks:
+        dx, dy = _dx_noise(seed, 8)(g.X, g.Y, t)
+        warp = (g.X + .008 * dx, g.Y + .008 * dy)
+        d0 = _dx_melt(g, licks, .026, warp)
+        cool = _dx_cooler(pal, t, .35, .9)
+        out += _dx_layers(g, o, d0, [np.maximum(_dx_melt(g, [(p, rad * q) for p, rad in licks], .018, warp), d0 + e) for q, e in ((.62, .006), (.34, .013))],
+                          ((-.7, .1), (.9, .5)), cool, .5 * (1 - float(_dx_smooth(.4, .9, t))), .30)
+    return out
+
+
+def _dx_smoke(g, o, t, pal, seed):
+    r, puffs = random.Random(seed), []
+    for i in range(16):
+        u = _dx_cycle(t, i / 16 + r.random() * .03)
+        x, y, vx, size, e = r.uniform(-.30, .30), r.uniform(.05, .22), r.uniform(-.12, .50), r.uniform(.17, .32), _dx_ease(u, 1.5)
+        puffs.append((u, _dx_puff(o, (x * (1 + .8 * e) + vx * e, y + 1.22 * e), size * (.42 + .58 * _dx_ease(u * 1.5)), u, seed * 20 + i, pal, t, a=.70)))
+    return _dx_stack(puffs)
+
+
+# kind: drawing function, seconds, repeats, area the fire may use (left, bottom, right, top), smallest cell, where its origin sits
+_DX_KINDS: Dict[str, Tuple[Callable, float, bool, Tuple[float, float, float, float], float, str]] = {
+    "ring": (_dx_ring, 2.0, True, (-1.30, -.35, 1.30, 1.55), .0062, "middle of the ring"),
+    "portal": (_dx_portal, 2.0, True, (-1.35, -.35, 1.35, 1.55), .0062, "middle of the ring"),
+    "explosion": (_dx_explosion, 2.0, False, (-1.35, -.55, 1.35, 1.85), .0085, "on the ground, in the middle"),
+    "fireball": (_dx_fireball, 2.0, True, (-1.25, -.55, 1.30, 1.65), .0085, "middle of the ball; it flies down to the left"),
+    "eruption": (_dx_eruption, 2.0, True, (-1.35, -.35, 1.30, 1.75), .0085, "on the ground, in the middle"),
+    "dash": (_dx_dash, 2.0, True, (-1.40, -.40, 1.35, 1.20), .0085, "on the ground, in the middle"),
+    "campfire": (_dx_campfire, 2.0, True, (-1.05, -.35, 1.05, 1.90), .0085, "on the ground, in the middle"),
+    "slash": (_dx_slash, 0.9, False, (-1.40, -.65, 1.50, 1.60), .0080, "middle of the arc"),
+    "smoke": (_dx_smoke, 2.4, True, (-.2, -.2, .2, .2), .05, "on the ground, in the middle"),
+}
+_DX_ORIGIN = {"ring": (0, .60), "portal": (0, .60), "fireball": (-.52, .30), "slash": (0, .34)}
+
+
+# ---------------------------------------------------------------- drawings -> meshes
+def _dx_lin(c: Sequence[float]) -> Tuple[float, float, float]:
+    return tuple(v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in c)
+
+
+def _dx_triangles(shape) -> Tuple[Any, List[Tuple[int, int, int]]]:
+    """Points and triangles of one flat shape."""
+    loops = shape["loops"]
+    if shape["kind"] == "ribbon":
+        tris, base = [], 0
+        for p in loops:
+            m = len(p) // 2
+            for i in range(m - 1):
+                a, b, c, d = base + i, base + i + 1, base + 2 * m - 2 - i, base + 2 * m - 1 - i
+                tris += [(a, b, c), (a, c, d)]
+            base += len(p)
+        return np.vstack(loops), tris
+    if shape["kind"] == "field":
+        outer = [p for p in loops if _dx_area(p) > 0]
+        groups = [[p] for p in outer]
+        for h in (p for p in loops if _dx_area(p) < 0):
+            home = [(abs(_dx_area(p)), i) for i, p in enumerate(outer) if _dx_inside(p, h[0])]
+            if home:
+                groups[min(home)[1]].append(h)
+    else:
+        groups = [[p] for p in loops]
+    pts, tris, base = [], [], 0
+    for g in groups:
+        flat = np.vstack(g)
+        pts.append(flat)
+        tris += [(base + a, base + b, base + c) for a, b, c in tessellate_polygon([[(x, y, 0.0) for x, y in p] for p in g])]
+        base += len(flat)
+    return np.vstack(pts), tris
+
+
+def _dx_inside(p, q) -> bool:
+    x, y = p[:, 0], p[:, 1]
+    x2, y2 = np.roll(x, -1), np.roll(y, -1)
+    cross = (y > q[1]) != (y2 > q[1])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return bool((cross & (q[0] < (x2 - x) * (q[1] - y) / (y2 - y) + x)).sum() % 2)
+
+
+def _dx_mesh(name: str, shapes, scale: float, origin, mirror: bool, gap: float):
+    """One drawing as one mesh in the XZ plane, seen from -Y; every shape lies a little in front of the one before."""
+    verts, cols, tris, n = [], [], [], 0
+    for layer, s in enumerate(shapes):
+        if "sheet" in s:
+            al = s["sheet"]
+            h, w = al.shape
+            y, x = np.mgrid[0:h, 0:w]
+            p = np.stack([s["x0"] + x.ravel() * s["cell"], s["y0"] + y.ravel() * s["cell"]], axis=1)
+            idx = np.arange(h * w).reshape(h, w)
+            a, b, c, d = idx[:-1, :-1].ravel(), idx[:-1, 1:].ravel(), idx[1:, 1:].ravel(), idx[1:, :-1].ravel()
+            on = al.ravel()[np.stack([a, b, c, d])].max(axis=0) > 0.003
+            t = np.vstack([np.stack([a, b, c], axis=1)[on], np.stack([a, c, d], axis=1)[on]])
+            if not len(t):
+                continue
+            used, back = np.unique(t, return_inverse=True)
+            p, t, alpha = p[used], back.reshape(-1, 3), al.ravel()[used]
+            col = np.tile(_dx_lin(s["c0"]), (len(p), 1))
+        else:
+            if not s["loops"] or s["a"] <= 0.004:
+                continue
+            p, t = _dx_triangles(s)
+            t = np.array(t, dtype=np.int64).reshape(-1, 3)
+            if not len(t):
+                continue
+            q0, q1, q2 = p[t[:, 0]], p[t[:, 1]], p[t[:, 2]]
+            area = (q1[:, 0] - q0[:, 0]) * (q2[:, 1] - q0[:, 1]) - (q1[:, 1] - q0[:, 1]) * (q2[:, 0] - q0[:, 0])
+            t[area < 0] = t[area < 0][:, ::-1]
+            t = t[np.abs(area) > 1e-10]
+            alpha = np.full(len(p), s["a"])
+            if s["axis"]:
+                (x0, y0), (x1, y1) = s["axis"]
+                dx, dy = x1 - x0, y1 - y0
+                k = np.clip(((p[:, 0] - x0) * dx + (p[:, 1] - y0) * dy) / (dx * dx + dy * dy), 0, 1)[:, None]
+                rgb = np.array(s["c0"]) * (1 - k) + np.array(s["c1"]) * k
+                col = np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
+            else:
+                col = np.tile(_dx_lin(s["c0"]), (len(p), 1))
+        x = (p[:, 0] - origin[0]) * scale * (-1 if mirror else 1)
+        verts.append(np.stack([x, np.full(len(p), -gap * layer), (p[:, 1] - origin[1]) * scale], axis=1))
+        cols.append(np.hstack([col, alpha[:, None]]))
+        tris.append((t[:, ::-1] if mirror else t) + n)
+        n += len(p)
+    me = bpy.data.meshes.new(name)
+    if n:
+        v, f = np.vstack(verts).astype(np.float32), np.vstack(tris).astype(np.int32)
+        me.vertices.add(len(v))
+        me.vertices.foreach_set("co", v.ravel())
+        me.loops.add(len(f) * 3)
+        me.loops.foreach_set("vertex_index", f.ravel())
+        me.polygons.add(len(f))
+        me.polygons.foreach_set("loop_start", np.arange(0, len(f) * 3, 3, dtype=np.int32))
+        try:
+            me.polygons.foreach_set("loop_total", np.full(len(f), 3, dtype=np.int32))
+        except (AttributeError, RuntimeError, TypeError):       # follows from loop_start in newer versions
+            pass
+        at = me.color_attributes.new(name="Col", type="FLOAT_COLOR", domain="POINT")
+        at.data.foreach_set("color", np.vstack(cols).astype(np.float32).ravel())
+        me.update(calc_edges=True)
+        me.validate()
+    return me, n
+
+
+def _dx_material():
+    """One flat material for every drawn effect: the colour and the opacity of each point, no light needed."""
+    mat = bpy.data.materials.get("MAT_FX_Drawn")
+    if mat:
+        return mat
+    mat = bpy.data.materials.new("MAT_FX_Drawn")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    col = nt.nodes.new("ShaderNodeVertexColor")
+    col.layer_name = "Col"
+    emi, clear, mix, out = (nt.nodes.new(k) for k in ("ShaderNodeEmission", "ShaderNodeBsdfTransparent", "ShaderNodeMixShader", "ShaderNodeOutputMaterial"))
+    for i, n in enumerate((col, emi, clear, mix, out)):
+        n.location = (i * 200 - 500, 0 if n is not clear else -160)
+    nt.links.new(col.outputs["Color"], emi.inputs["Color"])
+    nt.links.new(col.outputs["Alpha"], mix.inputs[0])
+    nt.links.new(clear.outputs[0], mix.inputs[1])
+    nt.links.new(emi.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs["Surface"])
+    if hasattr(mat, "surface_render_method"):                   # 4.2 and newer
+        mat.surface_render_method = "BLENDED"
+    else:
+        mat.blend_method = "BLEND"
+        mat.shadow_method = "NONE"
+    for flag in ("show_transparent_back", "use_transparency_overlap"):
+        if hasattr(mat, flag):
+            try:
+                setattr(mat, flag, True)
+            except (AttributeError, TypeError):
+                pass
+    return mat
+
+
+def _dx_player(ob, folder, count: int, start: float, per: float, loops: int) -> None:
+    """Geometry nodes that show drawing number (frame - start) / per; loops 0 = for ever, else nothing before and after."""
+    nt = bpy.data.node_groups.new(f"GN_{ob.name}", "GeometryNodeTree")
+    face = nt.interface
+    face.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    for name, val in (("Start frame", float(start)), ("Frames per drawing", float(per))):
+        s = face.new_socket(name, in_out="INPUT", socket_type="NodeSocketFloat")
+        s.default_value = val
+
+    def new(kind, operation=None):
+        n = nt.nodes.new(kind)
+        if operation:
+            n.operation = operation
+        return n
+
+    gin, gout, time = new("NodeGroupInput"), new("NodeGroupOutput"), new("GeometryNodeInputSceneTime")
+    sub, div, flo = new("ShaderNodeMath", operation="SUBTRACT"), new("ShaderNodeMath", operation="DIVIDE"), new("ShaderNodeMath", operation="FLOOR")
+    mod = new("ShaderNodeMath", operation="FLOORED_MODULO")
+    mod.inputs[1].default_value = count
+    link = nt.links.new
+    link(time.outputs["Frame"], sub.inputs[0])
+    link(gin.outputs["Start frame"], sub.inputs[1])
+    link(sub.outputs[0], div.inputs[0])
+    link(gin.outputs["Frames per drawing"], div.inputs[1])
+    link(div.outputs[0], flo.inputs[0])
+    link(flo.outputs[0], mod.inputs[0])
+    info = new("GeometryNodeCollectionInfo")
+    info.inputs["Collection"].default_value = folder
+    info.inputs["Separate Children"].default_value = True
+    info.inputs["Reset Children"].default_value = True
+    point = new("GeometryNodePoints")
+    point.inputs["Count"].default_value = 1
+    pick = new("GeometryNodeInstanceOnPoints")
+    pick.inputs["Pick Instance"].default_value = True
+    link(point.outputs[0], pick.inputs["Points"])
+    link(info.outputs[0], pick.inputs["Instance"])
+    link(mod.outputs[0], pick.inputs["Instance Index"])
+    if loops > 0:                                               # plays a set number of times
+        late, early, both = new("ShaderNodeMath", operation="LESS_THAN"), new("ShaderNodeMath", operation="GREATER_THAN"), new("ShaderNodeMath", operation="MULTIPLY")
+        late.inputs[1].default_value, early.inputs[1].default_value = count * loops - 0.5, -0.5
+        link(flo.outputs[0], late.inputs[0])
+        link(flo.outputs[0], early.inputs[0])
+        link(late.outputs[0], both.inputs[0])
+        link(early.outputs[0], both.inputs[1])
+        link(both.outputs[0], pick.inputs["Selection"])
+    real = new("GeometryNodeRealizeInstances")
+    link(pick.outputs[0], real.inputs[0])
+    link(real.outputs[0], gout.inputs[0])
+    for i, n in enumerate((time, gin, sub, div, flo, mod, info, point, pick, real, gout)):
+        n.location = (i * 190 - 900, -120 * (i % 3))
+    m = ob.modifiers.new("Drawings", "NODES")
+    m.node_group = nt
+
+
+def _dx_forget(name: str) -> bool:
+    """Remove an effect with its drawings, its nodes and its light."""
+    ob = bpy.data.objects.get(name)
+    if ob is None or not ob.get("kit_fx_drawn"):
+        return False
+    groups = [m.node_group for m in ob.modifiers if m.type == "NODES" and m.node_group]
+    folder = bpy.data.collections.get(f"{name}_Drawings")
+    for child in list(ob.children):
+        bpy.data.objects.remove(child, do_unlink=True)
+    shell = ob.data
+    bpy.data.objects.remove(ob, do_unlink=True)
+    for ng in groups:
+        if ng.users == 0:
+            bpy.data.node_groups.remove(ng)
+    if folder:
+        for o in list(folder.objects):
+            me = o.data
+            bpy.data.objects.remove(o, do_unlink=True)
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+        bpy.data.collections.remove(folder)
+    if shell and shell.users == 0:
+        bpy.data.meshes.remove(shell)
+    return True
+
+
+# ---------------------------------------------------------------- tool
+def kit_fx_drawn(
+    kind: str = "campfire",
+    name: Optional[str] = None,
+    action: str = "add",
+    palette: str = "fire",
+    colors: Optional[Dict[str, str]] = None,
+    look: str = "cel",
+    location: Sequence[float] = (0.0, 0.0, 0.0),
+    size: float = 2.0,
+    turn_deg: float = 0.0,
+    mirror: bool = False,
+    start: int = 1,
+    seconds: Optional[float] = None,
+    loops: Optional[int] = None,
+    drawings_per_second: float = 12.0,
+    smoke: float = 1.0,
+    sparks: bool = True,
+    glow: float = 1.0,
+    light: float = 0.0,
+    face_camera: bool = False,
+    seed: Optional[int] = None,
+    collection: str = "COL_FX",
+) -> Dict[str, Any]:
+    """Draw an effect frame by frame and put it into the scene as one object that plays by itself."""
+    if np is None:
+        return {"error": "needs numpy (it is part of Blender's own Python)"}
+    if action not in ("add", "list", "remove"):
+        return unknown_word("action", action, ("add", "list", "remove"))
+    if action == "list":
+        return {"effects": [{"object": o.name, **dict(o["kit_fx_drawn"])} for o in bpy.data.objects if o.get("kit_fx_drawn")], "kinds": list(_DX_KINDS), "palettes": list(_DX_PALETTES)}
+    if action == "remove":
+        if not name:
+            return {"error": "name of the effect is missing", "effects": [o.name for o in bpy.data.objects if o.get("kit_fx_drawn")]}
+        return {"removed": name} if _dx_forget(name) else {"error": f"'{name}' is no drawn effect", "effects": [o.name for o in bpy.data.objects if o.get("kit_fx_drawn")]}
+    if kind not in _DX_KINDS:
+        return unknown_word("kind", kind, _DX_KINDS)
+    if palette not in _DX_PALETTES:
+        return unknown_word("palette", palette, _DX_PALETTES)
+    if look not in _DX_LOOKS:
+        return unknown_word("look", look, _DX_LOOKS)
+    pal = dict(_DX_PALETTES[palette])
+    for word, value in (colors or {}).items():
+        if word not in _DX_COLOUR_WORDS:
+            return unknown_word("colour name", word, _DX_COLOUR_WORDS)
+        try:
+            display_rgb(value)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        for key in _DX_COLOUR_WORDS[word]:
+            pal[key] = value
+    draw, secs, repeats, area, cell, home = _DX_KINDS[kind]
+    secs = float(seconds or secs)
+    if size <= 0 or secs <= 0 or not 1 <= drawings_per_second <= 60:
+        return {"error": "size and seconds must be above 0, drawings_per_second 1-60"}
+    count = max(4, int(round(secs * drawings_per_second)))
+    if count > 240:
+        return {"error": f"{count} drawings are too many (240 at most): shorter, or fewer drawings_per_second; a loop needs only one round"}
+    loops = (0 if repeats else 1) if loops is None else max(0, int(loops))
+    seed = {"ring": 5, "portal": 8, "explosion": 11, "fireball": 21, "eruption": 3, "dash": 31, "campfire": 7, "slash": 17, "smoke": 13}[kind] if seed is None else int(seed)
+    o = {"tol": 0.0014 if look != "facet" else 0.022, "ink": 0.016 if look == "ink" else 0.0, "glow": max(0.0, float(glow)) * (0 if look == "facet" else 1),
+         "smoke": min(1.6, max(0.0, float(smoke))), "sparks": bool(sparks), "round": 56 if look != "facet" else 9}
+    name = name or f"FX_{kind.capitalize()}"
+    _dx_forget(name)
+    if name in bpy.data.objects:
+        return {"error": f"an object '{name}' exists already and is no drawn effect; give another name"}
+
+    grid = _DxGrid(area, cell)
+    drawings, lo, hi, burn = [], np.full(2, 9.0), np.full(2, -9.0), []
+    for i in range(count):
+        shapes = draw(grid, o, i / count if repeats else (i + .3) / count, pal, seed)
+        drawings.append(shapes)
+        hot = 0.0
+        for s in shapes:
+            if s["loops"] and (s["kind"] == "field" or kind == "smoke"):
+                p = np.vstack(s["loops"])
+                lo, hi = np.minimum(lo, p.min(axis=0)), np.maximum(hi, p.max(axis=0))
+                if s["kind"] == "field" and s["a"] == 1.0:
+                    hot = max(hot, sum(_dx_area(q) for q in s["loops"]))
+        burn.append(hot)
+    span = float(max(hi - lo))
+    scale = float(size) / span
+    origin = _DX_ORIGIN.get(kind, (0.0, 0.0))
+    folder = bpy.data.collections.new(f"{name}_Drawings")
+    folder.use_fake_user = False
+    mat = _dx_material()
+    tris = []
+    for i, shapes in enumerate(drawings):
+        me, _ = _dx_mesh(f"{name}_d{i:03d}", shapes, scale, origin, mirror, 0.0005 * size)
+        me.materials.append(mat)
+        tris.append(len(me.polygons))
+        folder.objects.link(bpy.data.objects.new(f"{name}_d{i:03d}", me))
+    ob = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+    col = bpy.data.collections.get(collection)
+    if col is None:
+        col = bpy.data.collections.new(collection)
+        bpy.context.scene.collection.children.link(col)
+    col.objects.link(ob)
+    ob.location = location
+    ob.rotation_euler = (0.0, -math.radians(turn_deg), 0.0)
+    for flag in ("visible_shadow", "visible_diffuse", "visible_volume_scatter"):
+        if hasattr(ob, flag):
+            setattr(ob, flag, False)                            # it lights nothing by itself: light= adds a lamp for that
+    fps = bpy.context.scene.render.fps / bpy.context.scene.render.fps_base
+    per = fps / drawings_per_second
+    _dx_player(ob, folder, count, start, per, loops)
+    if face_camera and bpy.context.scene.camera:
+        c = ob.constraints.new("TRACK_TO")
+        c.target, c.track_axis, c.up_axis = bpy.context.scene.camera, "TRACK_NEGATIVE_Y", "UP_Z"
+    end = int(math.ceil(start + count * per * max(1, loops))) - 1
+    lamp = None
+    if light > 0 and max(burn) > 0:
+        ld = bpy.data.lights.new(f"LGT_{name}", "POINT")
+        ld.color, ld.shadow_soft_size = _dx_lin(display_rgb(pal["mid1"])), 0.12 * size
+        lamp = bpy.data.objects.new(f"LGT_{name}", ld)
+        col.objects.link(lamp)
+        lamp.parent = ob
+        lamp.location = (0, -0.25 * size, 0.25 * size)
+        for r in range(max(1, loops or math.ceil(max(1, bpy.context.scene.frame_end - start) / (count * per)))):
+            for i, b in enumerate(burn):
+                ld.energy = 90.0 * light * size * size * b / max(burn)
+                ld.keyframe_insert("energy", frame=start + (r * count + i) * per)
+        if loops:
+            ld.energy = 0.0
+            ld.keyframe_insert("energy", frame=end + 1)
+    cy = getattr(bpy.context.scene, "cycles", None)
+    if cy is not None:                                          # many see-through layers: let every ray pass them all, no grain
+        cy.transparent_max_bounces = max(cy.transparent_max_bounces, 160)
+        cy.min_transparent_bounces = max(cy.min_transparent_bounces, 160)
+    ob["kit_fx_drawn"] = {"kind": kind, "palette": palette, "start": int(start), "drawings": count, "loops": loops}
+    bpy.context.view_layer.update()
+    out = {"object": name, "kind": kind, "palette": palette, "drawings": count, "seconds": round(count / drawings_per_second, 2), "frames": [int(start), end],
+           "plays": "for ever" if not loops else f"{loops} time(s)", "frames_per_drawing": round(per, 3), "tris_per_drawing": [min(tris), max(tris)],
+           "size_m": [round(float(v) * scale, 3) for v in (hi - lo)], "origin": home, "faces": "-Y (front)" if not face_camera else "the camera",
+           "next": "show it with view='Standard' and glow=0 (its light is drawn in): render_output(action='setup', view='Standard'); for a 2D game or another program "
+                   "render_output(action='sprites', subject=[...], directions=1)"}
+    if lamp:
+        out["light"] = lamp.name
+    return out
+
+# --- body_motion.py ---
+"""
+Bodies: a skeleton that fits itself into a figure (two or four legs), and movement for it - walk, run, sneak, idle,
+jump, sit, wave, or poses given in plain words ("hand_R at the cup"). Feet stay where they stand: legs and arms are
+solved from the foot and hand positions, so nothing slides. Works on rigs from other programs when their bones have
+the usual names.
+"""
+import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    import bpy
+    from mathutils import Matrix, Quaternion, Vector
+except ImportError:
+    bpy = None
+    Matrix = Quaternion = Vector = None
+
+
+# ------------------------------------------------------------------------------------------------ which bone is what
+def _bm_role(name: str) -> Optional[str]:
+    """'thigh.L' for thigh.L, thigh_l, LeftUpLeg, DEF-thigh.L, J_Bip_L_UpperLeg ... None for fingers, twists, helpers."""
+    raw = name.split(":")[-1]
+    low = raw.lower()
+    for pre in ("def-", "org-", "mch-", "j_bip_", "bip01 ", "bip001 "):
+        if low.startswith(pre):
+            low = low[len(pre):]
+    if re.search(r"thumb|index|middle|ring|pinky|little|finger|twist|pole|ctrl|control|target|nub|breast|eyelid|eyebrow", low) \
+            or re.search(r"(^|[._\- ])(ik|roll|end)($|[._\- ])", low):
+        return None
+    side = None
+    if re.search(r"(^|[._\- ])l($|[._\- ])", low) or low.startswith("left") or low.endswith("left"):
+        side = "L"
+    elif re.search(r"(^|[._\- ])r($|[._\- ])", low) or low.startswith("right") or low.endswith("right"):
+        side = "R"
+    core = re.sub(r"left|right", "", low)
+    core = re.sub(r"(^|[._\- ])[lr](?=$|[._\- ])", "", core)
+    core = re.sub(r"[^a-z0-9]", "", core)
+    if core.startswith(("ear", "eye", "jaw", "hair")):
+        return None
+    if side:
+        front = "front" in core or "fore" in core and "leg" in core
+        for key, words in (("toe", ("toe", "ball")), ("foot", ("foot", "ankle", "paw")), ("meta", ("metatars", "metacarp", "hock")),
+                           ("thigh", ("thigh", "upleg", "upperleg")), ("calf", ("calf", "shin", "lowerleg")),
+                           ("forearm", ("forearm", "lowerarm")), ("hand", ("hand", "wrist")),
+                           ("clavicle", ("clavicle", "shoulder", "collar", "scapula")), ("upperarm", ("upperarm", "humerus"))):
+            if any(w in core for w in words):
+                return f"{key}{'.F' if front and key in ('foot', 'toe', 'thigh', 'calf') else ''}.{side}"
+        if core == "arm":
+            return f"upperarm.{side}"
+        if core == "leg":
+            return f"calf.{side}"
+        return None
+    if core in ("root", "master", "armature"):
+        return "root"
+    if core in ("pelvis", "hips", "hip"):
+        return "pelvis"
+    if core.startswith("neck"):
+        return "neck"
+    if core.startswith("head"):
+        return "head"
+    if core.startswith(("spine", "chest", "torso", "upperchest", "abdomen")):
+        return "spine"
+    if core.startswith("tail"):
+        return "tail"
+    return None
+
+
+class _Body:
+    """Forward kinematics in plain matrices, plus 'put this bone at that angle' and two-bone solving."""
+
+    def __init__(self, arm):
+        self.arm = arm
+        bones = arm.data.bones
+        self.order = [b.name for b in bones]  # parents come first in Blender's list only by hierarchy walk
+        self.order = []
+
+        def walk(b):
+            self.order.append(b.name)
+            for c in b.children:
+                walk(c)
+        for b in bones:
+            if b.parent is None:
+                walk(b)
+        self.rest = {b.name: b.matrix_local.copy() for b in bones}
+        self.parent = {b.name: (b.parent.name if b.parent else None) for b in bones}
+        self.head = {b.name: b.head_local.copy() for b in bones}
+        self.tail = {b.name: b.tail_local.copy() for b in bones}
+        self.connected = {b.name: b.use_connect for b in bones}
+        self.roles: Dict[str, List[str]] = {}
+        for n in self.order:
+            r = _bm_role(n)
+            if r:
+                self.roles.setdefault(r, []).append(n)
+        if "pelvis" not in self.roles and self.roles.get("spine") and self.roles.get("thigh.L"):
+            top = self.parent[self.roles["thigh.L"][0]]
+            if top in self.roles["spine"]:  # rigs whose first spine bone is the pelvis
+                self.roles["spine"].remove(top)
+                self.roles["pelvis"] = [top]
+        self.up = Vector((0, 0, 1))
+        fl, fr = self.one("foot.L"), self.one("foot.R")
+        self.fwd = Vector((0, -1, 0))
+        if fl and fr:
+            d = Vector((0, 0, 0))
+            for f in (fl, fr):
+                t = self.one("toe.L" if f == fl else "toe.R")
+                d += (self.tail[t] if t else self.tail[f]) - self.head[f]
+            d.z = 0
+            if d.length > 1e-4:
+                d.normalize()
+                self.fwd = Vector((0, round(d.y), 0)) if abs(d.y) > 0.9 else (Vector((round(d.x), 0, 0)) if abs(d.x) > 0.9 else d)
+        self.left = self.up.cross(self.fwd)
+        self.basis: Dict[str, Any] = {}
+        self._m: Dict[str, Any] = {}
+
+    def one(self, role: str) -> Optional[str]:
+        return (self.roles.get(role) or [None])[0]
+
+    # turns: positive pitch swings a hanging limb forward (and lifts toes), positive yaw brings the left side forward
+    def pitch(self, deg: float):
+        return Quaternion((-self.up).cross(self.fwd).normalized(), math.radians(deg))
+
+    def yaw(self, deg: float):
+        return Quaternion(self.left.cross(self.fwd).normalized(), math.radians(deg))
+
+    def tilt(self, deg: float):  # positive leans to the left
+        return Quaternion(self.up.cross(self.left).normalized(), math.radians(deg))
+
+    def clear(self):
+        self.basis, self._m = {}, {}
+
+    def base(self, name: str):
+        p = self.parent[name]
+        return self.rest[name].copy() if p is None else self.world(p) @ self.rest[p].inverted() @ self.rest[name]
+
+    def world(self, name: str):
+        if name not in self._m:
+            self._m[name] = self.base(name) @ self.basis.get(name, Matrix.Identity(4))
+        return self._m[name]
+
+    def at(self, name: str):
+        return self.world(name).translation.copy()
+
+    def turn(self, name: str):
+        """How far this bone is turned from its rest pose, in armature space."""
+        return self.world(name).to_quaternion() @ self.rest[name].to_quaternion().inverted()
+
+    def set(self, name: Optional[str], delta, place=None):
+        """Turn a bone to an absolute angle (rest pose = no turn) and, for free bones, put its head somewhere."""
+        if name is None:
+            return
+        for k in [k for k in self._m if k == name or self._under(k, name)]:
+            self._m.pop(k)
+        b = self.base(name)
+        q = b.to_quaternion().inverted() @ delta @ self.rest[name].to_quaternion()
+        m = q.to_matrix().to_4x4()
+        if place is not None:
+            m.translation = b.inverted() @ Vector(place)
+        self.basis[name] = m
+        self._m.pop(name, None)
+
+    def _under(self, name: str, top: str) -> bool:
+        p = self.parent[name]
+        while p is not None:
+            if p == top:
+                return True
+            p = self.parent[p]
+        return False
+
+    def aim(self, upper: str, lower: str, end: str, up_dir, low_dir):
+        """Point both bones of a limb somewhere by the shortest turn from their parent: no sudden roll in any pose."""
+        p = self.parent[upper]
+        turned = self.turn(p) if p else Quaternion()
+        for bone, rest_dir, now in ((upper, self.head[lower] - self.head[upper], up_dir), (lower, self.head[end] - self.head[lower], low_dir)):
+            turned = (turned @ rest_dir).rotation_difference(now) @ turned
+            self.set(bone, turned)
+
+    def limb(self, upper: str, lower: str, end: str, goal, pole):
+        """Bend a two-bone limb so that the head of `end` reaches goal; the joint points towards pole."""
+        a, b = (self.head[lower] - self.head[upper]).length, (self.head[end] - self.head[lower]).length
+        start = self.base(upper).translation
+        v = Vector(goal) - start
+        d = max(abs(a - b) * 1.001 + 1e-5, min((a + b) * 0.9995, v.length))
+        n = v.normalized() if v.length > 1e-6 else -self.up
+        side = pole - n * pole.dot(n)
+        if side.length < 1e-4:
+            side = self.fwd - n * self.fwd.dot(n)
+        side.normalize()
+        x = (a * a - b * b + d * d) / (2 * d)
+        knee = start + n * x + side * math.sqrt(max(0.0, a * a - x * x))
+        hit = start + n * d
+        self.aim(upper, lower, end, knee - start, hit - knee)
+        return (hit - Vector(goal)).length
+
+    def key(self, frame: float, last: Dict[str, Any]):
+        for name in self.order:
+            pb = self.arm.pose.bones.get(name)
+            if name not in self.basis:
+                continue
+            m = self.basis[name]
+            q = m.to_quaternion()
+            if name in last and last[name].dot(q) < 0:
+                q.negate()
+            last[name] = q.copy()
+            pb.rotation_mode = "QUATERNION"
+            pb.rotation_quaternion = q
+            pb.keyframe_insert("rotation_quaternion", frame=frame, group=name)
+            if not self.connected[name] and (m.translation.length > 1e-9 or name in last.get("_moved", set())):
+                last.setdefault("_moved", set()).add(name)
+                pb.location = m.translation
+                pb.keyframe_insert("location", frame=frame, group=name)
+
+
+# ------------------------------------------------------------------------------------------------------ gait tables
+# frames per cycle at 24 fps | stride (one full cycle) and other lengths as a share of the body height
+_BM_GAITS: Dict[str, Dict[str, float]] = {
+    "normal": {"frames": 26, "stride": 0.71, "stance": 0.61, "lean": 3, "bob": 0.011, "sway": 0.014, "arm": 21, "elbow": 14, "lift": 0.045, "nod": 0, "crouch": 0.0, "yaw": 5},
+    "slow": {"frames": 34, "stride": 0.6, "stance": 0.64, "lean": 2, "bob": 0.009, "sway": 0.016, "arm": 14, "elbow": 10, "lift": 0.035, "nod": 2, "crouch": 0.0, "yaw": 4},
+    "tired": {"frames": 36, "stride": 0.5, "stance": 0.66, "lean": 11, "bob": 0.010, "sway": 0.024, "arm": 9, "elbow": 6, "lift": 0.02, "nod": 20, "crouch": 0.02, "yaw": 3},
+    "proud": {"frames": 28, "stride": 0.78, "stance": 0.6, "lean": -3, "bob": 0.013, "sway": 0.012, "arm": 25, "elbow": 16, "lift": 0.05, "nod": -5, "crouch": 0.0, "yaw": 6},
+    "sneaky": {"frames": 44, "stride": 0.52, "stance": 0.68, "lean": 24, "bob": 0.012, "sway": 0.02, "arm": 10, "elbow": 75, "lift": 0.09, "nod": -14, "crouch": 0.10, "yaw": 4},
+    "heavy": {"frames": 38, "stride": 0.62, "stance": 0.66, "lean": 6, "bob": 0.017, "sway": 0.04, "arm": 14, "elbow": 22, "lift": 0.05, "nod": 3, "crouch": 0.03, "yaw": 7},
+    "cartoon": {"frames": 20, "stride": 0.8, "stance": 0.56, "lean": 2, "bob": 0.03, "sway": 0.02, "arm": 42, "elbow": 30, "lift": 0.10, "nod": 0, "crouch": 0.01, "yaw": 9},
+    "run": {"frames": 17, "stride": 1.35, "stance": 0.36, "lean": 11, "bob": 0.026, "sway": 0.008, "arm": 38, "elbow": 92, "lift": 0.17, "nod": -4, "crouch": 0.025, "yaw": 9},
+    "sprint": {"frames": 13, "stride": 1.9, "stance": 0.27, "lean": 17, "bob": 0.028, "sway": 0.005, "arm": 52, "elbow": 95, "lift": 0.24, "nod": -10, "crouch": 0.03, "yaw": 11},
+}
+_BM_MOTIONS = ("walk", "run", "sneak", "idle", "jump", "sit", "wave", "poses")
+
+
+def _bm_lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def _bm_smooth(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def _bm_track(p: float, keys: List[Tuple[float, float]]) -> float:
+    """Smooth value of a curve given as (phase, value) points."""
+    for (a, va), (b, vb) in zip(keys[:-1], keys[1:]):
+        if a <= p <= b:
+            return _bm_lerp(va, vb, _bm_smooth((p - a) / max(1e-9, b - a)))
+    return keys[-1][1]
+
+
+class _Stand:
+    """The figure on its feet: joints, foot points and body measures taken from the rest pose."""
+
+    def __init__(self, body: _Body, ground: float):
+        b = self.b = body
+        self.ground = ground
+        self.legs = []
+        for side in "LR":
+            up, lo, ft = b.one(f"thigh.{side}"), b.one(f"calf.{side}"), b.one(f"foot.{side}")
+            meta = b.one(f"meta.{side}")
+            if meta and b.parent.get(meta) == lo:  # animals: the hock is the ankle, the paw follows it
+                ft = meta
+            if up and lo and ft:
+                self.legs.append(self._leg(side, up, lo, ft, b.one(f"toe.{side}") if not meta else None, 0.0 if side == "L" else 0.5, False))
+        self.arms = {}
+        for side in "LR":
+            up, lo, ha = b.one(f"upperarm.{side}"), b.one(f"forearm.{side}"), b.one(f"hand.{side}")
+            if up and lo and ha:
+                self.arms[side] = {"upper": up, "lower": lo, "hand": ha, "collar": b.one(f"clavicle.{side}"), "out": b.left * (1 if side == "L" else -1),
+                                   "len": (b.head[lo] - b.head[up]).length + (b.head[ha] - b.head[lo]).length}
+        fronts = []
+        for side in "LR":  # four legs: the front ones hang on the shoulder
+            up, lo = b.one(f"upperarm.{side}") or b.one(f"thigh.F.{side}"), b.one(f"forearm.{side}") or b.one(f"calf.F.{side}")
+            ft = next((n for n in b.roles.get(f"foot.{side}", []) + b.roles.get(f"foot.F.{side}", []) if lo and (b.parent.get(n) == lo)), None)
+            if up and lo and ft and all(leg["end"] != ft for leg in self.legs):
+                fronts.append(self._leg(side, up, lo, ft, None, 0.25 if side == "L" else 0.75, True))
+        self.four = len(fronts) == 2
+        if self.four:
+            self.legs += fronts
+            self.arms = {}
+        tops = [b.tail[n].z for n in b.order]
+        self.height = max(1e-3, max(tops) - ground)
+        self.pelvis = b.one("pelvis") or (b.parent.get(self.legs[0]["upper"]) if self.legs else None)
+        self.spine = b.roles.get("spine", [])
+        self.neck, self.head = b.roles.get("neck", []), b.one("head")
+
+    def _leg(self, side, up, lo, end, toe, phase, front):
+        b = self.b
+        ankle = b.head[end].copy()
+        tip = b.tail[toe] if toe else max((b.tail[n] for n in [end] + [k for k in b.order if b._under(k, end)]), key=lambda v: v.dot(b.fwd))
+        ball = (b.head[toe] if toe else ankle.lerp(tip, 0.65)).copy()
+        ball.z = self.ground
+        reach = max(1e-3, (tip - ankle).dot(b.fwd))
+        heel = ankle - b.fwd * reach * 0.28
+        heel.z = self.ground
+        mid = b.head[lo] - b.head[up]
+        whole = b.head[end] - b.head[up]
+        off = mid - whole * (mid.dot(whole) / max(1e-9, whole.length_squared))
+        bend = b.fwd if off.dot(b.fwd) >= -0.002 else -b.fwd  # knees point forward, elbows of animals backward
+        return {"side": side, "upper": up, "lower": lo, "end": end, "toe": toe, "phase": phase, "front": front, "ankle": ankle,
+                "ball": ball, "heel": heel, "pole": bend, "reach": mid.length + (b.head[end] - b.head[lo]).length}
+
+    # ---- one picture of the body
+    def pose(self, hips=(0.0, 0.0, 0.0), hips_turn=(0.0, 0.0, 0.0), chest=(0.0, 0.0, 0.0), head=(0.0, 0.0, 0.0),
+             feet: Optional[Dict[int, Any]] = None, arms: Optional[Dict[str, Any]] = None):
+        """hips = (left, forward, up) in metres; turns = (yaw, lean forward, tilt) in degrees; feet[i] = (left, forward,
+        up, pitch, yaw); arms[side] = ("swing", forward, out, elbow) or ("reach", point)."""
+        b = self.b
+        b.clear()
+        turn = lambda t: b.yaw(t[0]) @ b.pitch(-t[1]) @ b.tilt(t[2])
+        dq = turn(hips_turn)
+        place = b.head[self.pelvis] + b.left * hips[0] + b.fwd * hips[1] + b.up * hips[2]
+        b.set(self.pelvis, dq, place)
+        cq = turn(chest)
+        for i, n in enumerate(self.spine):
+            b.set(n, dq.slerp(cq, (i + 1) / len(self.spine)))
+        if self.neck or self.head:
+            hq = turn(head)
+            for n in self.neck:
+                b.set(n, cq.slerp(hq, 0.5))
+            b.set(self.head, hq)
+        miss = 0.0
+        for i, leg in enumerate(self.legs):
+            side, fwd, up, pitch, yaw = (feet or {}).get(i, (0.0, 0.0, 0.0, 0.0, 0.0))
+            fq = b.yaw(yaw) @ b.pitch(pitch)
+            pivot = leg["heel"] if pitch > 0 else leg["ball"]
+            goal = pivot + fq @ (leg["ankle"] - pivot) + b.left * side + b.fwd * fwd + b.up * up
+            miss = max(miss, b.limb(leg["upper"], leg["lower"], leg["end"], goal, (dq if not leg["front"] else cq) @ leg["pole"]))
+            b.set(leg["end"], fq)
+            if leg["toe"]:
+                b.set(leg["toe"], b.yaw(yaw) @ (b.pitch(pitch) if pitch > 0 else b.pitch(0)))
+        for s, arm in self.arms.items():
+            how = (arms or {}).get(s, ("swing", 0.0, 9.0, 12.0))
+            back = -b.fwd
+            if how[0] == "swing":
+                _, fw, out, elbow = how
+                down = b.pitch(fw) @ (Quaternion((-b.up).cross(arm["out"]).normalized(), math.radians(out)) @ -b.up)
+                b.aim(arm["upper"], arm["lower"], arm["hand"], cq @ down, cq @ (b.pitch(elbow) @ down))
+                b.set(arm["hand"], b.turn(arm["lower"]))
+            else:
+                goal = Vector(how[1])
+                if arm["collar"]:  # a raised arm lifts the shoulder with it
+                    v = goal - b.at(arm["upper"])
+                    high = math.degrees(math.asin(max(-1.0, min(1.0, v.normalized().dot(b.up))))) if v.length > 1e-6 else -90.0
+                    b.set(arm["collar"], cq @ Quaternion(arm["out"].cross(b.up).normalized(), math.radians(max(0.0, min(24.0, (high + 5.0) * 0.3)))))
+                pole = cq @ (back * 0.55 - b.up * 0.8 + arm["out"] * 0.45)
+                miss = max(miss, b.limb(arm["upper"], arm["lower"], arm["hand"], goal, pole))
+                b.set(arm["hand"], b.turn(arm["lower"]))
+        return miss
+
+    def drop(self, feet: Dict[int, Any], hips, hips_turn) -> float:
+        """How far the hips must come down so that every standing leg can reach its foot."""
+        b = self.b
+        b.clear()
+        dq = b.yaw(hips_turn[0]) @ b.pitch(-hips_turn[1]) @ b.tilt(hips_turn[2])
+        b.set(self.pelvis, dq, b.head[self.pelvis] + b.left * hips[0] + b.fwd * hips[1] + b.up * hips[2])
+        need = 0.0
+        for i, leg in enumerate(self.legs):
+            if i not in feet:
+                continue
+            side, fwd, up, pitch, yaw = feet[i]
+            pivot = leg["heel"] if pitch > 0 else leg["ball"]
+            goal = pivot + (b.yaw(yaw) @ b.pitch(pitch)) @ (leg["ankle"] - pivot) + b.left * side + b.fwd * fwd + b.up * up
+            v = goal - b.base(leg["upper"]).translation
+            flat = math.hypot(v.dot(b.fwd), v.dot(b.left))
+            r = leg["reach"] * 0.994
+            allowed = math.sqrt(max(0.0, r * r - flat * flat))
+            need = max(need, -v.z - allowed)
+        return need
+
+
+# ------------------------------------------------------------------------------------------------------ movements
+def _bm_gait_frame(st: _Stand, g: Dict[str, float], p: float, unit: float, hips_z: float):
+    """Everything about the body at phase p (0-1) of one cycle: hips, chest, feet, arms."""
+    stance, stride = g["stance"], g["stride"] * unit
+    run = stance < 0.5
+    feet, standing = {}, []
+    for i, leg in enumerate(st.legs):
+        q = (p + leg["phase"]) % 1.0
+        x0 = stride * stance * 0.5 + unit * (0.0 if run else 0.012)
+        if q <= stance:  # on the ground: goes back exactly as fast as the body goes forward
+            fwd, up = x0 - stride * q, 0.0
+            r = q / stance
+            pitch = _bm_track(r, [(0, 4 if run else 17), (0.14, 0), (0.58, 0), (1, -52 if run else -44)])
+            if st.four:
+                pitch = _bm_track(r, [(0, 6), (0.15, 0), (0.7, 0), (1, -30)])
+            standing.append(i)
+        else:
+            r = (q - stance) / (1 - stance)
+            a, b, m = x0 - stride * stance, x0, -stride * (1 - stance)
+            fwd = (2 * r ** 3 - 3 * r ** 2 + 1) * a + (r ** 3 - 2 * r ** 2 + r) * m + (3 * r ** 2 - 2 * r ** 3) * b + (r ** 3 - r ** 2) * m
+            up = g["lift"] * unit * math.sin(math.pi * min(1.0, r ** 0.85)) ** 1.2
+            if st.four:
+                up, pitch = up * 0.8, _bm_track(r, [(0, -30), (0.35, -45), (0.8, 5), (1, 6)])
+            else:
+                pitch = _bm_track(r, [(0, -52 if run else -44), (0.45, -30 if run else -12), (0.85, 12 if not run else 6), (1, 4 if run else 17)])
+        feet[i] = (0.0, fwd, up, pitch, 0.0)
+    c, s = math.cos(2 * math.pi * p), math.sin(2 * math.pi * p)
+    calm = 0.5 if st.four else 1.0
+    bob = -math.cos(4 * math.pi * (p - stance / 2)) if run else -math.cos(4 * math.pi * (p - 0.05))
+    hips = (g["sway"] * unit * s * calm, 0.0, hips_z + g["bob"] * unit * bob * calm)
+    hips_turn = (g["yaw"] * c * calm, g["lean"] * (0.0 if st.four else 0.35), -2.6 * s * calm)
+    chest = (-g["yaw"] * 1.1 * c * calm, 0.0 if st.four else g["lean"], 1.4 * s * calm)
+    head = (0.0, g["nod"] + 1.5 * math.cos(4 * math.pi * p), 0.0)
+    arms = {}
+    for side in st.arms:
+        k = -c if side == "L" else c
+        arms[side] = ("swing", g["arm"] * k + (6 if run else 1) + (18 if g["elbow"] > 60 and not run else 0), 8.0 + (4 if run else 0),
+                      g["elbow"] + 0.45 * g["arm"] * max(0.0, k))
+    return hips, hips_turn, chest, head, feet, arms, standing
+
+
+def _bm_gait(st: _Stand, style: str, cycle: int):
+    """(phase -> pose arguments) for a style, with the hips low enough that no standing leg is overstretched."""
+    g = dict(_BM_GAITS[style])
+    legs = [leg["reach"] for leg in st.legs]
+    unit = min(st.height, (sum(legs) / len(legs)) / 0.47)  # long or short legs decide the stride, not the hat
+    z = -g["crouch"] * unit - 0.004 * unit
+    for _ in range(4):
+        need = 0.0
+        for i in range(24):
+            hips, ht, _c, _h, feet, _a, standing = _bm_gait_frame(st, g, i / 24, unit, z)
+            need = max(need, st.drop({k: feet[k] for k in standing}, hips, ht))
+        if need < 1e-4:
+            break
+        z -= need + 2e-4
+    return (lambda p: _bm_gait_frame(st, g, p % 1.0, unit, z)[:6]), g["stride"] * unit, z
+
+
+def _bm_idle(st: _Stand, p: float, amount: float = 1.0):
+    s, c = math.sin(2 * math.pi * p), math.cos(2 * math.pi * p)
+    b = math.sin(4 * math.pi * p)  # two breaths per loop
+    u = st.height
+    hips = (0.010 * u * s * amount, 0.0, -0.006 * u - 0.0025 * u * (1 + b) * amount)
+    turn, chest = (1.2 * s * amount, 0.0, -0.9 * s * amount), (-0.6 * s * amount, 1.0 - 1.6 * b * amount, 0.6 * s * amount)
+    head = (2.0 * math.sin(2 * math.pi * p + 0.9) * amount, 0.8 * b * amount, 0.0)
+    arms = {k: ("swing", 1.0 + 1.3 * b * amount, 8.0 + 0.8 * b * amount, 13.0 + 2.0 * c * amount) for k in st.arms}
+    return hips, turn, chest, head, {}, arms
+
+
+def _bm_blend(a, b, t: float):
+    """Between two poses given as numbers (hips, turns, feet, arms of the same kind)."""
+    if isinstance(a, (tuple, list)) and isinstance(b, (tuple, list)) and len(a) == len(b):
+        if a and isinstance(a[0], str) and a[0] != b[0]:
+            return b if t >= 0.5 else a
+        return tuple(_bm_blend(x, y, t) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a + (b - a) * t
+    return b if t >= 0.5 else a
+
+
+def _bm_point(st: _Stand, value, default=None):
+    """'Cup' (an object) or [x, y, z] in the world -> a point in the skeleton's own space."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        ob = bpy.data.objects.get(value)
+        if ob is None:
+            raise KeyError(value)
+        dg = bpy.context.evaluated_depsgraph_get()
+        ev = ob.evaluated_get(dg)
+        c = sum((Vector(k) for k in ev.bound_box), Vector()) / 8 if ob.type in ("MESH", "CURVE", "FONT", "SURFACE", "META") else Vector()
+        value = ev.matrix_world @ c
+    return st.b.arm.matrix_world.inverted() @ Vector(value)
+
+
+_BM_HANDS = ("hang", "hip", "chest", "head", "up", "side", "front", "back", "wave")
+_BM_POSE_KEYS = {"frame", "hold", "hips", "turn", "lean", "tilt", "twist", "head", "look_at", "hand_L", "hand_R", "foot_L", "foot_R", "ease", "sit",
+                 "take_L", "take_R", "drop_L", "drop_R"}
+_BM_EVENTS = ("frame", "hold", "ease", "sit", "take_L", "take_R", "drop_L", "drop_R")
+
+
+def _bm_named_hand(st: _Stand, side: str, word: str, hips, chest):
+    """A usual place for the hand, as a point near the body."""
+    b, arm = st.b, st.arms[side]
+    out, u = arm["out"], st.height
+    sh = b.head[arm["upper"]] + b.left * hips[0] + b.fwd * hips[1] + b.up * hips[2]
+    r = arm["len"]
+    pelvis = b.head[st.pelvis] + b.left * hips[0] + b.fwd * hips[1] + b.up * hips[2]
+    if word == "hip":
+        return pelvis + out * 0.105 * u + b.up * 0.035 * u + b.fwd * 0.02 * u
+    if word == "chest":
+        return sh - out * 0.09 * u + b.fwd * 0.12 * u - b.up * 0.07 * u
+    if word == "head":
+        return b.head[st.head] + b.up * 0.07 * u + out * 0.075 * u + b.fwd * 0.02 * u if st.head else sh + b.up * r * 0.6
+    if word == "up":
+        return sh + b.up * r * 0.96 + out * r * 0.12
+    if word == "side":
+        return sh + out * r * 0.97 - b.up * r * 0.08
+    if word == "back":
+        return pelvis - b.fwd * 0.1 * u + out * 0.03 * u + b.up * 0.03 * u
+    return sh + b.fwd * r * 0.95 - b.up * r * 0.05  # front
+
+
+def _bm_spec(st: _Stand, k: Dict[str, Any], prev: Dict[str, Any]) -> Dict[str, Any]:
+    """One pose written by a person or an AI -> numbers. What is not said stays as it was."""
+    bad = [x for x in k if x not in _BM_POSE_KEYS]
+    if bad:
+        raise ValueError(f"unknown pose words {bad}; known: {sorted(_BM_POSE_KEYS)}")
+    out = {**prev, **{x: v for x, v in k.items() if x not in _BM_EVENTS}}
+    if "sit" in k and k["sit"] is not None:  # seat height in metres
+        thigh = (st.b.head[st.legs[0]["lower"]] - st.b.head[st.legs[0]["upper"]]).length
+        hip = st.b.head[st.legs[0]["upper"]].z - st.ground
+        seat = float(k["sit"]) if not isinstance(k["sit"], bool) else st.height * 0.26
+        out["hips"] = [0.0, -thigh * 0.92, seat + 0.045 * st.height - hip]
+    return out
+
+
+def _bm_step_round(st: _Stand, a: float, b: float, t: float) -> Dict[int, Any]:
+    """Feet that follow a turn of the body from heading a to b: one after the other, lifted, never sliding."""
+    out = {}
+    if st.four:
+        return {i: (0.0,) * 5 for i in range(len(st.legs))}
+    way = b - a
+    pairs = max(1, int(math.ceil(abs(way) / 75.0)))
+    x = min(max(t, 0.0), 1.0) * pairs
+    done, part = min(int(x), pairs - 1), x - min(int(x), pairs - 1)
+    axis = st.b.head[st.pelvis]
+    for i, leg in enumerate(st.legs):
+        first = (leg["side"] == "R") == (way > 0)  # the foot on the side of the turn opens it
+        r = min(1.0, max(0.0, (part - (0.0 if first else 0.5)) / 0.5))
+        h = a + way * (done + _bm_smooth(r)) / pairs
+        up = 0.035 * st.height * math.sin(math.pi * r) if abs(way) > 1e-3 else 0.0
+        arm = leg["ball"] - axis
+        off = st.b.yaw(h) @ arm - arm
+        out[i] = (off.dot(st.b.left), off.dot(st.b.fwd), up, 0.0, h)
+    return out
+
+
+def _bm_gaze(st: _Stand, s: Dict[str, Any], hips, lean: float, turn: float):
+    """(turn away from the hips' heading, nod) that would look straight at look_at, in degrees; nod down is positive."""
+    b = st.b
+    eye = b.head[st.head] + b.up * 0.04 * st.height + b.left * hips[0] + b.fwd * (hips[1] + 0.42 * st.height * math.sin(math.radians(lean))) + b.up * hips[2]
+    v = _bm_point(st, s["look_at"]) - eye
+    # positive yaw turns the left side forward, which looks to the right: the sign flips here
+    side = (-math.degrees(math.atan2(v.dot(b.left), v.dot(b.fwd))) - turn + 180.0) % 360.0 - 180.0
+    return side, -math.degrees(math.atan2(v.dot(b.up), max(1e-6, math.hypot(v.dot(b.left), v.dot(b.fwd)))))
+
+
+def _bm_numbers(st: _Stand, s: Dict[str, Any], frame: float, fps: float):
+    def num(key, n):
+        v = s.get(key)
+        if v is None:
+            return (0.0,) * n
+        v = [v] if isinstance(v, (int, float)) else list(v)
+        return tuple(float(x) for x in (v + [0.0] * n)[:n])
+    hips, turn = num("hips", 3), num("turn", 1)[0]
+    lean, tilt, twist = num("lean", 1)[0], num("tilt", 1)[0], num("twist", 1)[0]
+    hips = (hips[0], hips[1], hips[2] - 0.004 * st.height)
+    ht, chest = (turn, lean * 0.4, tilt * 0.4), (turn + twist, lean, tilt)
+    hd = num("head", 3)
+    head = (turn + twist * 0.6 + hd[0], hd[1], hd[2])
+    if s.get("look_at") is not None and st.head:
+        side, nod = _bm_gaze(st, s, hips, lean, turn)
+        if s.get("twist") is None:  # far to the side the chest comes along, as in life
+            twist = math.copysign(min(28.0, max(0.0, abs(side) - 25.0) * 0.45), side)
+            chest = (turn + twist, lean, tilt)
+        neck = max(-58.0, min(58.0, side - twist))
+        room = math.sqrt(max(0.15, 1.0 - (neck / 85.0) ** 2))  # a neck turned far cannot also bend far
+        head = (turn + twist + neck, max(-44.0 * room, min(52.0 * room, nod)), 0.0)
+    feet = {}
+    for i, leg in enumerate(st.legs):
+        f = num("foot_" + leg["side"], 5) if not leg["front"] else (0.0,) * 5
+        feet[i] = f
+    arms = {}
+    for side in st.arms:
+        h = s.get("hand_" + side)
+        if h is None or h == "hang":
+            arms[side] = ("swing", 1.0 - lean * 0.6, 8.0, 14.0)
+        elif h == "wave":
+            top = _bm_named_hand(st, side, "up", hips, chest)
+            sw = math.sin(2 * math.pi * 1.8 * frame / fps)
+            arms[side] = ("reach", tuple(top - st.b.up * 0.05 * st.height + st.arms[side]["out"] * (0.07 + 0.075 * sw) * st.height))
+        elif isinstance(h, dict):  # hanging, but swung: {"swing": 40, "out": 15, "elbow": 60}
+            arms[side] = ("swing", float(h.get("swing", 0.0)), float(h.get("out", 8.0)), float(h.get("elbow", 14.0)))
+        elif isinstance(h, str) and h in _BM_HANDS:
+            arms[side] = ("reach", tuple(_bm_named_hand(st, side, h, hips, chest)))
+        else:
+            arms[side] = ("reach", tuple(_bm_point(st, h)))
+    return [hips, ht, chest, head, feet, arms]
+
+
+def _bm_hold(arm, st: _Stand, poses: List[Dict[str, Any]], f0: int) -> List[Dict[str, Any]]:
+    """Things that a hand takes and lets go: no jump at the moment of the grip, and the thing stays where it is dropped."""
+    scene = bpy.context.scene
+    keep = scene.frame_current
+    done = []
+
+    def fixed(ob, path, frames):
+        for fc in _iter_action_fcurves(ob.animation_data.action):
+            if fc.data_path == path:
+                for kp in fc.keyframe_points:
+                    if round(kp.co.x) in frames:
+                        kp.interpolation = "CONSTANT"
+    for side in "LR":
+        rows = sorted((int(p.get("frame", f0)), p.get("take_" + side), p.get("drop_" + side)) for p in poses if p.get("take_" + side) or p.get("drop_" + side))
+        for i, (f, take, _d) in enumerate(rows):
+            if not take:
+                continue
+            ob = bpy.data.objects[take]
+            hand = st.arms[side]["hand"]
+            for c in [c for c in ob.constraints if c.name == f"KIT_Hold_{side}"]:
+                ob.constraints.remove(c)
+            scene.frame_set(f)
+            dg = bpy.context.evaluated_depsgraph_get()
+            grip = arm.matrix_world @ arm.evaluated_get(dg).pose.bones[hand].matrix
+            con = ob.constraints.new("CHILD_OF")
+            con.name, con.target, con.subtarget = f"KIT_Hold_{side}", arm, hand
+            con.inverse_matrix = grip.inverted()
+            path = f'constraints["{con.name}"].influence'
+            for fr, v in ((min(f0, f - 1), 0.0), (f, 1.0)):
+                con.influence = v
+                con.keyframe_insert("influence", frame=fr)
+            end = next((r[0] for r in rows[i + 1:] if r[2] or r[1]), None)
+            frames = {min(f0, f - 1), f}
+            if end is not None:
+                scene.frame_set(end)
+                dg = bpy.context.evaluated_depsgraph_get()
+                place = arm.matrix_world @ arm.evaluated_get(dg).pose.bones[hand].matrix @ con.inverse_matrix @ ob.matrix_basis
+                ob.rotation_mode = "QUATERNION"
+                for path2 in ("location", "rotation_quaternion"):
+                    ob.keyframe_insert(path2, frame=end - 1)
+                loc, rot, _s = place.decompose()
+                ob.location, ob.rotation_quaternion = loc, rot
+                for path2 in ("location", "rotation_quaternion"):
+                    ob.keyframe_insert(path2, frame=end)
+                    fixed(ob, path2, {end - 1, end})
+                con.influence = 0.0
+                con.keyframe_insert("influence", frame=end)
+                frames.add(end)
+            fixed(ob, path, frames)
+            done.append({"object": ob.name, "hand": side, "from": f, "to": end})
+    scene.frame_set(keep)
+    return done
+
+
+def _bm_arc(b: _Body, arm, sh, p1, p2, t: float):
+    """The way of a hand from one place to another: a curve around the shoulder, in front of the body, never through it."""
+    a, z = Vector(p1) - sh, Vector(p2) - sh
+    r = _bm_lerp(a.length, z.length, t)
+    if a.length < 1e-6 or z.length < 1e-6:
+        return Vector(p1).lerp(Vector(p2), t)
+    a.normalize()
+    z.normalize()
+
+    def between(u, v, k):
+        ang = math.acos(max(-1.0, min(1.0, u.dot(v))))
+        if ang < 1e-4 or math.sin(ang) < 1e-4:
+            return u.lerp(v, k).normalized()
+        return ((u * math.sin((1 - k) * ang) + v * math.sin(k * ang)) / math.sin(ang)).normalized()
+    half = a + z
+    half = half.normalized() if half.length > 0.35 else None
+    front = (b.fwd * 0.75 + arm["out"] * 0.65).normalized()
+    if half is None or half.dot(-arm["out"]) > 0.45 or half.dot(-b.fwd) > 0.6:
+        # both halves have the length they need, so the hand does not rush through one of them
+        l1, l2 = math.acos(max(-1.0, min(1.0, a.dot(front)))), math.acos(max(-1.0, min(1.0, front.dot(z))))
+        cut = l1 / max(1e-6, l1 + l2)
+        d = between(a, front, t / cut) if t < cut else between(front, z, (t - cut) / max(1e-6, 1 - cut))
+    else:
+        d = between(a, z, t)
+    return sh + d * r
+
+
+def _bm_apply(arm, name: str):
+    if not arm.animation_data:
+        arm.animation_data_create()
+    act = bpy.data.actions.get(name)
+    if act is not None:
+        bpy.data.actions.remove(act)  # a new take replaces the old one
+    act = bpy.data.actions.new(name=name)
+    act.use_fake_user = True
+    arm.animation_data.action = act
+    return act
+
+
+def _bm_smooth_curves(act, linear=()):
+    for fc in _iter_action_fcurves(act):
+        for kp in fc.keyframe_points:
+            if fc.data_path in linear:
+                kp.interpolation = "LINEAR"
+            else:
+                kp.interpolation = "BEZIER"
+                kp.handle_left_type = kp.handle_right_type = "AUTO_CLAMPED"
+
+
+def _bm_ground(arm, body: _Body) -> float:
+    """Height of the soles in the skeleton's own space, from the rest pose (the figure may stand anywhere right now)."""
+    if "kit_ground" in arm:
+        return float(arm["kit_ground"])
+    probe = [n for r in ("foot.L", "foot.R", "toe.L", "toe.R", "foot.F.L", "foot.F.R") for n in body.roles.get(r, [])]
+    low = min([min(body.head[n].z, body.tail[n].z) for n in (probe or body.order)] or [0.0])
+    for ob in arm.children:  # skinned meshes that hang on the skeleton: their rest place does not move with a pose
+        if ob.type == "MESH" and len(ob.data.vertices) and any(m.type == "ARMATURE" and m.object == arm for m in ob.modifiers):
+            m = ob.matrix_parent_inverse @ ob.matrix_basis
+            z = min((m @ v.co).z for v in ob.data.vertices)
+            if abs(z - low) < 0.12 * max(1e-6, max(t.z for t in body.tail.values()) - low):
+                low = min(low, z)
+    return low
+
+
+def _bm_body_motion(arm, motion: str, clip_name: str, frame_start: int, frame_end: Optional[int], style: str = "normal",
+                    to: Optional[List[float]] = None, start: Optional[List[float]] = None, poses: Optional[List[Dict[str, Any]]] = None,
+                    loop: Optional[bool] = None) -> Dict[str, Any]:
+    scene = bpy.context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    body = _Body(arm)
+    low = _bm_ground(arm, body)
+    st = _Stand(body, low)
+    if len(st.legs) < 2 or not st.pelvis:
+        return {"error": "this skeleton has no legs that can be recognised", "found": {k: v for k, v in body.roles.items()},
+                "next": "usual names help: pelvis, spine, neck, head, thigh.L, calf.L, foot.L, upperarm.L, forearm.L, hand.L (or rig_build_armature(preset='humanoid')); "
+                        "for snakes, tails and floating things use overlapping_wave or floating_idle"}
+    if style not in _BM_GAITS:
+        return {"error": f"unknown style '{style}'", "styles": list(_BM_GAITS)}
+    loose = [o.name for o in bpy.data.objects if o.type == "MESH" and any(m.type == "ARMATURE" and m.object == arm for m in o.modifiers)
+             and _attach_to_armature(o, arm)]  # a skin that is not attached tears when the skeleton travels
+    act = _bm_apply(arm, clip_name)
+    out: Dict[str, Any] = {"armature": arm.name, "action": act.name, "motion_type": motion, "legs": len(st.legs), "arms": len(st.arms)}
+    if loose:
+        out["attached"] = loose
+    last: Dict[str, Any] = {}
+    f0 = int(frame_start)
+    miss = 0.0
+
+    if motion in ("walk", "run", "sneak"):
+        look = {"run": "run" if style == "normal" else style, "sneak": "sneaky"}.get(motion, style)
+        cycle = max(8, int(round(_BM_GAITS[look]["frames"] * fps / 24.0 / 4.0)) * 4)
+        shape, stride, hips_z = _bm_gait(st, look, cycle)
+        scale = arm.matrix_world.to_scale()[2]
+        if to is not None:
+            a = Vector(start) if start is not None else arm.matrix_world.translation.copy()
+            z = Vector(to)
+            way = Vector((z.x - a.x, z.y - a.y, 0.0))
+            if way.length < 1e-4:
+                return {"error": "start and to are the same place"}
+            steps = way.length / (stride * scale)
+            n = max(1, int(round(steps * cycle)))
+            if frame_end is not None and int(frame_end) > f0:  # the shot decides the time: the steps get quicker or slower
+                n = int(frame_end) - f0
+            fwd_w = (arm.matrix_world.to_3x3() @ body.fwd)
+            turn = math.atan2(way.y, way.x) - math.atan2(fwd_w.y, fwd_w.x)
+            arm.rotation_mode = "XYZ"
+            arm.rotation_euler.z += turn
+            par = arm.parent.matrix_world.inverted() if arm.parent else Matrix.Identity(4)
+            for f, q in ((f0, a), (f0 + n, Vector((z.x, z.y, z.z if len(to) > 2 else a.z)))):
+                arm.location = par @ q
+                arm.keyframe_insert("location", frame=f, group="Travel")
+            for f in range(n + 1):
+                miss = max(miss, st.pose(*shape(steps * f / n)))
+                body.key(f0 + f, last)
+            _bm_smooth_curves(act, linear=("location",))
+            speed = way.length / (n / fps)
+            natural = stride * scale / (cycle / fps)
+            out.update({"frames": [f0, f0 + n], "travel_m": round(way.length, 3), "speed_m_s": round(speed, 2), "steps": round(steps * 2, 1)})
+            if not 0.7 < speed / natural < 1.4:
+                out["warning"] = f"{speed:.2f} m/s is far from this style's {natural:.2f} m/s: change the frames, the distance or the style"
+        else:
+            whole = (int(frame_end) - f0) if frame_end is not None and int(frame_end) > f0 else cycle
+            loops = max(1, int(round(whole / cycle)))
+            step = 1 if whole / loops < 20 else 2
+            marks = sorted({f for f in range(0, whole + 1, step)} | {whole})
+            for f in marks:
+                miss = max(miss, st.pose(*shape((loops * f / whole) % 1.0 if f < whole else 0.0)))
+                body.key(f0 + f, last)
+            _bm_smooth_curves(act)
+            out.update({"frames": [f0, f0 + whole], "cycles": loops, "loop_closed": True, "metres_per_cycle": round(stride * scale, 3),
+                        "speed_m_s": round(stride * scale * loops / (whole / fps), 2),
+                        "note": "walks on the spot (for games); to=[x, y, z] makes it really go there"})
+        out["style"] = look
+    elif motion == "idle":
+        whole = (int(frame_end) - f0) if frame_end is not None and int(frame_end) > f0 else int(round(4 * fps))
+        for f in sorted(set(range(0, whole + 1, 4)) | {whole}):
+            miss = max(miss, st.pose(*_bm_idle(st, (f / whole) % 1.0 if f < whole else 0.0)))
+            body.key(f0 + f, last)
+        _bm_smooth_curves(act)
+        out.update({"frames": [f0, f0 + whole], "loop_closed": True})
+    else:
+        u = st.height
+        if motion == "jump":
+            k = fps / 24.0
+            h = {"tired": 0.10, "heavy": 0.10, "cartoon": 0.42}.get(style, 0.16) * u
+            air = 2 * math.sqrt(2 * h / 9.81) * fps if u < 5 else 14 * k
+            a, b = 12 * k, 12 * k + 6 * k
+            poses = [{"frame": 0}, {"frame": a, "hips": [0, -0.03 * u, -0.17 * u], "lean": 32, "head": [0, -8, 0], "hand_L": {"swing": -48, "elbow": 12}, "hand_R": {"swing": -48, "elbow": 12}},
+                     {"frame": b, "hips": [0, 0.02 * u, 0.055 * u], "lean": 4, "hand_L": {"swing": 100, "out": 14, "elbow": 18}, "hand_R": {"swing": 100, "out": 14, "elbow": 18}, "foot_L": [0, 0, 0, -48], "foot_R": [0, 0, 0, -48]},
+                     {"frame": b + air / 2, "hips": [0, 0.02 * u, h + 0.02 * u], "lean": 10, "hand_L": {"swing": 150, "out": 24, "elbow": 14}, "hand_R": {"swing": 150, "out": 24, "elbow": 14},
+                      "foot_L": [0, 0, h + 0.05 * u, -20], "foot_R": [0, 0, h + 0.05 * u, -20], "ease": "out"},
+                     {"frame": b + air, "hips": [0, 0, 0.0], "lean": 8, "foot_L": [0, 0, 0, -12], "foot_R": [0, 0, 0, -12], "hand_L": {"swing": 40, "out": 28, "elbow": 35}, "hand_R": {"swing": 40, "out": 28, "elbow": 35}, "ease": "in"},
+                     {"frame": b + air + 5 * k, "hips": [0, -0.02 * u, -0.15 * u], "lean": 28, "foot_L": [0, 0, 0, 0], "foot_R": [0, 0, 0, 0], "ease": "out"},
+                     {"frame": b + air + 18 * k, "hips": [0, 0, 0], "lean": 0, "head": [0, 0, 0], "hand_L": "hang", "hand_R": "hang"}]
+            poses = [{**p, "frame": f0 + int(round(p["frame"]))} for p in poses]
+        elif motion == "sit":
+            k = fps / 24.0
+            poses = [{"frame": 0}, {"frame": 9 * k, "lean": 26, "hips": [0, -0.05 * u, -0.05 * u], "head": [0, 8, 0]},
+                     {"frame": 26 * k, "sit": True, "lean": 24, "hand_L": [0, 0, 0], "hand_R": [0, 0, 0]}, {"frame": 36 * k, "sit": True, "lean": -4, "head": [0, 0, 0]}]
+            thigh = body.head[st.legs[0]["lower"]] - body.head[st.legs[0]["upper"]]
+            for p in poses:  # hands rest on the thighs
+                for s in "LR":
+                    if "hand_" + s in p and s in st.arms:
+                        o = st.arms[s]["out"]
+                        w = body.head[st.pelvis] - body.fwd * thigh.length * 0.92 + body.fwd * thigh.length * 0.72 + o * 0.075 * u
+                        w.z = st.ground + 0.26 * u + 0.10 * u
+                        p["hand_" + s] = list(arm.matrix_world @ w)
+                p["frame"] = f0 + int(round(p["frame"]))
+        elif motion == "wave":
+            n = (int(frame_end) - f0) if frame_end is not None and int(frame_end) > f0 else int(2.6 * fps)
+            poses = [{"frame": f0}, {"frame": f0 + int(0.55 * fps), "hand_R": "wave", "tilt": 3, "head": [0, -4, 4]},
+                     {"frame": f0 + n - int(0.6 * fps), "hand_R": "wave"}, {"frame": f0 + n, "hand_R": "hang", "tilt": 0, "head": [0, 0, 0]}]
+        if not poses:
+            bpy.data.actions.remove(act)
+            return {"error": "motion_type 'poses' needs poses=[{'frame': 1, ...}, {'frame': 24, 'hand_R': 'SM_Cup', 'look_at': 'SM_Cup', 'lean': 15}]",
+                    "words": sorted(_BM_POSE_KEYS), "hands": list(_BM_HANDS)}
+        rows, prev = [], {}
+        try:
+            for k in poses:
+                prev = _bm_spec(st, k, prev)
+                rows.append((int(k.get("frame", rows[-1][0] + 12 if rows else f0)), int(k.get("hold", 0)), str(k.get("ease", "smooth")), dict(prev)))
+                _bm_numbers(st, prev, 0, fps)
+                for s in "LR":
+                    if k.get("take_" + s) and (k["take_" + s] not in bpy.data.objects or s not in st.arms):
+                        raise KeyError(k["take_" + s])
+        except KeyError as exc:
+            bpy.data.actions.remove(act)
+            return {"error": f"object {exc} not found: a hand or the eyes should go there"}
+        except (ValueError, TypeError) as exc:
+            bpy.data.actions.remove(act)
+            return {"error": str(exc)}
+        rows.sort(key=lambda r: r[0])
+        a, z = rows[0][0], rows[-1][0] + rows[-1][1]
+        stands, now = [], 0.0  # where the feet point in every pose: they stay planted for a small turn and step round for a big one
+        for r in rows:
+            v = r[3].get("turn")
+            v = float((v[0] if isinstance(v, (list, tuple)) else v) or 0.0)
+            now = v if abs(v - now) > 32.0 else now
+            stands.append(now)
+        far: Dict[str, float] = {}
+        for f in sorted(set(range(a, z + 1, 1 if z - a <= 150 else 2)) | {z} | {r[0] for r in rows} | {r[0] + r[1] for r in rows}):
+            i = max(j for j, r in enumerate(rows) if r[0] <= f)
+            f1, hold, _e, s1 = rows[i]
+            if i + 1 < len(rows) and f > f1 + hold:
+                f2, _h, ease, s2 = rows[i + 1]
+                t = (f - f1 - hold) / max(1e-6, f2 - f1 - hold)
+                t = {"in": t * t, "out": 1 - (1 - t) ** 2, "linear": t}.get(ease, _bm_smooth(t))
+                p1, p2 = _bm_numbers(st, s1, f, fps), _bm_numbers(st, s2, f, fps)
+            else:
+                t, p1 = 0.0, _bm_numbers(st, s1, f, fps)
+                p2 = p1
+            legs_ok = [_bm_blend(x, y, t) for x, y in zip(p1[:4], p2[:4])]
+            feet = {n: _bm_blend(p1[4][n], p2[4][n], t) for n in p1[4]}
+            round_ = _bm_step_round(st, stands[i], stands[min(i + 1, len(rows) - 1)] if t > 0 else stands[i], t)
+            feet = {n: tuple(x + y for x, y in zip(feet[n], round_[n])) for n in feet}
+            arms: Dict[str, Any] = {}
+            for s in st.arms:
+                x, y = p1[5][s], p2[5][s]
+                if t <= 1e-6 or t >= 1 - 1e-6 or (x[0] == "swing" and y[0] == "swing"):
+                    arms[s] = _bm_blend(x, y, t)
+                    continue
+                ends = []
+                for how in (x, y):  # hanging hands are places too
+                    if how[0] == "reach":
+                        ends.append(Vector(how[1]))
+                        continue
+                    st.pose(legs_ok[0], legs_ok[1], legs_ok[2], legs_ok[3], feet, {s: how})
+                    ends.append(body.at(st.arms[s]["hand"]))
+                st.pose(legs_ok[0], legs_ok[1], legs_ok[2], legs_ok[3], feet, {})
+                arms[s] = ("reach", tuple(_bm_arc(body, st.arms[s], body.at(st.arms[s]["upper"]), ends[0], ends[1], t)))
+            gap = st.pose(legs_ok[0], legs_ok[1], legs_ok[2], legs_ok[3], feet, arms)
+            if any(r[0] <= f <= r[0] + r[1] for r in rows):
+                far[str(f)] = max(far.get(str(f), 0.0), gap)
+            body.key(f, last)
+        _bm_smooth_curves(act)
+        worst = {k: round(v, 3) for k, v in far.items() if v > 0.02 * u}
+        out.update({"frames": [a, z], "poses": len(rows)})
+        held = _bm_hold(arm, st, poses, a)
+        if held:
+            out["holds"] = held
+        told = []
+        if worst:
+            told.append(f"out of reach by this many metres at frames {worst}: move the figure closer, lean more or move the hips")
+        for f, _h, _e, s in rows:
+            if s.get("look_at") is not None and st.head:
+                n = [float(x) for x in ([s["hips"]] if isinstance(s.get("hips"), (int, float)) else list(s.get("hips") or []))] + [0.0] * 3
+                now = float((s.get("turn") if not isinstance(s.get("turn"), (list, tuple)) else s["turn"][0]) or 0.0)
+                side, _nod = _bm_gaze(st, s, n[:3], 0.0, now)
+                if abs(side) > 95.0:
+                    told.append(f"frame {f}: look_at is {abs(side):.0f} degrees away from where the body faces, no neck turns that far: "
+                                f"add \"turn\": {now + side:.0f} to this pose (the feet step round by themselves) or put the thing in front")
+        if told:
+            out["warning"] = "; ".join(dict.fromkeys(told))
+    out["fcurves"] = len(list(_iter_action_fcurves(act)))
+    out["bones_keyed"] = len([k for k in last if k != "_moved"])
+    return out
+
+
+# ------------------------------------------------------------------------------------ a skeleton that fits the figure
+def _bm_points(meshes, n: int = 40000):
+    """Evenly spread points on the surface: works the same for 200 or 200 000 faces."""
+    import numpy as np
+    dg = bpy.context.evaluated_depsgraph_get()
+    tri = []
+    for ob in meshes:
+        ev = ob.evaluated_get(dg)
+        me = ev.to_mesh()
+        me.calc_loop_triangles()
+        co = np.empty(len(me.vertices) * 3, dtype=np.float64)
+        me.vertices.foreach_get("co", co)
+        mw = np.array(ob.matrix_world)
+        co = co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
+        ix = np.empty(len(me.loop_triangles) * 3, dtype=np.int64)
+        me.loop_triangles.foreach_get("vertices", ix)
+        tri.append(co[ix.reshape(-1, 3)])
+        ev.to_mesh_clear()
+    t = np.concatenate(tri)
+    area = np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
+    rng = np.random.default_rng(3)
+    pick = rng.choice(len(t), size=n, p=area / area.sum())
+    r1, r2 = np.sqrt(rng.random(n)), rng.random(n)
+    a, b, c = t[pick, 0], t[pick, 1], t[pick, 2]
+    return a * (1 - r1)[:, None] + b * (r1 * (1 - r2))[:, None] + c * (r1 * r2)[:, None]
+
+
+def _bm_groups(v, gap: float):
+    """Split sorted numbers where they leave a gap: [(low, high, count)]."""
+    import numpy as np
+    v = np.sort(v)
+    if not len(v):
+        return []
+    cut = np.where(np.diff(v) > gap)[0]
+    edges = [0, *(cut + 1), len(v)]
+    return [(float(v[a]), float(v[b - 1]), int(b - a)) for a, b in zip(edges[:-1], edges[1:])]
+
+
+def _bm_fit_humanoid(meshes) -> Dict[str, Any]:
+    import numpy as np
+    P = _bm_points(meshes)
+    lo, hi = P.min(0), P.max(0)
+    H = float(hi[2] - lo[2])
+    cx = float((lo[0] + hi[0]) / 2)
+    x, y, z = np.abs(P[:, 0] - cx), P[:, 1], (P[:, 2] - lo[2]) / H
+    assumed = []
+
+    def band(a, b, far=None):
+        m = (z >= a) & (z < b)
+        return m if far is None else m & (x < far)
+    # crotch: the highest place where nothing is in the middle between two legs
+    crotch = None
+    for k in np.arange(0.62, 0.12, -0.01):
+        m = band(k - 0.012, k + 0.012)
+        if m.sum() > 20 and x[m].min() > 0.010 * H:
+            g = _bm_groups(x[m], 0.03 * H)
+            if g and g[0][0] < 0.12 * H:
+                crotch = float(k)
+                break
+    if crotch is None:
+        crotch = 0.47
+        assumed.append("crotch height (the legs are not apart, a skirt or robe?)")
+    leg_h = crotch
+
+    def leg_at(k, w=0.02):
+        m = band(k - w, k + w)
+        g = _bm_groups(x[m], 0.03 * H)
+        if not g:
+            return 0.06 * H, 0.0, 0.05 * H
+        a, b, _ = next((q for q in g if q[2] > 8), g[0])
+        b = min(b, a + 0.24 * H)
+        q = m & (x >= a) & (x <= b)
+        return (a + b) / 2, float(np.median(y[q])), (b - a) / 2
+    ank_z = min(0.16, max(0.03, leg_h * 0.10))
+    ax, ay, _ = leg_at(ank_z + 0.02)
+    foot = band(0.0, max(0.03, ank_z * 0.8)) & (x < ax + 0.16 * H)
+    toe_y, heel_y = (float(np.quantile(y[foot], 0.004)), float(np.quantile(y[foot], 0.996))) if foot.sum() > 10 else (ay - 0.1 * H, ay + 0.04 * H)
+    if ay - toe_y < 0.03 * H:
+        toe_y = ay - 0.08 * H
+    tx, _, _ = leg_at(max(0.04, crotch - 0.07))
+    hip_z = crotch + 0.035
+    knee_z = ank_z + 0.5 * (hip_z - ank_z)
+    kx, ky, _ = leg_at(knee_z)
+    # trunk: the group in the middle, slice by slice
+    head_top = float(np.quantile(z[x < 0.12 * H], 0.9995))
+    rows = []
+    for k in np.arange(crotch + 0.05, head_top - 0.01, 0.0075):
+        m = band(k - 0.0075, k + 0.0075)
+        g = _bm_groups(x[m], 0.018 * H)
+        if g:
+            rows.append((float(k), g[0][1], len(g) > 1))
+    # neck: the narrowest place that has something wider above it (the head) and below it (the shoulders)
+    neck_z = neck_w = None
+    for i, (k, w, _a) in enumerate(rows):
+        above, below = [q[1] for q in rows[i + 1:]], [q[1] for q in rows[:i]]
+        if above and below and max(above) > 1.12 * w and max(below) > 1.25 * w and k > crotch + 0.12 and (neck_w is None or w < neck_w):
+            neck_z, neck_w = k, w
+    apart = [w for k, w, more in rows if more and w < 0.24 * H and (neck_z is None or k < neck_z)]
+    low_part = [w for k, w, more in rows if neck_z is None or k < neck_z - 0.03]
+    wt = float(np.median(apart)) if apart else float(np.quantile(low_part, 0.25)) if low_part else 0.1 * H
+    wt = min(max(wt, 0.05 * H), 0.24 * H)
+    if neck_z is None:
+        assumed.append("neck height (no narrow place found)")
+    lid = neck_z if neck_z is not None else 0.88 * head_top
+    edge = z[(x > wt * 0.8) & (x < wt * 1.05) & (z > crotch + 0.1) & (z < lid)]
+    sh_top = float(np.quantile(edge, 0.985)) if len(edge) > 10 else lid - 0.03
+    if neck_z is None:
+        neck_z = min(head_top - 0.05, sh_top + 0.03)
+    sh_top = min(sh_top, neck_z - 0.004)
+    chm = band(sh_top - 0.09, sh_top - 0.03, wt)
+    chest_y = float((np.quantile(y[chm], 0.03) + np.quantile(y[chm], 0.97)) / 2) if chm.sum() > 8 else 0.0
+    # hand: the points farthest from the middle; then the middle line of the arm, and from it the shoulder
+    below = z < neck_z
+    far = below & (x > np.quantile(x[below], 0.9985))
+    tip = np.array([x[far].mean(), y[far].mean(), z[far].mean() * H])
+    S = np.array([wt * 0.95, chest_y, (sh_top - 0.03) * H])
+    has_arms = tip[0] > wt * 1.25 and tip[2] > 0.15 * H and np.linalg.norm(tip - S) > 0.12 * H
+    if has_arms:
+        X = np.stack([x, y, z * H], 1)
+        radius = 0.03 * H
+        for _ in range(3):
+            L = float(np.linalg.norm(tip - S))
+            d = (tip - S) / L
+            Q = X - S
+            along = Q @ d
+            side = np.linalg.norm(Q - along[:, None] * d, axis=1)
+
+            def centre(t, wide=0.035):  # middle of the arm at this share of its length
+                m = (np.abs(along - t * L) < wide * L) & (side < max(0.10 * L, 2.2 * radius)) & (x > wt * 0.95) & below
+                return (Q[m].min(0) + Q[m].max(0)) / 2 + S if m.sum() > 12 else None
+            mids = [c for c in (centre(t) for t in (0.3, 0.38, 0.46, 0.54, 0.62, 0.7)) if c is not None]
+            if len(mids) < 3:
+                break
+            M = np.array(mids)
+            axis = np.linalg.svd(M - M.mean(0))[2][0]
+            axis = axis if axis @ d > 0 else -axis
+            mm = (along > 0.3 * L) & (along < 0.6 * L) & (side < 0.10 * L) & below
+            radius = float(np.median(np.linalg.norm((X[mm] - M.mean(0)) - ((X[mm] - M.mean(0)) @ axis)[:, None] * axis, axis=1))) if mm.sum() > 10 else radius
+            # back along the arm until just outside the trunk, but not above the shoulder
+            t1 = (wt + 0.45 * radius - M.mean(0)[0]) / min(-1e-6, -axis[0]) * -1.0
+            new = M.mean(0) + axis * t1
+            roof = sh_top * H - 0.85 * radius
+            if new[2] > roof and axis[2] < -0.05:
+                new = M.mean(0) + axis * ((roof - M.mean(0)[2]) / axis[2])
+            new[0] = min(max(new[0], wt * 0.8), 0.24 * H)
+            if np.linalg.norm(new - S) < 0.002 * H:
+                S = new
+                break
+            S = new
+        L = float(np.linalg.norm(tip - S))
+        d = (tip - S) / L
+        Q = X - S
+        along = Q @ d
+        side = np.linalg.norm(Q - along[:, None] * d, axis=1)
+        elbow, wrist = centre(0.42), centre(0.76)
+        elbow, wrist = S + d * 0.42 * L if elbow is None else elbow, S + d * 0.76 * L if wrist is None else wrist
+    else:
+        L = 0.42 * H
+        d = np.array([math.sin(math.radians(35)), 0.0, -math.cos(math.radians(35))])
+        elbow, wrist, tip = S + d * 0.42 * L, S + d * 0.76 * L, S + d * L
+        assumed.append("arms (none stick out from the body)")
+    sh_z = float(S[2]) / H
+    head_guess = head_top
+    pel = band(hip_z - 0.02, hip_z + 0.03, wt * 1.3)
+    hip_y = float(np.median(y[pel])) if pel.sum() > 5 else ay
+
+    def mid_y(k):
+        m = band(k - 0.015, k + 0.015, wt)
+        return float((np.quantile(y[m], 0.03) + np.quantile(y[m], 0.97)) / 2) if m.sum() > 10 else hip_y
+    g0 = float(lo[2])
+    zz = lambda k: g0 + k * H
+    bones = [{"name": "root", "head": [cx, hip_y, g0], "tail": [cx, hip_y + 0.12 * H, g0], "use_deform": False},
+             {"name": "pelvis", "head": [cx, hip_y, zz(hip_z)], "tail": [cx, mid_y(hip_z + 0.05), zz(hip_z + 0.05)], "parent": "root"}]
+    a, b = hip_z + 0.05, max(hip_z + 0.12, sh_top - 0.005)
+    prev = "pelvis"
+    for i in range(3):
+        k1, k2 = a + (b - a) * i / 3, a + (b - a) * (i + 1) / 3
+        bones.append({"name": f"spine_0{i + 1}", "head": [cx, mid_y(k1), zz(k1)], "tail": [cx, mid_y(k2), zz(k2)], "parent": prev, "use_connect": True})
+        prev = f"spine_0{i + 1}"
+    base_y = mid_y(b)
+    head_y = mid_y(min(0.97, neck_z + 0.05))
+    neck_end = max(neck_z + 0.012, b + 0.02)
+    bones += [{"name": "neck", "head": [cx, base_y, zz(b)], "tail": [cx, head_y, zz(neck_end)], "parent": prev, "use_connect": True},
+              {"name": "head", "head": [cx, head_y, zz(neck_end)], "tail": [cx, head_y, zz(max(neck_end + 0.05, head_guess))], "parent": "neck", "use_connect": True}]
+    for side, s in (("L", 1.0), ("R", -1.0)):
+        w = lambda p: [cx + s * float(p[0]), float(p[1]), g0 + float(p[2])]
+        bones += [
+            {"name": f"clavicle.{side}", "head": [cx + s * 0.02 * H, base_y, zz(sh_z + 0.008)], "tail": w(S), "parent": "spine_03"},
+            {"name": f"upperarm.{side}", "head": w(S), "tail": w(elbow), "parent": f"clavicle.{side}"},
+            {"name": f"forearm.{side}", "head": w(elbow), "tail": w(wrist), "parent": f"upperarm.{side}", "use_connect": True},
+            {"name": f"hand.{side}", "head": w(wrist), "tail": w(tip), "parent": f"forearm.{side}", "use_connect": True},
+            {"name": f"thigh.{side}", "head": [cx + s * tx, hip_y, zz(hip_z)], "tail": [cx + s * kx, ky - 0.004 * H, zz(knee_z)], "parent": "pelvis"},
+            {"name": f"calf.{side}", "head": [cx + s * kx, ky - 0.004 * H, zz(knee_z)], "tail": [cx + s * ax, ay, zz(ank_z)], "parent": f"thigh.{side}", "use_connect": True},
+            {"name": f"foot.{side}", "head": [cx + s * ax, ay, zz(ank_z)], "tail": [cx + s * ax, ay + (toe_y - ay) * 0.66, g0 + 0.012 * H], "parent": f"calf.{side}", "use_connect": True},
+            {"name": f"toe.{side}", "head": [cx + s * ax, ay + (toe_y - ay) * 0.66, g0 + 0.012 * H], "tail": [cx + s * ax, toe_y, g0 + 0.012 * H], "parent": f"foot.{side}", "use_connect": True}]
+    share = lambda v: round(float(v), 3)
+    return {"bones": bones, "measured": {"height_m": round(H, 3), "crotch": share(crotch), "knee": share(knee_z), "shoulder": share(sh_z), "neck": share(neck_z),
+                                         "shoulder_width_m": round(2 * float(S[0]), 3), "arm_m": round(L, 3)}, "assumed": assumed}
+
+
+def _bm_fit_quadruped(meshes) -> Dict[str, Any]:
+    import numpy as np
+    P = _bm_points(meshes)
+    lo, hi = P.min(0), P.max(0)
+    H = float(hi[2] - lo[2])
+    cx, g0 = float((lo[0] + hi[0]) / 2), float(lo[2])
+    x, y, z = np.abs(P[:, 0] - cx), P[:, 1], P[:, 2] - g0
+    assumed = []
+    # legs: the points near the ground fall into a front and a hind group
+    leg = z < 0.22 * H
+    gy = sorted(_bm_groups(y[leg], 0.05 * float(hi[1] - lo[1])), key=lambda q: -q[2])[:2]
+    if len(gy) < 2:
+        return {"error": "no two pairs of legs found near the ground: this does not look like an animal on four legs facing -Y"}
+    front, hind = sorted(gy, key=lambda q: q[0])
+    # belly: lowest height where the middle between the legs is filled
+    between = (y > front[1]) & (y < hind[0]) & (x < 0.3 * float(x.max()))
+    belly = float(np.quantile(z[between], 0.02)) if between.sum() > 20 else 0.45 * H
+    back = float(np.quantile(z[between], 0.98)) if between.sum() > 20 else 0.75 * H
+
+    def limb(yr, k, wide):
+        m = (z > k * belly - 0.05 * belly) & (z < k * belly + 0.05 * belly) & (y > yr[0] - wide) & (y < yr[1] + wide)
+        if m.sum() < 6:
+            return None
+        return float((np.quantile(x[m], 0.05) + np.quantile(x[m], 0.95)) / 2), float((np.quantile(y[m], 0.05) + np.quantile(y[m], 0.95)) / 2)
+    bones, joints = [], {}
+    span = float(hi[1] - lo[1])
+    for tag, yr in (("hind", hind), ("front", front)):
+        low, midl, upl = limb(yr, 0.12, 0), limb(yr, 0.5, 0.06 * span), limb(yr, 0.86, 0.10 * span)
+        low = low or (0.08 * H, (yr[0] + yr[1]) / 2)
+        midl, upl = midl or low, upl or midl or low
+        joints[tag] = (low, midl, upl, float(yr[0]), float(yr[1]))
+    hip = (joints["hind"][2][1], belly + 0.5 * (back - belly))
+    sho = (joints["front"][2][1], belly + 0.45 * (back - belly))
+    # head: everything before the front legs and above the belly
+    ahead = (y < front[0] - 0.02 * span) & (z > belly * 0.9)
+    if ahead.sum() > 30:
+        nose = float(np.quantile(y[ahead], 0.01))
+        far = ahead & (y < nose + 0.45 * (front[0] - nose) + 0.02 * span)
+        hz = float((np.quantile(z[far], 0.05) + np.quantile(z[far], 0.95)) / 2)
+        hy = float(np.quantile(y[far], 0.9))
+    else:
+        nose, hy, hz = float(lo[1]), float(lo[1]) + 0.12 * span, back
+        assumed.append("head")
+    behind = (y > hind[1] + 0.03 * span) & (z > 0.25 * belly)
+    sy = back - 0.22 * (back - belly)
+    bones += [{"name": "root", "head": [cx, (hip[0] + sho[0]) / 2, g0], "tail": [cx, (hip[0] + sho[0]) / 2 + 0.15 * span, g0], "use_deform": False},
+              {"name": "pelvis", "head": [cx, hip[0] + 0.03 * span, g0 + sy], "tail": [cx, hip[0] - 0.05 * span, g0 + sy], "parent": "root"}]
+    prev, a, b = "pelvis", hip[0] - 0.05 * span, sho[0]
+    for i in range(3):
+        bones.append({"name": f"spine_0{i + 1}", "head": [cx, a + (b - a) * i / 3, g0 + sy], "tail": [cx, a + (b - a) * (i + 1) / 3, g0 + sy], "parent": prev, "use_connect": True})
+        prev = f"spine_0{i + 1}"
+    m1 = [cx, (b + hy) / 2, g0 + (sy + hz) / 2]
+    bones += [{"name": "neck_01", "head": [cx, b, g0 + sy], "tail": m1, "parent": prev, "use_connect": True},
+              {"name": "neck_02", "head": m1, "tail": [cx, hy, g0 + hz], "parent": "neck_01", "use_connect": True},
+              {"name": "head", "head": [cx, hy, g0 + hz], "tail": [cx, nose, g0 + hz], "parent": "neck_02", "use_connect": True}]
+    if behind.sum() > 30:  # tail: follow the middle of the points away from the body
+        ty = np.linspace(hip[0] + 0.03 * span, float(np.quantile(y[behind], 0.995)), 5)
+        pts = [[cx, float(ty[0]), g0 + sy]]
+        for k in range(1, 5):
+            q = behind & (np.abs(y - ty[k]) < 0.6 * (ty[1] - ty[0]))
+            pts.append([cx, float(ty[k]), g0 + (float(np.median(z[q])) if q.sum() > 4 else pts[-1][2] - g0)])
+        for k in range(4):
+            bones.append({"name": f"tail_0{k + 1}", "head": pts[k], "tail": pts[k + 1], "parent": "pelvis" if k == 0 else f"tail_0{k}", "use_connect": k > 0})
+    for side, s in (("L", 1.0), ("R", -1.0)):
+        low, midl, upl, y0, y1 = joints["hind"]
+        at = lambda px, py, pz: [cx + s * float(px), float(py), g0 + float(pz)]
+        hock = (midl[0], midl[1] + 0.25 * (y1 - midl[1]), 0.33 * belly)
+        knee = (upl[0], upl[1] - 0.02 * span, 0.68 * belly)
+        bones += [{"name": f"thigh.{side}", "head": at(upl[0], hip[0], hip[1]), "tail": at(*knee), "parent": "pelvis"},
+                  {"name": f"calf.{side}", "head": at(*knee), "tail": at(*hock), "parent": f"thigh.{side}", "use_connect": True},
+                  {"name": f"metatarsus.{side}", "head": at(*hock), "tail": at(low[0], low[1], 0.06 * belly), "parent": f"calf.{side}", "use_connect": True},
+                  {"name": f"paw.{side}", "head": at(low[0], low[1], 0.06 * belly), "tail": at(low[0], y0, 0.02 * belly), "parent": f"metatarsus.{side}", "use_connect": True}]
+        low, midl, upl, y0, y1 = joints["front"]
+        elbow = (upl[0], sho[0] + 0.02 * span, 0.86 * belly)
+        wrist = (midl[0], midl[1], 0.36 * belly)
+        bones += [{"name": f"shoulder.{side}", "head": at(upl[0] * 0.6, sho[0] + 0.01 * span, sy), "tail": at(upl[0], sho[0], sho[1]), "parent": "spine_03"},
+                  {"name": f"upperarm.{side}", "head": at(upl[0], sho[0], sho[1]), "tail": at(*elbow), "parent": f"shoulder.{side}"},
+                  {"name": f"forearm.{side}", "head": at(*elbow), "tail": at(*wrist), "parent": f"upperarm.{side}", "use_connect": True},
+                  {"name": f"frontpaw.{side}", "head": at(*wrist), "tail": at(low[0], y0, 0.02 * belly), "parent": f"forearm.{side}", "use_connect": True}]
+    return {"bones": bones, "measured": {"height_m": round(H, 3), "belly_m": round(belly, 3), "back_m": round(back, 3), "length_m": round(span, 3)}, "assumed": assumed}
+
+
+# ------------------------------------------------------------------------------------------------------------- wings
+# swing of the wing at the shoulder in degrees, pace against a bird of that size, how far the body goes up and down
+_BM_WINGS: Dict[str, Dict[str, float]] = {
+    "normal": {"swing": 32, "pace": 1.0, "bob": 0.020},
+    "fast": {"swing": 40, "pace": 1.6, "bob": 0.012},
+    "slow": {"swing": 26, "pace": 0.6, "bob": 0.028},
+    "hover": {"swing": 12, "pace": 0.4, "bob": 0.015},
+    "glide": {"swing": 3, "pace": 0.25, "bob": 0.006},
+}
+_BM_LOOSE = ("tail", "cape", "cloak", "cloth", "skirt", "tabard", "scarf", "ribbon", "banner")
+
+
+def _bm_wings(arm) -> Dict[str, List[List[str]]]:
+    """Wing bones per side, from the shoulder outwards; bones at the same step (the fingers of a bat) go together."""
+    out: Dict[str, List[List[str]]] = {}
+    for b in arm.data.bones:
+        low = b.name.lower()
+        if "wing" not in low or re.search(r"(^|[._\- ])(ik|ctrl|control|pole|target|end)($|[._\- ])", low):
+            continue
+        step, p = 0, b.parent
+        while p is not None:
+            step += "wing" in p.name.lower()
+            p = p.parent
+        tip = b.tail_local.x if abs(b.tail_local.x) > 1e-6 else b.head_local.x
+        rows = out.setdefault("L" if tip > 0 else "R", [])
+        while len(rows) <= step:
+            rows.append([])
+        rows[step].append(b.name)
+    return out
+
+
+def _bm_fly(arm, clip_name: str, f0: int, frame_end: Optional[int], style: str) -> Dict[str, Any]:
+    """Wing beats for anything with wing bones: down quicker than up, the outer wing trails behind, the body answers."""
+    wings = _bm_wings(arm)
+    if not wings:
+        return {"error": "this skeleton has no wing bones", "next": "add them from the shoulder blade outwards, e.g. rig_build_armature(bones=[{\"name\": \"wing_01.L\", "
+                "\"head\": [...], \"tail\": [...], \"parent\": \"spine_03\"}, {\"name\": \"wing_02.L\", ..., \"parent\": \"wing_01.L\"}, the same with .R])"}
+    if style not in _BM_WINGS:
+        return {"error": f"unknown style '{style}'", "styles": list(_BM_WINGS)}
+    g = _BM_WINGS[style]
+    scene = bpy.context.scene
+    fps = scene.render.fps / scene.render.fps_base
+    rest = {b.name: b.matrix_local.to_quaternion() for b in arm.data.bones}
+    names = [n for rows in wings.values() for r in rows for n in r]
+    span = 2 * max(abs(arm.data.bones[n].tail_local.x) for n in names) or 1.0
+    size = arm.matrix_world.to_scale()[0] * span
+    beat = min(fps / 6.0, 3.0 * max(size, 1e-3) ** -0.6 * g["pace"])  # small wings beat quicker; six pictures a beat at least
+    n = int(frame_end) - f0 if frame_end is not None and int(frame_end) > f0 else max(6, int(round(fps / beat)))
+    beats = max(1, int(round(n / fps * beat)))
+    act = _bm_apply(arm, clip_name)
+    for pb in arm.pose.bones:
+        pb.matrix_basis = Matrix.Identity(4)
+    body = _Body(arm)
+    lift = next((r for r in ("pelvis", "root") if body.roles.get(r)), None)
+    lift = body.roles[lift][0] if lift else next(b.name for b in arm.data.bones if b.parent is None)
+    legs = [(nm, k, s) for k, r in enumerate(("thigh", "calf")) for s, side in enumerate(("L", "R")) for nm in body.roles.get(f"{r}.{side}", [])]
+    arms = [(nm, side) for side in ("L", "R") for nm in body.roles.get(f"upperarm.{side}", [])]
+    loose = []
+    for b in arm.data.bones:
+        if any(w in b.name.lower() for w in _BM_LOOSE):
+            step, p = 0, b.parent
+            while p is not None and any(w in p.name.lower() for w in _BM_LOOSE):
+                step, p = step + 1, p.parent
+            loose.append((b.name, step))
+    fwd, across, up = Vector((0, -1, 0)), Vector((1, 0, 0)), Vector((0, 0, 1))
+    down = 0.42  # share of a beat that goes down
+
+    def wave(t):
+        """1 = wing up, -1 = wing down."""
+        t %= 1.0
+        return math.cos(math.pi * t / down) if t < down else -math.cos(math.pi * (t - down) / (1 - down))
+
+    last: Dict[str, Any] = {}
+
+    def turn(name, axis, deg, frame, more=None):
+        q = Quaternion(axis, math.radians(deg))
+        if more is not None:
+            q = q @ Quaternion(more[0], math.radians(more[1]))
+        q = rest[name].inverted() @ q @ rest[name]
+        if name in last and last[name].dot(q) < 0:
+            q.negate()
+        last[name] = q.copy()
+        pb = arm.pose.bones[name]
+        pb.rotation_mode = "QUATERNION"
+        pb.rotation_quaternion = q
+        pb.keyframe_insert("rotation_quaternion", frame=frame, group=name)
+
+    marks = 12 * beats
+    frames = sorted({int(round(f0 + n * k / marks)) for k in range(marks + 1)})
+    high = 0.0
+    for f in frames:
+        t = (f - f0) / n * beats
+        for side, rows in wings.items():
+            s = 1.0 if side == "L" else -1.0
+            for k, row in enumerate(rows):
+                ang = g["swing"] * (wave(t) if k == 0 else 0.55 * wave(t - 0.13 * k))
+                push = -(wave(t - 0.13 * k + 0.02) - wave(t - 0.13 * k - 0.02)) / 0.04 / 7.5  # over 0 on the way down: front edge low
+                for i, nm in enumerate(row):
+                    turn(nm, fwd, s * ang * (1.0 - 0.06 * i), f, (across, 0.22 * g["swing"] * push))
+        bob = -math.cos(2 * math.pi * (t - 0.08))
+        z = g["bob"] * span * bob
+        high = max(high, abs(z))
+        pb = arm.pose.bones[lift]
+        pb.location = rest[lift].inverted() @ (up * z)
+        pb.keyframe_insert("location", frame=f, group=lift)
+        soft = min(1.0, 0.35 + g["swing"] / 40)
+        for nm, k, s in legs:
+            turn(nm, across, soft * (4.0 + 2.5 * k) * math.sin(2 * math.pi * (t - 0.22 - 0.10 * k - 0.05 * s)), f)
+        for nm, side in arms:
+            turn(nm, fwd, (1 if side == "L" else -1) * soft * 2.5 * math.sin(2 * math.pi * (t - 0.30)), f)
+        for nm, k in loose:
+            turn(nm, across, soft * (4.0 + 2.0 * k) * math.sin(2 * math.pi * (t - 0.30 - 0.12 * k)), f)
+    _bm_smooth_curves(act)
+    curves = list(_iter_action_fcurves(act))
+    out = {"armature": arm.name, "action": act.name, "motion_type": "fly", "style": style, "frames": [f0, f0 + n], "beats": beats,
+           "beats_per_second": round(beats * fps / n, 2), "wings": {k: sum(v, []) for k, v in wings.items()}, "up_and_down_m": round(high * size / span, 3),
+           "loop_closed": all(abs(c.evaluate(f0) - c.evaluate(f0 + n)) <= 1e-3 for c in curves),
+           "next": "to travel, afterwards: anim_object_motion(obj_name=<this skeleton>, motion=\"path\", points=[...])"}
+    if len(wings) < 2:
+        out["warning"] = f"wing bones only on side {list(wings)[0]}"
+    return out
+
+
+_BODY_TOOLS.update({"motion": _bm_body_motion, "fly": _bm_fly, "fit_humanoid": _bm_fit_humanoid, "fit_quadruped": _bm_fit_quadruped})
 
 NATIVE_HANDLER_MAP = {
     "kit_session_manage": kit_session_manage,
@@ -6724,9 +20547,25 @@ NATIVE_HANDLER_MAP = {
     "kit_ref_measure": kit_ref_measure,
     "kit_ref_setup": kit_ref_setup,
     "kit_mesh_from_silhouettes": kit_mesh_from_silhouettes,
+    "kit_mesh_from_outline": kit_mesh_from_outline,
+    "kit_fx_drawn": kit_fx_drawn,
+    "kit_ref_trace": kit_ref_trace,
+    "kit_ref_compare_look": kit_ref_compare_look,
+    "kit_material_from_ref": kit_material_from_ref,
+    "kit_mesh_optimize": kit_mesh_optimize,
     "kit_loft_sections": kit_loft_sections,
     "kit_render_mask_compare": kit_render_mask_compare,
     "kit_reduce_to_budget": kit_reduce_to_budget,
     "kit_material_recolor": kit_material_recolor,
+    "kit_sculpt": kit_sculpt,
+    "kit_theme_look": kit_theme_look,
+    "kit_object_motion": kit_object_motion,
+    "kit_scene_scatter": kit_scene_scatter,
+    "kit_light_rig": kit_light_rig,
+    "kit_camera_shot": kit_camera_shot,
+    "kit_sim": kit_sim,
+    "kit_hair": kit_hair,
+    "kit_face": kit_face,
+    "kit_render_output": kit_render_output,
 }
 

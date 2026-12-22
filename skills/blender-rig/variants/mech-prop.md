@@ -7,4 +7,4 @@
 | Hierarchy | root -> body -> moving parts; follow the mechanical chain |
 | Limits | note rotation limits in state.md Decisions for animate |
 | Soft parts (cables, cloth) | separate chain with soft weights, or vertex animation is NOT assumed (engine.md VFX/Rig rows) |
-| Tris | no joint loops needed; parts overlap with small gaps allowed |
+| Tris | no joint loops needed; parts overlap with small gaps allowed; the topology audit skips points whose whole surroundings hang on one bone |

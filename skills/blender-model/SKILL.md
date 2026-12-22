@@ -1,67 +1,90 @@
 ---
 name: blender-model
-description: Use when building or editing ANY 3D object in any theme (game_realtime or film_cinematic SubD) from a brief, prompt or reference image - props, items, weapons, armor, vehicles, buildings, nature, crystals, modular kits, characters, creatures. Blocks out first, then shapes with BMesh, SubD loops, modifier recipes and curves (organic forms go on to blender-sculpt), and verifies visually with look.
+description: "Use when building or changing ANY 3D object in Blender, in any theme, from words or a picture - furniture, tools, food, toys, machines, gadgets, weapons, vehicles, buildings, rooms, plants, rocks, people, animals, monsters, signs - for a picture, a film, a game, an app or 3D printing. Triggers: model, make, build, create, buat, bikin."
 ---
-# Model (universal native BMesh, SubD control cage & image-to-3D -> verified base mesh)
+# Model (any object)
 
 ## Requires
-`brief.md` (budget, theme, `target_mode`, engine). `docs/blender/theme.md` rows Shapes and Topology and budgets. `ref-analysis.md` when a reference exists. `state.md`.
+`brief.md` (what it is, what for, theme). `docs/blender/theme.md` rows Shapes and Topology and budgets. `ref-analysis.md` when a picture exists. `state.md`.
 
 ## Inputs
-Universal asset archetype -> read ONE file from `variants/`:
-- `variants/prop.md` (crates, furniture, tools, food, loot, everyday objects)
-- `variants/hard-surface.md` (machines, robots, electronics, sci-fi panels, turrets)
+Kind of object -> read ONE file from `variants/` (the nearest one when none fits exactly):
+- `variants/prop.md` (everyday things, furniture, tools, food, loot, toys, signs)
+- `variants/hard-surface.md` (machines, robots, electronics, gadgets, sci-fi panels, appliances)
 - `variants/weapons-armor.md` (swords, axes, bows, firearms, shields, helmets, armor)
-- `variants/vehicles.md` (cars, bikes, spaceships, boats, aircraft, tanks, mechs)
-- `variants/architecture-interior.md` (buildings, rooms, arches, stairs, roofs, furniture)
-- `variants/env-kit.md` (snap-to-grid modular walls, floors, trims, dungeons)
-- `variants/nature-foliage.md` (trees, bushes, rocks, cliffs, crystals, terrain)
-- `variants/character.md` (humanoids, stylized/bloxy avatars, NPCs)
-- `variants/creature.md` (animals, monsters, birds, fish, serpents, bosses, pets)
+- `variants/vehicles.md` (cars, bikes, boats, aircraft, spaceships, trains, tanks, mechs)
+- `variants/architecture-interior.md` (buildings, rooms, arches, stairs, roofs, built-in furniture)
+- `variants/env-kit.md` (walls, floors and trims that snap together)
+- `variants/nature-foliage.md` (trees, plants, rocks, cliffs, terrain, crystals)
+- `variants/character.md` (people, avatars)
+- `variants/creature.md` (animals, monsters, birds, fish, serpents, pets)
+
+## Small changes to something that exists
+Do these directly, then one `look`; no plan, no steps below. "It" = the object of the last answers.
+| Asked for | Call |
+|---|---|
+| bigger, smaller, an exact size | `mesh_transform_and_assemble(obj_name="SM_Mug", scale=1.2)` or `size=[null, null, 0.12]` (metres, null keeps the proportions) |
+| move, turn, put it on the table | the same tool: `move=[0.1, 0, 0]`, `rotation_deg=[0, 0, 30]`, `stand_on="SM_Table"` |
+| one more, a row, a ring | `copy_as="SM_Mug02"` with a new place; many: `mesh_modifier(recipe="array_line", count=6)`, `recipe="array_ring"`; all over a surface: blender-scene |
+| a hole, a slot, a window | a closed shape `CUT_Hole` through the wall, then `mesh_modifier(obj_name="SM_Wall", mod_type="BOOLEAN", settings={"object": "CUT_Hole", "operation": "DIFFERENCE"})` |
+| rounder or sharper edges | `mesh_modifier(recipe="hard_surface")`, or `mesh_bmesh_edit(operation="bevel")` on a selector |
+| delete it | `delete=true`, with its parts `delete="with_children"`; `workflow_checkpoint` first |
+| another colour or surface | blender-material |
 
 ## Steps
-1. DECISIONS (`ask_mode` in config.md, default `when_needed`): `Q1: Creation method — (Recommended) native: silhouette blockout via blender-ref when a reference exists, else primitives + BMesh + modifier recipes; sculpt (blender-sculpt) for organic or detailed forms; AI Image-to-3D only when the user asked for Tripo or Meshy`, `Q2: Target mode (game_realtime vs film_cinematic SubD) & dimensions`, `Q3: Sub-part PartSpec split`. Take the answers the brief and gateway constraints already give; use `(Recommended)` for the rest, labeled [ASSUMED] in `state.md`. Ask at most one question, after the first blockout screenshots (step 5).
-2. SCENE & CHECKPOINT: verify metric units (`unit_scale 1.0`) via `docs/blender/scripts/scene_info.py`. Call `workflow_checkpoint` (`ensure_checkpoint` in `docs/blender/scripts/blender_kit_ops.py`). Create collection `COL_<Asset>`.
-3. REFERENCE: if a reference exists and blender-ref has not run, run it first (measure, silhouette blockout, IoU gates); its blockout is this stage's starting mesh. Script Mode details: `references/reference-setup.md`.
-4. NATIVE CONTEXT-FREE CREATION & SUBD AUTHORING (`blender-kit-mcp` / `docs/blender/scripts/blender_kit_ops.py`):
-   - **Parametric Parts (`mesh_create_primitive` / `mesh_create_part`):** create `box`, `cylinder`, `cone`, `pyramid`, `sphere`, `icosphere`, `capsule`, `torus`, `blade_foil`, `arch`, `crystal_shard`, `starburst_glint`, `fang`, `spike` linked explicitly to `COL_<Asset>` with `target_mode`.
-   - **Pro BMesh Operations (`mesh_bmesh_edit` / `kit_bmesh_edit`):** shape parts natively with `bevel`, `extrude`, `inset`, `subdivide_edges`, `bisect`, `taper_twist`, `spin_lathe`, and `symmetrize`.
-   - **SubD Holding Loops & Creases (`mesh_subd_and_loops` / `kit_subd_and_loops`):** for `film_cinematic` or `dual_cage` assets, add 2-segment profile-1.0 quad holding loops (`action="add_holding_loops"`; default `offset_percent=8` of the adjacent edge, so a bolt and a car body get the same edge sharpness; pass `offset` only for an exact width in metres), set edge creases (`action="set_crease"`), set bevel weights (`action="set_bevel_weight"`), bridge/grid-fill loops, and attach Catmull-Clark `SUBSURF` (`action="setup_subsurf"`).
-   - **3D Curves (`curve_create_tube`):** tapered tubes, cables, branches, handles.
-   - **Modifier modeling (`mesh_modifier`):** non-destructive stacks. Recipes size themselves to the object: `mirror_x` (model half), `smooth` (SubD), `hard_surface` (angle bevel + weighted normals), `shell` (thickness), `array_line`, `array_ring` (fins, spokes, petals: `count`, `center`, `axis`), `lathe` (bottles, vases from a profile), `bend` / `twist` / `taper`, `rock`, `wireframe`. Any modifier by type with `action="add"` or several with `action="stack"`; `list`, `move`, `apply`, `apply_all`. Angles in degrees with a `_deg` suffix.
-   - **Theme shapes:** lowpoly -> `recipe="lowpoly_facets"` (`count` = faces to keep); voxel -> `recipe="voxelize"` (`count` = blocks across); pixel -> lowpoly shapes, the look comes from blender-material; cartoon and anime -> `smooth` and rounded, exaggerated forms (theme Shapes row).
-   - **Organic forms:** creatures, faces, rocks, bark, food, cloth: block out here, then blender-sculpt (`mesh_sculpt`).
-   - **Transforms & Assembly (`mesh_transform_and_assemble`):** apply scale/rotation in pure BMesh (`apply_scale=True, apply_rotation=True, set_origin="BOTTOM_CENTER"`), join or organize parts, and bind materials.
-   - **AI path (only when the user asked for Tripo or Meshy):** `generate_3d_start` (multi-view `image_paths` when there are several pictures) → `generate_3d_import` (cleans shells) → `mesh_reduce_to_budget(target_tris=<budget>)` (keeps a hidden `<name>_AIsrc` copy; outline IoU vs the original must stay >= 0.97) → `uv_unwrap_and_pack` → texture: `bake_maps(lp_obj_name=<mesh>, hp_obj_name=<name>_AIsrc, maps=['DIFFUSE','NORMAL'])` to keep the AI texture, or `material_recolor` to recolor (`hsv`, `tint`, `replace`) or split it into paintable parts (`split_by_color`). With a reference, it must also pass the blender-ref gates.
-5. AI VISION COMPARE LOOP (`look` + `audit_run_isolated`):
-   - Capture `look(mode="angles", views=["front", "right", "back", "three_quarter"], shading="material")` and `shading="wireframe"`.
-   - Run `audit_run_isolated(audit_type="visual_match")` (`docs/blender/scripts/audit_visual_match.py`). Fix any silhouette or appendage mismatch before continuing.
-   - With an orthographic reference, also run the silhouette check (`references/reference-setup.md` section 3). visual_match compares proportions only and passes a plain box of the right size; the IoU gate does not. Below the gate, fix the blockout before adding detail.
-6. CLEAN & AUDIT: delete hidden interior faces; run `audit_run_isolated(audit_type="mesh")` (`docs/blender/scripts/audit_mesh.py` with `BUDGET = 1.5 * budget`).
-7. SCREENS: save front, side, 3/4 shaded and wireframe views in `<session_dir>/assets/<asset>/screens/`.
+1. WHAT MAKES IT THIS THING? Write four lines before the first shape: the outline in one sentence, the 3-5 parts in order of size, the detail that everybody would miss if it were gone, and for a real-time file the triangle number (role row in config.md, lower half). Real size in metres.
+2. DECIDE the way (say it in one line, [ASSUMED] when nobody said it; ask at most one question, after step 6):
+   | Case | Way |
+   |---|---|
+   | a picture or a named real thing | blender-ref first: its blockout is the start |
+   | hard, clear shapes | primitives + `mesh_bmesh_edit` + `mesh_modifier` recipes |
+   | round around an axis | `mesh_modifier(recipe="lathe")` |
+   | organic: body, face, food, rock, folds | rough shape here, then blender-sculpt |
+   | tubes, cables, branches, handles | `curve_create_tube(smooth=true)` through 4-8 points |
+   | limbs, torso, helmet, boots, horns, tails, trunks | `curve_create_tube(points=[...], sizes=[[width, depth], ...], sides=8)`: rings, one at every joint |
+   | plates with an outline: armour, wings, feathers, blades, emblems, stars, signs, letters, frames | `mesh_from_outline(points=[[x, z], ...], profile="gem")`: raised middle, twin on the other side; `rim=` makes a real frame (only where the relief is seen: it costs 6-10 times a flat plate, `bevel=0` is the lightest) |
+   | the user names Tripo or Meshy | step 7 |
+3. PREPARE: metric units (`docs/blender/scripts/scene_info.py`), `workflow_checkpoint` (script mode: `ensure_checkpoint` in `docs/blender/scripts/blender_kit_ops.py`), collection `COL_<Asset>`. Script mode with a picture: `references/reference-setup.md`.
+4. BIG SHAPES FIRST: one part = one object `SM_<Asset>_<Part>`, real size, right place. `mesh_create_primitive` shapes: box, cylinder, cone, pyramid, sphere, icosphere, capsule, torus, blade_foil, arch, crystal_shard, starburst_glint, fang, spike, figure (a standing person as stand-in). `location` is the point the shape STANDS on, `size` its width, depth, height; read `bounds_m` in the answer: does it touch its neighbours? Then `look` from three sides: is the outline right? Only then go on.
+5. SHAPE THE PARTS:
+   - `mesh_bmesh_edit`: bevel, extrude, inset, subdivide_edges, bisect, taper_twist, spin_lathe, symmetrize.
+   - `mesh_modifier` recipes (sizes fit the object): mirror_x (model half), smooth (SubD), hard_surface (bevel + clean shading), shell (thickness), array_line, array_ring (fins, spokes, petals: `count`, `center`, `axis`), lathe, bend, twist, taper, rock, wireframe, voxelize, lowpoly_facets. Any modifier by type with `action="add"`, several with `action="stack"`; list, move, apply, apply_all. Angles in degrees with a `_deg` suffix.
+   - Smooth film models: `mesh_subd_and_loops(action="add_holding_loops")` keeps edges crisp under SubD (`offset_percent=8` of the edge length, so a bolt and a tower get the same sharpness), `action="set_crease"`, `action="set_bevel_weight"`, `action="setup_subsurf"`.
+   - Theme: lowpoly -> `recipe="lowpoly_facets"` (`count` = faces to keep); voxel -> `recipe="voxelize"` (`count` = blocks across); pixel -> low-poly shapes, the look comes from blender-material; cartoon, anime -> rounded, exaggerated forms; realistic -> real thickness, gaps, small bevels, slight irregularity.
+   - Put together with `mesh_transform_and_assemble`: `parent_name=` (parts that move), `join_objects=[...]` with `new_name="SM_<Asset>"` (parts that never do; modifiers applied before: `mesh_modifier(action="apply_all")`), `set_origin="BOTTOM_CENTER"`.
+6. COMPARE LOOP (at most 3 rounds, biggest difference first):
+   - `look(mode="angles", views=["front", "right", "back", "three_quarter"], shading="material")` and `shading="wireframe"`.
+   - With a picture: `render_mask_compare` (outline) and `ref_compare_look` (colours and lines inside it, with a list of what to fix), then your own eyes (thickness, depth). `audit_run_isolated(audit_type="visual_match")` compares only the proportions: a plain box of the right size passes it.
+   - Without one: is every noun and adjective of the request visible? Would a stranger name the object from the outline alone?
+7. AI MESH (only when the user named Tripo or Meshy): `generate_3d_start` (several pictures: `image_paths`) -> `generate_3d_import` -> `mesh_reduce_to_budget(target_tris=<budget>)` (keeps a hidden `<name>_AIsrc`; outline IoU with the original stays >= 0.97) -> `uv_unwrap_and_pack` -> `bake_maps(lp_obj_name=<mesh>, hp_obj_name=<name>_AIsrc, maps=["DIFFUSE", "NORMAL"], apply=true)` to keep its texture, or `material_recolor` to change it (`split_by_color` makes paintable parts). With a reference it must pass the blender-ref gates too.
+8. CLEAN: delete hidden inner faces, `mesh_clean_and_strip_shells` on every imported mesh, `audit_run_isolated(audit_type="mesh")` (`docs/blender/scripts/audit_mesh.py`; for real-time files `BUDGET = 1.5 * budget` at this stage).
+9. SAVE the pictures (front, side, 3/4, wireframe) to `<session_dir>/assets/<asset>/screens/`.
 
 ## Hard rules
 | Rule | Detail |
 |---|---|
-| Universal coverage | Always load the matching archetype file from `variants/` before modeling |
-| Context-free native tools | Use `mesh_create_primitive`, `mesh_bmesh_edit`, `mesh_subd_and_loops`, `mesh_modifier`, and `mesh_transform_and_assemble` with explicit object names |
-| Dual-target SubD rule | `film_cinematic` and `dual_cage` assets keep live Catmull-Clark `SUBSURF` + holding loops/creases; `game_realtime` exports never ship unapplied `SUBSURF` |
-| Real size | Dimensions come from [USER] or [MEASURED] reference ratios |
-| Strip AI double shells | Every AI-generated mesh MUST run `mesh_clean_and_strip_shells` |
-| Vision verification | Never pass `blender-model` without inspecting `look` multi-angle screenshots against the reference |
+| Outline before detail | no small part while the big shapes are wrong |
+| Real size | from [USER], [MEASURED], [DOC] or the variant's table |
+| Real thickness | nothing is a paper-thin sheet: boards, cloth, glass, metal have a wall |
+| Parts that move stay separate | with the origin on their hinge or axle |
+| Explicit names | tools with object names; never the current selection |
+| Paint before polygons | what changes neither the outline nor the light on it (stripes, rims, emblems, panel lines, small screws) is texture, not mesh |
+| Film and game | film keeps the live SubD and only the needed detail for the closest shot; real-time files never leave with an unapplied `SUBSURF` |
+| Follow the request | the variant files are examples, not limits: an object they do not name is built from the nearest one |
 
 ## Done when
-`audit_mesh.py` / `audit_run_isolated`: `ngons == 0`, `doubles == 0`, transforms applied, within stage budget; `audit_visual_match.py` pass; AI vision check confirms silhouette matches reference; screenshots saved.
+A stranger can name the object from the outline; it matches the reference or every word of the request; `audit_run_isolated(audit_type="mesh")`: ngons 0, doubles 0, transforms applied; pictures saved.
 
 ## On fail
 | Failure | Action |
 |---|---|
-| tris > 1.5 x budget in `game_realtime` | run `mesh_compile_target(target_mode="game_realtime")` or `docs/blender/scripts/optimize_quads_to_tris.py` |
-| SubD pinching in `film_cinematic` | add holding loops or adjust crease weights via `mesh_subd_and_loops` |
-| silhouette mismatch in `look` | refine with `mesh_bmesh_edit` / `mesh_transform_and_assemble` and re-screenshot |
-| hands needed for a character | run blender-hands before topology |
-| dense sculpt source | blender-retopo |
-| forms too boxy for an organic object | blender-sculpt |
+| Does not look like it | go back to step 1: outline, proportions, the one missing detail; measure with blender-ref |
+| Looks like a toy or a block | bevels, real thickness, gaps between parts, one or two uneven details |
+| Pinched or lumpy under SubD | holding loops or crease weights with `mesh_subd_and_loops`; fewer poles on curves |
+| Too boxy for something organic | blender-sculpt |
+| Too many triangles (real-time file) | `mesh_optimize` (its `heaviest` says where they sit), relief frames and bevels as paint, then `mesh_compile_target(target_mode="game_realtime")` |
+| Dense sculpt or scan as source | blender-retopo |
+| Hands needed | blender-hands before topology |
 
 ## Next
-blender-sculpt when organic forms are needed, else blender-topology (then uv-bake). Characters: blender-hands first.
+blender-sculpt for organic forms, else blender-topology, then blender-material. Characters: blender-hands first. Only a stand-in for a film: back to blender-film.

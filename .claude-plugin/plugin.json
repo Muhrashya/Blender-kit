@@ -1,17 +1,20 @@
 {
   "name": "blender-kit",
-  "version": "4.3.0",
-  "description": "Universal Agent Skills & Context-Free Native MCP for Blender (Game Realtime & Film Catmull-Clark SubD): Q1..Qn decision interviews, 5-role multi-agent swarm, zero-footprint OS App-Data Session Vault, declarative Shader/Geometry/Compositor node graphs, and armature/IK rigging.",
+  "version": "4.4.0",
+  "description": "Agent skills and a Blender MCP add-on for any 3D object, scene or film in any theme: 28 skills, 54 MCP tools for modeling from words or 1:1 from pictures, fewest triangles, sculpting, 58 real surfaces, theme looks, skeletons that fit themselves, walking and acting, faces, hair, physics, sets, light, cameras, film renders, sprite sheets and export.",
   "author": {
     "name": "blender-kit contributors"
   },
   "license": "MIT",
   "keywords": [
     "blender",
-    "gamedev",
     "3d",
+    "modeling",
+    "animation",
+    "film",
+    "rendering",
+    "game-assets",
     "vfx",
-    "retopology",
     "mcp"
   ]
 }

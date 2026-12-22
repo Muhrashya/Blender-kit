@@ -1,8 +1,10 @@
 # Variant: humanoid
 
-Contents: 1 hierarchy | 2 counts | 3 twist and extras | 4 engine overrides
+`rig_build_armature(preset="humanoid", bind_meshes=[...])` builds sections 1 and 2 (23 bones, no fingers) by measuring the figure. Use the tables to add fingers and extras or to name bones by hand.
 
-## 1. Hierarchy (Blender-style names; engine.md naming wins when it exists)
+Contents: 1 hierarchy | 2 counts | 3 twist and extras | 4 names for other programs
+
+## 1. Hierarchy (engine.md names win when the rig is exported)
 | Chain | Bones (parent -> child) |
 |---|---|
 | Root | root -> pelvis |
@@ -26,5 +28,5 @@ Check against engine.md max bones; if UNVERIFIED, state it.
 | Shoulder volume | optional extra deform bone near the deltoid at Hero tier |
 | IK | control bones in a separate non-deform collection; bake to deform bones for export |
 
-## 4. Engine overrides
-Read engine.md Rig rows: skeleton type (Humanoid mapping, R15, custom), bone names, root bone. If a row is UNVERIFIED, ask the user once, then label the choice [USER].
+## 4. Names for other programs
+Only when the rig leaves Blender. Read engine.md Rig rows: skeleton type, bone names, root bone. If a row is UNVERIFIED, ask the user once, then label the choice [USER].

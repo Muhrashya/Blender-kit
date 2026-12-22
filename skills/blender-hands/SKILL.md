@@ -5,15 +5,15 @@ description: "Use when building, fixing or retopologizing hands, fingers, thumbs
 # Hands (rig-ready, low triangles)
 
 ## Requires
-brief.md (theme, role, budget for the whole character), character base mesh or forearm ring. `docs/blender/reference/deformation-zones.md`.
+brief.md (theme, closest view, budget for the whole character when it is a real-time file), character base mesh or forearm ring. `docs/blender/reference/deformation-zones.md`.
 
 ## Inputs
-Variant (human 5-finger / cartoon 4-finger / blocky / claw-paw) | tier (Ultra, Low, Mid, Hero) | forearm ring vertex count | reference image of the hand (optional).
+Variant (human 5-finger / cartoon 4-finger / blocky / claw-paw / fist of parts) | tier (Ultra, Low, Mid, Hero) | forearm ring vertex count | reference image of the hand (optional).
 
 ## Steps
 1. TIER: take the tier from the theme (voxel = blocky; lowpoly, pixel = Low; stylized, cartoon, anime, comic = Mid or Low; realistic = Hero; a custom theme: its Rig and hands row) and the hand budget (character budget x 10-15 percent, config.md; or the user's number [USER]).
 2. PARAMETERS: see `docs/blender/reference/figures/finger-tiers.png` and `hand-layout.png`; read `docs/blender/reference/hand-topology.md` section 1; copy the row for the tier; compute tris with the formulas in section 2 and compare with the hand budget BEFORE modeling. Too high: lower the tier or sides, not the joint loops.
-3. VARIANT: read ONE file from `variants/` and apply its overrides.
+3. VARIANT: read ONE file from `variants/` and apply its overrides. A hand that never opens (armour, robot, low poly, holds a weapon): `variants/fist.md` gives finished numbers; build it, skip steps 4-8 and 10.
 4. WRIST RING: ring vertex count = forearm ring count at the wrist (read it from the mesh, do not assume).
 5. PALM: build the palm block with one opening per finger (each opening has `sides` vertices) following hand-topology.md section 3.
 6. FINGERS: tubes with constant `sides`, joint loops per tier (hand-topology.md section 4), tips per section 5.

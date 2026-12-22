@@ -1,52 +1,55 @@
 ---
 name: blender-camera
-description: "Use when planning or animating cinematic camera work in Blender - shot lists, shot sizes, angles, lenses, camera moves (static, pan, whip pan, tilt, push in, pull out, zoom, dolly zoom, roll, tracking/truck, arc, boom/crane, handheld, bird's-eye), turntables, hero reveals, VFX showcase and trailer shots. Triggers: camera, shot, cinematic, dolly, tracking, kamera, sinematik."
+description: "Use when planning, placing or animating a camera in Blender - shot lists, shot sizes, angles, lenses, depth of field, camera moves (static, pan, whip pan, tilt, push in, pull out, zoom, dolly zoom, roll, tracking, arc, orbit, boom, follow, handheld, bird's-eye), turntables, hero reveals. Triggers: camera, shot, cinematic, dolly, kamera, sinematik."
 ---
-# Camera (cinematic shots)
+# Camera (shots and moves)
 
 ## Requires
-brief.md (asset or scene, purpose). Subject objects exist in the scene. `docs/blender/engine.md` Camera rows when the camera animation leaves Blender. Scene fps from engine.md or the render target. `docs/blender/theme.md` rows Lighting, Colour, Post effects and Render for renders.
+Something to look at (a stand-in is enough: a box, or `shape="figure"` for a person). The purpose of each shot. `docs/blender/theme.md` rows Lighting and Render. For a whole film start with blender-film; for a sprite sheet use blender-render.
 
 ## Inputs
-Per shot: purpose (story beat or showcase goal) | subject object name | duration | deliverable (rendered frames/video, or camera animation for the engine).
+Per shot: purpose (story beat or what the viewer must see) | subject object name | length | picture shape and fps | result (render, or camera animation for another program).
 
 ## Steps
-1. SHOT LIST: copy `docs/blender/templates/shot-list.md` to `blender-out/<scene>/shot-list.md`; one row per shot: id, purpose, size, angle, lens mm, movement, rig, frames, subject.
-2. MOVE FROM PURPOSE: use `references/camera-moves.md` section 1 (purpose -> move). Default is static; motion needs a written reason.
-3. SIZE, ANGLE, LENS: `references/shot-vocabulary.md`; lens values are [START]; compute FOV with its formulas.
-4. RIG: run `docs/blender/scripts/camera_rig.py` (edit the SHOTS list at the bottom): target-driven pan/tilt, straight dolly/track/boom, zoom, dolly zoom, arc pivot, roll, baked handheld, bird's-eye. Names: `CAM_<Shot>`, `CAMRIG_<Shot>_Target`, `CAMRIG_<Shot>_Pivot`.
-5. TIMING + EASING: `camera-moves.md` section 2 [START]; Bezier ease for human-feeling moves, linear for constant-speed tracks, dolly zoom and turntables.
-6. SEQUENCE: each camera is bound to a timeline marker by the script; cut pace from `references/showcase-and-render.md` section 3.
-7. LIGHT + RENDER: `showcase-and-render.md` sections 1 and 2 (aspect, fps, shutter, depth of field, composition guides). Theme: `look_apply_theme(theme=..., lights=True)` sets the engine, view transform, film filter and pixel resolution and adds a key (and rim) light; toon, cel and halftone looks render in EEVEE. Pixel theme: scale the render up with nearest-neighbour only. Turntables: `anim_object_motion(motion="turntable")` on the subject.
-8. AUDIT: `docs/blender/scripts/audit_camera.py` (edit its SHOTS list): subject framed at start/mid/end, horizon level unless roll, clip planes, duration, speed.
-9. PREVIEW: viewport screenshots at start, middle, end of each shot to `blender-out/<scene>/screens/cam_<shot>_<n>.png`.
-10. DELIVER: rendered frames/video, or camera animation export only when engine.md Camera rows say it is supported; otherwise write the engine recipe (FOV convention, path, timing) in the shot list.
+1. FORMAT FIRST: `render_output(action="setup", resolution="16:9", fps=24)`. Shots are framed for this shape; change it later and every shot has to be made again.
+2. SHOT LIST: more than one shot -> copy `docs/blender/templates/shot-list.md`; one row per shot: purpose, size, angle, side, move, lens, frames, subject.
+3. MOVE FROM PURPOSE: `references/camera-moves.md` section 1. Default is static; a move needs a reason in the shot list.
+4. SIZE, ANGLE, LENS: `references/shot-vocabulary.md`. The tool measures the subject and works out the distance, so `size="medium"` is right for a coin and for a castle.
+5. MAKE THE SHOT: `camera_shot(name="Shot01", subject="SM_Hero", size="medium", angle="eye", side="three_quarter", move="push_in", lens=50, frames=[1, 96])`.
+   - Two subjects: `subject=["SM_A", "SM_B"]`. A look that travels from one to the other: `move="pan", subject_end="SM_B"`.
+   - A moving subject: `move="follow"` keeps it in the frame; `move="track"` goes beside it.
+   - Own path: `move="path", points=[[x, y, z], ...]`, `look_at` = the subject or a point. Exact spot: `location=[x, y, z]`, `look_at=[x, y, z]`.
+   - Hold before moving: `hold=24`. Handheld: `shake=0.3`. Blurred background: `fstop=2.8`, `focus="SM_Hero"`. Subject on a third line: `place="left"`.
+   Each shot puts a marker on the timeline: the cameras switch by themselves when it plays.
+6. LOOK AT EVERY SHOT: `look(mode="shots", frame_count=3)` shows start, middle and end of each, side by side. Change what is wrong with the same `name`: it replaces the old shot.
+7. AUDIT: `camera_shot(action="audit", name="all")`: subject in the picture, horizon level, nothing in front of the lens, camera not inside an object, speed. Script mode: `docs/blender/scripts/camera_rig.py` and `docs/blender/scripts/audit_camera.py`.
+8. TURNTABLE: `camera_shot(move="orbit", ...)` turns the camera; `anim_object_motion(motion="turntable")` turns the object and keeps the light still. Recipes: `references/showcase-and-render.md`.
+9. LIGHT AND RENDER: blender-light, then blender-render.
+10. OTHER PROGRAM: camera animation leaves Blender only when `docs/blender/engine.md` Camera rows say it works; otherwise fill the "Rebuild elsewhere" part of the shot list (path, timing, field of view).
 
 ## Hard rules
 | Rule | Detail |
 |---|---|
 | Motivated movement | every move has a purpose in the shot list; no purpose, no move |
-| Static first | movement lands harder after a stable stretch; start static when the purpose is emphasis |
-| One main move per shot | combine only listed combos (dolly zoom = dolly + zoom) |
-| Level horizon | roll_deg within 1 degree unless the shot is roll or Dutch |
-| Subject framed | fully inside the frame at the sample frames unless the shot is a written reveal |
-| FOV convention | convert per engine.md Camera rows; never assume vertical vs horizontal |
-| Clip planes | clip_start below the nearest subject distance, clip_end above the farthest |
-| Rare moves | handheld, roll, whip pan, zoom: used sparingly, each with a reason |
-| Numbers | speeds, durations, angles are [START]; the audit reports measured values |
+| One main move per shot | combine only the listed combos (camera-moves.md section 3) |
+| Neighbours differ | two shots in a row change size or side clearly, or the cut jumps |
+| Level horizon | `roll_deg` 0 unless the shot is meant to feel wrong |
+| Eye height | people at eye height 1.5-1.7 m; lower for power, higher for weakness |
+| Rare moves | whip pan, zoom, roll, dolly zoom, strong shake: once per film, with a reason |
+| Numbers | lens, speed and length values are [START]; the audit reports measured ones |
 
 ## Done when
-audit_camera pass for every shot; screenshots saved; shot list complete (no empty Purpose); deliverable produced or engine recipe written.
+The audit passes for every shot; pictures of start, middle and end of every shot were looked at; no purpose cell is empty.
 
 ## On fail
 | Failure | Action |
 |---|---|
-| Subject cut off | move camera back or widen lens; re-audit |
-| Horizon tilted by accident | remove roll; check constraint up axis; re-audit |
-| Move feels mechanical | add ease in/out (Bezier) except for constant-speed moves |
-| Jitter or pops | check interpolation and duplicate keys; in baked handheld lower step amplitude |
-| Subject clipped by near plane | raise clip_start margin rules in showcase-and-render.md |
-| Engine camera differs | recheck FOV convention (engine.md Camera) |
+| Subject cut off | one size wider, or `fill=1.5` (how much of its height the picture shows; 1 = exactly all of it) |
+| Something blocks the view | other `side` or `angle`; hide the wall; longer `lens` from farther away |
+| Face looks bent | lens 50-85 mm, not 24 |
+| Move feels mechanical | `ease="smooth"`, `hold=12` before it, or less `amount` |
+| Move too fast | more frames or a smaller `amount`; the audit gives the speed |
+| Looks like a toy | lower the camera, longer lens, less blur (a very small `fstop` makes things tiny) |
 
 ## Next
-blender-qa (camera gate) then deliver renders, or blender-export when engine.md allows camera export. For VFX showcase: after blender-vfx.
+blender-light, blender-render. In a film: back to blender-film step 6 or 10.

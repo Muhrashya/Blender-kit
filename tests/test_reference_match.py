@@ -56,7 +56,7 @@ class TestMasks(unittest.TestCase):
         yy, xx = np.mgrid[0:60, 0:200]
         m &= (xx - 60) ** 2 + (yy - 40) ** 2 > 15 ** 2     # a wheel-arch notch from below
         self.assertFalse(m[35, 60])
-        rm._rm_fill_arch(m, 60.0, 15.0)
+        rm._rm_fill_notch(m, 60.0, 15.0)
         self.assertTrue(m[35, 60] and m[39, 60])
         self.assertFalse(m[45, 60])
 

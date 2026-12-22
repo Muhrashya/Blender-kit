@@ -1,9 +1,12 @@
 """
-Unified Handler Registry for blender-kit v4.3.
-Exports NATIVE_HANDLER_MAP (all 38 kit_* RPC command handlers: 20 creation/rig/audit/export
+Unified Handler Registry for blender-kit v4.4.
+Exports NATIVE_HANDLER_MAP (all 51 kit_* RPC command handlers: 20 creation/rig/audit/export
 + 4 vision/introspection + 4 optional Meshy/Tripo AI extensions + 7 reference matching / AI cleanup
-+ 3 object pipeline: sculpt, theme look, object motion)
-and legacy aliases.
++ 3 object pipeline: sculpt, theme look, object motion
++ 7 scene and film: scatter, light rig, camera shots, simulation, hair, faces, render output
++ 1 outlines: plates, armour, wings, emblems, round bodies
++ 3 picture: read its drawing, compare the look, paint the model with it + 1 fewest triangles + 1 drawn effects)
+and legacy aliases. scripts/sync-ops.mjs copies the map below into the offline bundle.
 """
 try:
     from .session_store import (
@@ -35,7 +38,6 @@ try:
     )
     from .node_graphs import (
         kit_uv_unwrap,
-        kit_material_preset,
         kit_bake_maps,
         kit_add_gleam_effect,
         surface_add_gleam_effect,
@@ -73,6 +75,24 @@ try:
         kit_theme_look,
         kit_object_motion,
     )
+    from .film_scene import (
+        kit_scene_scatter,
+        kit_light_rig,
+        kit_camera_shot,
+    )
+    from .physics_sim import kit_sim
+    from .hair_face import (
+        kit_hair,
+        kit_face,
+    )
+    from .render_jobs import kit_render_output
+    from .surfaces import kit_material_preset
+    from .outline_shapes import kit_mesh_from_outline
+    from .drawn_fx import kit_fx_drawn
+    from .picture_trace import kit_ref_trace
+    from .picture_look import kit_ref_compare_look, kit_material_from_ref
+    from .mesh_diet import kit_mesh_optimize
+    from . import body_motion  # noqa: F401  (adds walking, poses and fitted skeletons to rigging_anim)
 except ImportError:
     from session_store import (
         resolve_session_dir,
@@ -103,7 +123,6 @@ except ImportError:
     )
     from node_graphs import (
         kit_uv_unwrap,
-        kit_material_preset,
         kit_bake_maps,
         kit_add_gleam_effect,
         surface_add_gleam_effect,
@@ -141,6 +160,24 @@ except ImportError:
         kit_theme_look,
         kit_object_motion,
     )
+    from film_scene import (
+        kit_scene_scatter,
+        kit_light_rig,
+        kit_camera_shot,
+    )
+    from physics_sim import kit_sim
+    from hair_face import (
+        kit_hair,
+        kit_face,
+    )
+    from render_jobs import kit_render_output
+    from surfaces import kit_material_preset
+    from outline_shapes import kit_mesh_from_outline
+    from drawn_fx import kit_fx_drawn
+    from picture_trace import kit_ref_trace
+    from picture_look import kit_ref_compare_look, kit_material_from_ref
+    from mesh_diet import kit_mesh_optimize
+    import body_motion  # noqa: F401
 
 NATIVE_HANDLER_MAP = {
     "kit_session_manage": kit_session_manage,
@@ -174,6 +211,12 @@ NATIVE_HANDLER_MAP = {
     "kit_ref_measure": kit_ref_measure,
     "kit_ref_setup": kit_ref_setup,
     "kit_mesh_from_silhouettes": kit_mesh_from_silhouettes,
+    "kit_mesh_from_outline": kit_mesh_from_outline,
+    "kit_fx_drawn": kit_fx_drawn,
+    "kit_ref_trace": kit_ref_trace,
+    "kit_ref_compare_look": kit_ref_compare_look,
+    "kit_material_from_ref": kit_material_from_ref,
+    "kit_mesh_optimize": kit_mesh_optimize,
     "kit_loft_sections": kit_loft_sections,
     "kit_render_mask_compare": kit_render_mask_compare,
     "kit_reduce_to_budget": kit_reduce_to_budget,
@@ -181,4 +224,11 @@ NATIVE_HANDLER_MAP = {
     "kit_sculpt": kit_sculpt,
     "kit_theme_look": kit_theme_look,
     "kit_object_motion": kit_object_motion,
+    "kit_scene_scatter": kit_scene_scatter,
+    "kit_light_rig": kit_light_rig,
+    "kit_camera_shot": kit_camera_shot,
+    "kit_sim": kit_sim,
+    "kit_hair": kit_hair,
+    "kit_face": kit_face,
+    "kit_render_output": kit_render_output,
 }

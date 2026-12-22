@@ -11,8 +11,8 @@ A reference is only useful at real size. For each view, pick one length you trus
 
 | Ruler | Where it comes from | Label |
 |---|---|---|
-| Overall length or wheelbase | the user, or a spec sheet for a named model | [USER] / [DOC] |
-| Wheel diameter | tire size: `rim_in * 25.4 + 2 * width_mm * aspect / 100` mm (245/40R18 = 457.2 + 196 = 653 mm) | [DOC] |
+| Overall length, width or height | the user, or a spec sheet for a named thing | [USER] / [DOC] |
+| A part with a standard size in the same picture | a door 2.1 m, a brick 0.25 m, a hand 0.18 m, a tyre from its size code | [DOC] |
 | Nothing known | the asset's real-size assumption from brief.md | [ASSUMED] |
 
 Then `m_per_px = length_m / length_px`. An image of `w_px x h_px` covers `max(w_px, h_px) * m_per_px` metres on its larger side. Measure pixels with `docs/blender/scripts/measure_ref.py` (subject bbox) or two points read off the image.
@@ -38,7 +38,7 @@ VIEWS = {  # view: (rotation in degrees, camera direction from the subject, imag
 
 def image_center_world(view, w_px, h_px, m_per_px, anchor_px, anchor_world):
     """World position of the image centre so that pixel anchor_px (x right, y DOWN from the top-left)
-    lands on anchor_world (a Vector), e.g. the front wheel centre."""
+    lands on anchor_world (a Vector), e.g. the middle of the object's foot at (0, 0, 0)."""
     _, _, right, up = VIEWS[view]
     dx = (anchor_px[0] - w_px / 2) * m_per_px
     dy = (h_px / 2 - anchor_px[1]) * m_per_px
@@ -75,10 +75,10 @@ def add_ref_camera(empty, view, distance=50.0):
     bpy.context.scene.collection.objects.link(cam)
     return cam, (w_px, h_px)
 ```
-Name the empties `REF_Front`, `REF_Side`, `REF_Top`; they never export (`hide_render`, excluded by naming rules). A blueprint that shows the car facing the other way: set the empty's X scale to -1 and mirror the anchor.
+Name the empties `REF_Front`, `REF_Side`, `REF_Top`; they never export (`hide_render`, excluded by naming rules). A picture that shows the object facing the other way: set the empty's X scale to -1 and mirror the anchor.
 
 ## 3. Silhouette check (IoU)
-Render the model's silhouette from each reference camera and compare it with the reference outline. This is the check that catches "it does not look like the same car": a box with the car's exact size scores about 0.64 against a sedan side view; a blockout traced from the outline scores above 0.99.
+Render the model's silhouette from each reference camera and compare it with the reference outline. This is the check that catches "it does not look like the picture": a plain box with exactly the right size scores only about 0.64 against the side view of a car and less against a chair; a blockout traced from the outline scores above 0.98. Keep openings (a handle, the space between slats) open in both masks, or a closed gap passes unseen.
 
 ```python
 import bpy, numpy as np
