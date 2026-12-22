@@ -1,6 +1,6 @@
 """
 Declarative Shader, Geometry Nodes & Compositor DAG Builder, Context-Guarded UV Unwrap,
-Material Presets, and Gleam/Shimmer VFX Handlers for blender-kit v3.0.
+Map Baking and Gleam/Shimmer VFX Handlers for blender-kit.
 """
 import math
 import os
@@ -17,10 +17,10 @@ except ImportError:
     Vector = None
 
 try:
-    from .session_store import atomic_context_guard, resolve_session_dir
+    from .session_store import atomic_context_guard, linear_rgb, resolve_session_dir, unknown_word
     from .modeling_subd import kit_create_primitive
 except ImportError:
-    from session_store import atomic_context_guard, resolve_session_dir
+    from session_store import atomic_context_guard, linear_rgb, resolve_session_dir, unknown_word
     from modeling_subd import kit_create_primitive
 
 
@@ -52,6 +52,9 @@ def _resolve_socket(sockets, name_or_alias: str):
     return None
 
 
+_UV_METHODS = ("auto_seams", "conformal", "smart_project", "cube_project", "cylinder_project", "sphere_project", "zero_bleed_facet_atlas")
+
+
 def kit_uv_unwrap(
     obj_name: str,
     method: str = "auto_seams",
@@ -64,6 +67,8 @@ def kit_uv_unwrap(
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    if method not in _UV_METHODS:
+        return unknown_word("method", method, _UV_METHODS)
 
     mesh = obj.data
     if not mesh.uv_layers:
@@ -154,17 +159,21 @@ def kit_uv_unwrap(
             bm_m.to_mesh(mesh)
             uv_area *= ratio * ratio
             measured_density = float(target_density_px_per_m)
+            out_of_bounds = sum(1 for f in bm_m.faces for l in f.loops if min(l[uv_m].uv) < -1e-3 or max(l[uv_m].uv) > 1.001)
     else:
         measured_density = 0.0
     bm_m.free()
 
+    grown = scale_to_target_density and out_of_bounds
     return {
         "object": obj.name,
+        **({"warning": f"{texture_size} px are too few for {target_density_px_per_m:g} px per metre on this object: the UVs stick out of the picture; "
+                       "take a larger texture or a lower density"} if grown else {}),
         "method": method,
         "seams_marked": seams_marked,
         "uv_layer": mesh.uv_layers.active.name if mesh.uv_layers.active else "UVMap",
         "texture_size": texture_size,
-        "target_density_px_per_m": target_density_px_per_m,
+        "target_density_px_per_m": target_density_px_per_m if scale_to_target_density else None,
         "measured_texel_density_px_per_m": round(measured_density, 2),
         "uv_area_sum": round(uv_area, 4),
         "world_area_m2": round(world_area, 4),
@@ -172,92 +181,265 @@ def kit_uv_unwrap(
     }
 
 
-def kit_material_preset(
-    obj_name: Optional[str] = None,
-    preset: str = "stylized_pbr",
-    base_color: Tuple[float, float, float] = (0.75, 0.25, 0.22),
-    secondary_color: Tuple[float, float, float] = (0.92, 0.78, 0.65),
-    roughness: float = 0.65,
-    metallic: float = 0.0,
-    emission_strength: float = 0.0,
-    material_name: Optional[str] = None,
-    bake_to_texture: bool = False,
-    texture_size: int = 1024,
-) -> Dict[str, Any]:
-    obj = bpy.data.objects.get(obj_name) if obj_name else None
-    if obj_name and (not obj or obj.type != 'MESH'):
-        return {"error": f"Mesh object '{obj_name}' not found"}
+_BAKE_SLOTS = {"DIFFUSE": "BaseColor", "NORMAL": "Normal", "AO": "AO", "ROUGHNESS": "Roughness", "METALLIC": "Metallic", "EMIT": "Emission"}
 
-    mat_name = material_name or (f"MAT_{obj.name}_{preset}" if obj else f"MAT_{preset}")
-    mat = bpy.data.materials.get(mat_name) or bpy.data.materials.new(name=mat_name)
+
+def _bake_show(mats, what: str):
+    """Let every material show one of its values as plain light, so it bakes without lighting or metal turning it black.
+    Returns a function that puts everything back, or None when a material has no Principled shader to read."""
+    undo = []
+
+    def restore():
+        for nt, em, out, src in reversed(undo):
+            nt.nodes.remove(em)
+            if src is not None:
+                nt.links.new(src, out.inputs["Surface"])
+
+    for mat in mats:
+        nt = mat.node_tree
+        bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        outs = [n for n in nt.nodes if n.type == 'OUTPUT_MATERIAL']
+        out = next((n for n in outs if n.is_active_output), outs[0] if outs else None)
+        if bsdf is None or out is None:
+            restore()
+            return None
+        sock = _resolve_socket(bsdf.inputs, {"DIFFUSE": "base_color", "ROUGHNESS": "roughness", "METALLIC": "metallic", "EMIT": "emission"}[what])
+        src = out.inputs["Surface"].links[0].from_socket if out.inputs["Surface"].is_linked else None
+        em = nt.nodes.new("ShaderNodeEmission")
+        if sock.is_linked:
+            nt.links.new(sock.links[0].from_socket, em.inputs["Color"])
+        else:
+            v = sock.default_value
+            em.inputs["Color"].default_value = (v, v, v, 1.0) if isinstance(v, float) else tuple(v)
+        if what == "EMIT":
+            power = _resolve_socket(bsdf.inputs, "emission_strength")
+            if power is not None and power.is_linked:
+                nt.links.new(power.links[0].from_socket, em.inputs["Strength"])
+            else:
+                em.inputs["Strength"].default_value = float(power.default_value) if power is not None else 1.0
+        nt.links.new(em.outputs[0], out.inputs["Surface"])
+        undo.append((nt, em, out, src))
+    return restore
+
+
+def _bake_material(name: str, files: List[Dict[str, Any]]):
+    """Principled shader with the baked pictures: what every exporter understands."""
+    mat = bpy.data.materials.get(name) or bpy.data.materials.new(name=name)
     mat.use_nodes = True
     nt = mat.node_tree
     nt.nodes.clear()
+    out, bsdf = nt.nodes.new("ShaderNodeOutputMaterial"), nt.nodes.new("ShaderNodeBsdfPrincipled")
+    out.location, bsdf.location = (300, 0), (0, 0)
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    for i, f in enumerate(files):
+        if f["map"] == "AO":
+            continue
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images[f["image"]]
+        tex.location = (-700, 400 - 300 * i)
+        if f["map"] == "NORMAL":
+            nm = nt.nodes.new("ShaderNodeNormalMap")
+            nm.location = (-300, 400 - 300 * i)
+            nt.links.new(tex.outputs["Color"], nm.inputs["Color"])
+            nt.links.new(nm.outputs["Normal"], _resolve_socket(bsdf.inputs, "normal"))
+            continue
+        alias = {"DIFFUSE": "base_color", "ROUGHNESS": "roughness", "METALLIC": "metallic", "EMIT": "emission"}.get(f["map"])
+        if alias:
+            nt.links.new(tex.outputs["Color"], _resolve_socket(bsdf.inputs, alias))
+        if f["map"] == "EMIT":
+            _resolve_socket(bsdf.inputs, "emission_strength").default_value = f.get("strength", 1.0)
+    return mat
 
-    out_node = nt.nodes.new("ShaderNodeOutputMaterial")
-    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-    nt.links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
 
-    presets = {
-        "metal_steel": {"col": (0.68, 0.71, 0.75), "rough": 0.28, "metal": 0.95},
-        "gold_trim": {"col": (0.94, 0.76, 0.32), "rough": 0.22, "metal": 0.95},
-        "wood_warm": {"col": (0.45, 0.26, 0.14), "rough": 0.78, "metal": 0.0},
-        "stone_slate": {"col": (0.38, 0.40, 0.43), "rough": 0.88, "metal": 0.0},
-        "crystal_glow": {"col": base_color, "rough": 0.15, "metal": 0.1, "emit": max(2.0, float(emission_strength))},
-        "foliage_leaf": {"col": (0.22, 0.58, 0.24), "rough": 0.72, "metal": 0.0},
-    }
-    cfg = presets.get(preset, {"col": base_color, "rough": roughness, "metal": metallic, "emit": emission_strength})
+def _bake_ready(obj):
+    """Every slot needs a node material, or Blender refuses to bake."""
+    if not obj.data.materials:
+        obj.data.materials.append(None)
+    for i, mat in enumerate(obj.data.materials):
+        if mat is None:
+            mat = bpy.data.materials.new(name=f"MAT_{obj.name}_Bake")
+            obj.data.materials[i] = mat
+        if not mat.node_tree or not getattr(mat, "use_nodes", True):
+            mat.use_nodes = True
+    return list(dict.fromkeys(obj.data.materials))
 
-    _resolve_socket(bsdf.inputs, "base_color").default_value = (*cfg["col"][:3], 1.0)
-    _resolve_socket(bsdf.inputs, "roughness").default_value = float(cfg["rough"])
-    _resolve_socket(bsdf.inputs, "metallic").default_value = float(cfg["metal"])
-    if preset == "stylized_pbr" and tuple(base_color[:3]) != tuple(secondary_color[:3]):
-        noise = nt.nodes.new("ShaderNodeTexNoise")
-        noise.inputs["Scale"].default_value = 6.0
-        noise.inputs["Detail"].default_value = 4.0
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        ramp.color_ramp.elements[0].position = 0.25
-        ramp.color_ramp.elements[0].color = (*base_color[:3], 1.0)
-        ramp.color_ramp.elements[1].position = 0.78
-        ramp.color_ramp.elements[1].color = (*secondary_color[:3], 1.0)
-        nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], _resolve_socket(bsdf.inputs, "base_color"))
 
-    if cfg.get("emit", 0.0) > 0.0:
-        em_col = _resolve_socket(bsdf.inputs, "emission")
-        if em_col:
-            em_col.default_value = (*cfg["col"][:3], 1.0)
-        em_str = _resolve_socket(bsdf.inputs, "emission_strength")
-        if em_str:
-            em_str.default_value = float(cfg["emit"])
+_PALETTE_PX, _PALETTE_MAX, _PALETTE_UV = 4, 256, "UV_Palette"  # pixels per colour, colours at most, name of the UV map
 
-    if obj is not None:
-        if not obj.data.materials:
-            obj.data.materials.append(mat)
-        else:
-            obj.data.materials[0] = mat
 
-    baked_info = None
-    if bake_to_texture and obj is not None:
-        baked_info = kit_bake_maps(
-            lp_obj_name=obj.name,
-            maps=["DIFFUSE", "ROUGHNESS"],
-            texture_size=int(texture_size),
-            asset_name=obj.name,
-        )
+def _bake_palette(objs, asset: str, tex_dir: Path, samples: int, apply: bool) -> Dict[str, Any]:
+    """One flat colour per face, read from the materials as they look, all in one tiny picture for all objects."""
+    import numpy as np
 
-    return {
-        "object": obj.name if obj else None,
-        "material": mat.name,
-        "preset": preset,
-        "bake_to_texture": bool(bake_to_texture),
-        "texture_size": texture_size,
-        "baked": baked_info,
-    }
+    def coded(lin):
+        lin = np.clip(lin, 0.0, 1.0)
+        return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 1e-9), 1 / 2.4) - 0.055)
+
+    sc = bpy.context.scene
+    keep = {k: getattr(sc.cycles, k) for k in ("samples", "device", "use_denoising")} if hasattr(sc, "cycles") else {}
+    engine, s2a = sc.render.engine, sc.render.bake.use_selected_to_active
+    faces: Dict[str, List[Any]] = {k: [] for k in ("DIFFUSE", "EMIT", "ROUGHNESS", "METALLIC", "AREA")}
+    clear, live = [], {}
+    try:
+        sc.render.engine = "CYCLES"
+        if keep:
+            sc.cycles.samples, sc.cycles.device, sc.cycles.use_denoising = max(1, int(samples)), "CPU", False
+        sc.render.bake.use_selected_to_active = False
+        for ob in objs:
+            me = ob.data
+            mats = _bake_ready(ob)
+            live[ob.name] = [m.name for m in ob.data.materials]
+            for m in mats:
+                b = next((n for n in m.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+                glassy = [_resolve_socket(b.inputs, k) for k in ("transmission",)] if b else []
+                if any(s is not None and not s.is_linked and s.default_value > 0.3 for s in glassy) and m.name not in clear:
+                    clear.append(m.name)
+            off = [m for m in ob.modifiers if m.show_render]  # colours belong to the faces of the mesh itself
+            for m in off:
+                m.show_render = False
+            me.color_attributes.new("_KIT_BAKE", "FLOAT_COLOR", "CORNER")
+            starts = np.empty(len(me.polygons), dtype=np.int64)
+            totals = np.empty(len(me.polygons), dtype=np.int64)
+            area = np.empty(len(me.polygons), dtype=np.float32)
+            me.polygons.foreach_get("loop_start", starts)
+            me.polygons.foreach_get("loop_total", totals)
+            me.polygons.foreach_get("area", area)
+            faces["AREA"].append(area)
+            try:
+                with atomic_context_guard(ob, mode="OBJECT"):
+                    for what in ("DIFFUSE", "EMIT", "ROUGHNESS", "METALLIC"):
+                        me.color_attributes.active_color = me.color_attributes["_KIT_BAKE"]
+                        put_back = _bake_show(mats, what)
+                        if put_back is None and what == "METALLIC":
+                            faces[what].append(np.zeros((len(starts), 3), dtype=np.float32))
+                            continue
+                        how: Dict[str, Any] = {"type": "EMIT" if put_back else what}
+                        if how["type"] == "DIFFUSE":
+                            how["pass_filter"] = {"COLOR"}
+                        try:
+                            bpy.ops.object.bake(target="VERTEX_COLORS", use_clear=True, **how)
+                        finally:
+                            if put_back:
+                                put_back()
+                        buf = np.empty(len(me.loops) * 4, dtype=np.float32)
+                        me.color_attributes["_KIT_BAKE"].data.foreach_get("color", buf)
+                        faces[what].append(np.add.reduceat(buf.reshape(-1, 4)[:, :3], starts, axis=0) / totals[:, None])
+            finally:
+                for m in off:
+                    m.show_render = True
+                att = me.color_attributes.get("_KIT_BAKE")
+                if att is not None:
+                    me.color_attributes.remove(att)
+    finally:
+        sc.render.engine, sc.render.bake.use_selected_to_active = engine, s2a
+        for k, v in keep.items():
+            setattr(sc.cycles, k, v)
+
+    base, emit, rough, metal = (np.concatenate(faces[k]) for k in ("DIFFUSE", "EMIT", "ROUGHNESS", "METALLIC"))
+    area = np.maximum(np.concatenate(faces["AREA"]), 1e-12)
+    peak = max(1.0, float(emit.max()))
+    look = np.concatenate([coded(base), coded(emit / peak), rough[:, :1] * 0.5, metal[:, :1] * 0.5], axis=1) * 255
+    for step in (3, 5, 8, 12, 18, 27, 40, 60, 90, 140):  # near colours become one until they fit
+        cells, which = np.unique(np.round(look / step), axis=0, return_inverse=True)
+        which = np.asarray(which).reshape(-1)
+        if len(cells) <= _PALETTE_MAX:
+            break
+    n = len(cells)
+    weight = np.bincount(which, weights=area, minlength=n)
+
+    def mean(v):
+        return np.stack([np.bincount(which, weights=area * v[:, i], minlength=n) / weight for i in range(v.shape[1])], axis=1)
+
+    side = 16
+    while (side // _PALETTE_PX) ** 2 < n:
+        side *= 2
+    row = side // _PALETTE_PX
+    files: List[Dict[str, Any]] = []
+    fixed: Dict[str, float] = {}
+    for what, val in (("DIFFUSE", coded(mean(base))), ("ROUGHNESS", mean(rough)), ("METALLIC", mean(metal)), ("EMIT", coded(mean(emit) / peak))):
+        if what in ("ROUGHNESS", "METALLIC") and float(np.ptp(val)) < 0.02:
+            fixed[what] = float(val.mean())
+            continue
+        if what == "EMIT" and float(val.max()) < 0.01:
+            continue
+        name = f"T_{asset}_{_BAKE_SLOTS[what]}"
+        old = bpy.data.images.get(name)
+        if old is not None:
+            bpy.data.images.remove(old)
+        px = np.zeros((side, side, 4), dtype=np.float32)
+        px[..., 3] = 1.0
+        for i in range(n):
+            y, x = divmod(i, row)
+            px[y * _PALETTE_PX:(y + 1) * _PALETTE_PX, x * _PALETTE_PX:(x + 1) * _PALETTE_PX, :3] = np.clip(val[i], 0, 1)
+        img = bpy.data.images.new(name=name, width=side, height=side, alpha=False)
+        img.colorspace_settings.name = "sRGB" if what in ("DIFFUSE", "EMIT") else "Non-Color"
+        img.pixels.foreach_set(px.reshape(-1))
+        img.update()
+        out_file = tex_dir / f"{name}.png"
+        img.filepath_raw, img.file_format = str(out_file), "PNG"
+        img.save()
+        try:
+            img.pack()
+        except Exception:
+            pass
+        files.append({"map": what, "image": img.name, "color_space": img.colorspace_settings.name, "path": str(out_file),
+                      "bytes": out_file.stat().st_size if out_file.exists() else 0, **({"strength": round(peak, 3)} if what == "EMIT" else {})})
+    out: Dict[str, Any] = {"objects": [o.name for o in objs], "palette": True, "colours": n, "texture_size": side, "maps": files,
+                           "pass": bool(files) and all(f["bytes"] > 0 for f in files)}
+    if clear:
+        out["warning"] = f"a palette has no see-through colours: {clear} became solid; keep such parts out and export them with their own material"
+    if not apply:
+        out["next"] = "apply=True puts the one palette material on the objects (needed before an export)"
+        return out
+    mat = _bake_material(f"MAT_{asset}_Palette", files)
+    nt = mat.node_tree
+    bsdf = next(k for k in nt.nodes if k.type == "BSDF_PRINCIPLED")
+    uv = nt.nodes.new("ShaderNodeUVMap")
+    uv.uv_map, uv.location = _PALETTE_UV, (-950, 0)
+    for k in nt.nodes:
+        if k.type == "TEX_IMAGE":
+            k.interpolation = "Closest"
+            nt.links.new(uv.outputs[0], k.inputs["Vector"])
+    for what, v in fixed.items():
+        _resolve_socket(bsdf.inputs, what.lower()).default_value = v
+    at = 0
+    for ob in objs:
+        me = ob.data
+        mine = which[at:at + len(me.polygons)]
+        at += len(me.polygons)
+        others = []
+        for lay in list(me.uv_layers):
+            if lay.name != _PALETTE_UV:
+                buf = np.empty(len(me.loops) * 2, dtype=np.float32)
+                lay.data.foreach_get("uv", buf)
+                others.append((lay.name, buf))
+        while me.uv_layers:
+            me.uv_layers.remove(me.uv_layers[0])
+        uvs = np.empty((len(me.loops), 2), dtype=np.float32)
+        for p in me.polygons:  # every face lies as a small figure in the middle of its colour
+            y, x = divmod(int(mine[p.index]), row)
+            for i, li in enumerate(p.loop_indices):
+                a = 2 * math.pi * i / p.loop_total
+                uvs[li] = ((x + 0.5 + 0.2 * math.cos(a)) / row, (y + 0.5 + 0.2 * math.sin(a)) / row)
+        for name, buf in [(_PALETTE_UV, uvs.reshape(-1)), *others]:  # the first map is the one other programs take
+            lay = me.uv_layers.new(name=name, do_init=False)
+            lay.data.foreach_set("uv", buf)
+        me.uv_layers.active_index = 0
+        me.uv_layers[0].active_render = True
+        for m in _bake_ready(ob):
+            if m is not mat:
+                m.use_fake_user = True  # the live version stays in the file
+        ob["kit_live_materials"] = live[ob.name]
+        me.materials.clear()
+        me.materials.append(mat)
+        me.polygons.foreach_set("material_index", [0] * len(me.polygons))
+        me.update()
+    out["material"], out["live_materials_kept"] = mat.name, sorted({m for v in live.values() for m in v if m != mat.name})
+    return out
 
 
 def kit_bake_maps(
-    lp_obj_name: str,
+    lp_obj_name: Any,
     hp_obj_name: Optional[str] = None,
     maps: Optional[List[str]] = None,
     texture_size: int = 1024,
@@ -267,27 +449,51 @@ def kit_bake_maps(
     samples: int = 16,
     asset_name: Optional[str] = None,
     output_dir: Optional[str] = None,
+    apply: bool = False,
+    palette: bool = False,
 ) -> Dict[str, Any]:
+    """Turn materials (or a detailed mesh) into pictures on the UVs of lp_obj_name.
+
+    palette=True: one flat colour per face, read from the materials, all in one tiny picture and one material; lp_obj_name
+    may then be a list of objects that share it. maps: DIFFUSE (base colour, also right for metal), ROUGHNESS, METALLIC, NORMAL, AO, EMIT. apply=True puts one
+    material made of these pictures on the object, ready for any exporter; the old materials stay in the file."""
+    if isinstance(lp_obj_name, (list, tuple)) or palette:
+        names = list(lp_obj_name) if isinstance(lp_obj_name, (list, tuple)) else [lp_obj_name]
+        missing = [n for n in names if getattr(bpy.data.objects.get(n), "type", None) != "MESH"]
+        if missing or not names:
+            return {"error": f"Mesh objects {missing} not found"}
+        if not palette:
+            return {"error": "several objects at once only with palette=True; bake detailed pictures one object at a time"}
+        if hp_obj_name:
+            return {"error": "palette=True takes flat colours; relief of a detailed mesh needs maps=[\"NORMAL\"] without palette"}
+        objs = [bpy.data.objects[n] for n in names]
+        shared = [o.name for o in objs if len(o.data.polygons) == 0]
+        if shared:
+            return {"error": f"{shared} have no faces"}
+        asset = asset_name or names[0]
+        tex_dir = Path(output_dir) if output_dir else Path(resolve_session_dir(asset)) / "textures"
+        tex_dir.mkdir(parents=True, exist_ok=True)
+        for o in objs:
+            if o.data.users > 1:  # linked copies would take the colours of the first one
+                o.data = o.data.copy()
+        return _bake_palette(objs, asset, tex_dir, int(samples), bool(apply))
     lp_obj = bpy.data.objects.get(lp_obj_name)
     if not lp_obj or lp_obj.type != 'MESH':
         return {"error": f"Low-poly mesh '{lp_obj_name}' not found"}
     hp_obj = bpy.data.objects.get(hp_obj_name) if hp_obj_name else None
     if hp_obj_name and (not hp_obj or hp_obj.type != 'MESH'):
         return {"error": f"High-poly mesh '{hp_obj_name}' not found"}
+    req_maps = [str(m).upper().replace(" ", "") for m in (maps or (["NORMAL", "AO"] if hp_obj else ["DIFFUSE", "ROUGHNESS"]))]
+    req_maps = [{"BASECOLOR": "DIFFUSE", "COLOR": "DIFFUSE", "EMISSION": "EMIT", "METAL": "METALLIC"}.get(m, m) for m in req_maps]
+    unknown = [m for m in req_maps if m not in _BAKE_SLOTS]
+    if unknown:
+        return {"error": f"unknown maps {unknown}", "maps": list(_BAKE_SLOTS)}
 
     if not lp_obj.data.uv_layers:
         kit_uv_unwrap(lp_obj.name, method="auto_seams", texture_size=int(texture_size))
 
-    if not lp_obj.data.materials:
-        mat = bpy.data.materials.new(name=f"MAT_{lp_obj.name}_Bake")
-        mat.use_nodes = True
-        lp_obj.data.materials.append(mat)
-    else:
-        mat = lp_obj.data.materials[0]
-        mat.use_nodes = True
-
-    nt = mat.node_tree
-    req_maps = [m.upper() for m in (maps or (["NORMAL", "AO"] if hp_obj else ["DIFFUSE", "ROUGHNESS"]))]
+    lp_mats = _bake_ready(lp_obj)
+    src_mats = _bake_ready(hp_obj) if hp_obj else lp_mats
     asset = asset_name or lp_obj.name
     if output_dir:
         tex_dir = Path(output_dir)
@@ -299,6 +505,7 @@ def kit_bake_maps(
     prev_engine = sc.render.engine
     prev_samples = getattr(sc.cycles, "samples", 64) if hasattr(sc, "cycles") else 64
     prev_device = getattr(sc.cycles, "device", "CPU") if hasattr(sc, "cycles") else "CPU"
+    prev_denoise = getattr(sc.cycles, "use_denoising", False) if hasattr(sc, "cycles") else False
     prev_s2a = sc.render.bake.use_selected_to_active
     prev_cage = sc.render.bake.cage_extrusion
     prev_ray = sc.render.bake.max_ray_distance
@@ -309,7 +516,7 @@ def kit_bake_maps(
         sc.render.engine = 'CYCLES'
         if hasattr(sc, "cycles"):
             sc.cycles.device = 'CPU'
-            sc.cycles.samples = max(1, int(samples))
+            sc.cycles.use_denoising = False  # a Blender built without a denoiser bakes black pictures with it
         b = sc.render.bake
         b.use_selected_to_active = bool(hp_obj is not None)
         b.cage_extrusion = float(cage_extrusion)
@@ -321,27 +528,65 @@ def kit_bake_maps(
         extra_sel = [hp_obj] if hp_obj is not None else None
         with atomic_context_guard(lp_obj, mode="OBJECT", extra_selected=extra_sel):
             for map_type in req_maps:
-                slot_label = {"DIFFUSE": "BaseColor", "NORMAL": "Normal", "AO": "AO", "ROUGHNESS": "Roughness", "EMIT": "Emission"}.get(map_type, map_type.title())
+                slot_label = _BAKE_SLOTS[map_type]
+                if hasattr(sc, "cycles"):  # only shadows are noisy
+                    sc.cycles.samples = max(64, int(samples)) if map_type == "AO" else max(1, int(samples))
                 img_name = f"T_{asset}_{slot_label}"
                 img = bpy.data.images.get(img_name)
                 if img is not None:
                     bpy.data.images.remove(img)
-                img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False)
                 is_color = map_type in ("DIFFUSE", "EMIT")
-                img.colorspace_settings.name = 'sRGB' if is_color else 'Non-Color'
+                img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False,
+                                          float_buffer=map_type == "EMIT")
+                img.colorspace_settings.name = 'sRGB' if is_color and map_type != "EMIT" else 'Non-Color'
 
-                tex_node = nt.nodes.new("ShaderNodeTexImage")
-                tex_node.name = f"_KIT_BAKE_{slot_label}"
-                tex_node.image = img
-                for n in nt.nodes:
-                    n.select = False
-                tex_node.select = True
-                nt.nodes.active = tex_node
+                holders = []
+                for mat in lp_mats:
+                    nt = mat.node_tree
+                    tex_node = nt.nodes.new("ShaderNodeTexImage")
+                    tex_node.name = f"_KIT_BAKE_{slot_label}"
+                    tex_node.image = img
+                    for n in nt.nodes:
+                        n.select = False
+                    tex_node.select = True
+                    holders.append((nt, tex_node, nt.nodes.active))
+                    nt.nodes.active = tex_node
 
-                bake_kwargs: Dict[str, Any] = {"type": map_type, "use_clear": True}
-                if map_type == "DIFFUSE":
+                put_back = _bake_show(src_mats, map_type) if map_type in ("DIFFUSE", "METALLIC", "EMIT") else None
+                bake_kwargs: Dict[str, Any] = {"type": "EMIT" if put_back else map_type, "use_clear": True}
+                if map_type == "METALLIC" and put_back is None:
+                    for nt, tex_node, _ in holders:
+                        nt.nodes.remove(tex_node)
+                    bpy.data.images.remove(img)
+                    continue
+                if map_type == "DIFFUSE" and put_back is None:
                     bake_kwargs["pass_filter"] = {'COLOR'}
-                bpy.ops.object.bake(**bake_kwargs)
+                try:
+                    bpy.ops.object.bake(**bake_kwargs)
+                finally:
+                    if put_back:
+                        put_back()
+                    for nt, tex_node, was in holders:
+                        nt.nodes.remove(tex_node)
+                        if was is not None:
+                            nt.nodes.active = was
+
+                row: Dict[str, Any] = {"map": map_type}
+                if map_type == "EMIT":  # lamps are brighter than a picture can hold: keep the colour, note the strength
+                    import numpy as np
+                    px = np.empty(len(img.pixels), dtype=np.float32)
+                    img.pixels.foreach_get(px)
+                    rgb = px.reshape(-1, 4)
+                    peak = max(1.0, float(rgb[:, :3].max()))
+                    lin = np.clip(rgb[:, :3] / peak, 0.0, 1.0)
+                    rgb[:, :3] = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.maximum(lin, 1e-9), 1 / 2.4) - 0.055)
+                    rgb[:, 3] = 1.0
+                    bpy.data.images.remove(img)
+                    img = bpy.data.images.new(name=img_name, width=int(texture_size), height=int(texture_size), alpha=False)
+                    img.colorspace_settings.name = 'sRGB'
+                    img.pixels.foreach_set(rgb.reshape(-1))
+                    img.update()
+                    row["strength"] = round(peak, 3)
 
                 out_file = tex_dir / f"{img_name}.png"
                 img.filepath_raw = str(out_file)
@@ -351,10 +596,9 @@ def kit_bake_maps(
                     img.pack()
                 except Exception:
                     pass
-                nt.nodes.remove(tex_node)
 
                 baked_files.append({
-                    "map": map_type,
+                    **row,
                     "image": img.name,
                     "color_space": img.colorspace_settings.name,
                     "path": str(out_file),
@@ -365,33 +609,60 @@ def kit_bake_maps(
         if hasattr(sc, "cycles"):
             sc.cycles.samples = prev_samples
             sc.cycles.device = prev_device
+            sc.cycles.use_denoising = prev_denoise
         sc.render.bake.use_selected_to_active = prev_s2a
         sc.render.bake.cage_extrusion = prev_cage
         sc.render.bake.max_ray_distance = prev_ray
         sc.render.bake.margin = prev_margin
 
-    return {
+    out = {
         "lp_object": lp_obj.name,
         "hp_object": hp_obj.name if hp_obj else None,
         "texture_size": int(texture_size),
         "maps": baked_files,
         "pass": bool(baked_files) and all(f["bytes"] > 0 for f in baked_files),
     }
+    if apply and out["pass"]:
+        mat = _bake_material(f"MAT_{asset}_Baked", baked_files)
+        for old in lp_mats:
+            if old is not mat:
+                old.use_fake_user = True  # the live version stays in the file
+        lp_obj["kit_live_materials"] = [m.name for m in lp_obj.data.materials if m is not None and m is not mat]
+        lp_obj.data.materials.clear()
+        lp_obj.data.materials.append(mat)
+        lp_obj.data.polygons.foreach_set("material_index", [0] * len(lp_obj.data.polygons))
+        out["material"], out["live_materials_kept"] = mat.name, list(lp_obj["kit_live_materials"])
+    elif not apply:
+        out["next"] = "apply=True puts a material made of these pictures on the object (needed before an export)"
+    return out
 
 
 def kit_add_gleam_effect(
     obj_name: Optional[str] = None,
     mode: str = "shader_sweep",
-    gleam_color: Tuple[float, float, float] = (0.85, 0.98, 1.0),
+    gleam_color: Any = (0.85, 0.98, 1.0),
     strength: float = 3.5,
     frame_start: int = 1,
     frame_end: int = 60,
     material_name: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """A band of light that runs over a surface (shader_sweep) or a star that flashes at its edge (starburst_mesh)."""
+    if mode not in ("shader_sweep", "starburst_mesh"):
+        return unknown_word("mode", mode, ("shader_sweep", "starburst_mesh"))
     obj = bpy.data.objects.get(obj_name) if obj_name else None
+    if obj_name and obj is None:
+        return {"error": f"object '{obj_name}' not found"}
+    if int(frame_end) <= int(frame_start):
+        return {"error": "frame_end must be after frame_start"}
+    try:
+        gleam_color = linear_rgb(gleam_color)
+    except ValueError as exc:
+        return {"error": str(exc)}
     if mode == "shader_sweep":
         if material_name:
-            mat = bpy.data.materials.get(material_name) or bpy.data.materials.new(name=material_name)
+            mat = bpy.data.materials.get(material_name)
+            if mat is None:
+                return {"error": f"material '{material_name}' not found", "valid": [m.name for m in obj.data.materials if m] if obj else sorted(m.name for m in bpy.data.materials)[:40]}
             mat.use_nodes = True
         elif obj is not None:
             if not obj.data.materials:
@@ -407,15 +678,20 @@ def kit_add_gleam_effect(
         nt = mat.node_tree
         bsdf = next((n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'), None)
         if not bsdf:
-            bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+            return {"error": f"{mat.name} has no Principled shader to light up (a toon or cel look): use mode='starburst_mesh'"}
+        for old in [n for n in nt.nodes if n.name.startswith("GleamSweep")]:  # a second call replaces the first sweep
+            nt.nodes.remove(old)
 
         tex_coord = nt.nodes.new("ShaderNodeTexCoord")
+        tex_coord.name = "GleamSweepCoord"
         mapping = nt.nodes.new("ShaderNodeMapping")
         mapping.name = "GleamSweepMapping"
         mapping.inputs["Rotation"].default_value = (0.0, math.radians(35.0), math.radians(25.0))
 
         sep_xyz = nt.nodes.new("ShaderNodeSeparateXYZ")
+        sep_xyz.name = "GleamSweepAxis"
         ramp = nt.nodes.new("ShaderNodeValToRGB")
+        ramp.name = "GleamSweepBand"
         ramp.color_ramp.interpolation = 'EASE'
         ramp.color_ramp.elements[0].position = 0.42
         ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
@@ -443,15 +719,26 @@ def kit_add_gleam_effect(
         return {"object": obj.name if obj else None, "material": mat.name, "mode": "shader_sweep", "frames": [frame_start, frame_end]}
 
     elif mode == "starburst_mesh":
-        base_loc = tuple(obj.location + Vector((0.0, -0.5, 0.8))) if obj else (0.0, -0.5, 0.8)
-        star_prefix = obj.name if obj else (material_name or "Scene")
+        if obj is None:
+            return {"error": "starburst_mesh needs obj_name: the star sits at that object's upper front edge"}
+        bpy.context.view_layer.update()
+        corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+        lo = Vector([min(c[i] for c in corners) for i in range(3)])
+        hi = Vector([max(c[i] for c in corners) for i in range(3)])
+        dims = hi - lo
+        big = max(max(dims), 1e-4)
+        name = f"FX_{obj.name}_GleamStar"
+        old = bpy.data.objects.get(name)
+        if old is not None:
+            bpy.data.objects.remove(old, do_unlink=True)
         res = kit_create_primitive(
-            name=f"FX_{star_prefix}_GleamStar",
+            name=name,
             shape="starburst_glint",
-            location=base_loc,
-            size=(0.45, 0.15, 0.45),
+            location=(hi.x - 0.18 * dims.x, lo.y - 0.06 * big, hi.z - 0.18 * dims.z),
+            size=(0.4 * big, 0.035 * big, 0.4 * big),
             segments=4,
-            parent_name=obj.name if obj else None,
+            origin_at_bottom=False,
+            parent_name=obj.name,
         )
         star_obj = bpy.data.objects.get(res["object"])
         mat = bpy.data.materials.new(name=f"MAT_{star_obj.name}")
@@ -479,8 +766,6 @@ def kit_add_gleam_effect(
         star_obj.keyframe_insert(data_path="scale", frame=int(frame_end))
         star_obj.keyframe_insert(data_path="rotation_euler", frame=int(frame_end))
         return {"object": star_obj.name, "mode": "starburst_mesh", "frames": [frame_start, mid_f, frame_end]}
-
-    return {"error": f"Unknown gleam mode '{mode}'"}
 
 
 surface_add_gleam_effect = kit_add_gleam_effect

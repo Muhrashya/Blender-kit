@@ -1,7 +1,7 @@
 """
-Unit & Integration Test Suite for blender-kit v4.2:
-- All 38 native handlers & 41 FastMCP tools (exact parameter parity)
-- Server-side Skill Gateway (22 skills, EN/ID intent routing, strict gating, stage_token)
+Unit & Integration Test Suite for blender-kit v4.4:
+- All 51 native handlers & 54 FastMCP tools (exact parameter parity)
+- Server-side Skill Gateway (28 skills, EN/ID intent routing, strict gating, stage_token)
 - Tokenized 5-role swarm leases (anti-spoofing, escalation block, prefix conflict guard, Swarm Board)
 - Real localhost TCP socket multi-client round-trip test against BlenderKitServer
 - Optional Meshy AI & Tripo AI disabled-by-default safety checks
@@ -13,6 +13,7 @@ import concurrent.futures
 import inspect
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -80,8 +81,8 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
         skill_gateway.set_gateway_mode("strict")
         skill_gateway.complete_stage()
 
-    def test_all_38_handlers_and_legacy_aliases_registered(self):
-        self.assertEqual(len(NATIVE_HANDLER_MAP), 38)
+    def test_all_45_handlers_and_legacy_aliases_registered(self):
+        self.assertEqual(len(NATIVE_HANDLER_MAP), 51)
         for req in (
             "kit_session_manage", "kit_checkpoint", "kit_create_primitive",
             "kit_bmesh_edit", "kit_subd_and_loops", "kit_compile_target",
@@ -93,6 +94,7 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
             "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_execute_code",
             "kit_ai_status", "kit_generate_3d_start", "kit_generate_3d_status", "kit_generate_3d_import",
             "kit_sculpt", "kit_theme_look", "kit_object_motion",
+            "kit_scene_scatter", "kit_light_rig", "kit_camera_shot", "kit_sim", "kit_hair", "kit_face", "kit_render_output",
         ):
             self.assertIn(req, NATIVE_HANDLER_MAP)
         for alias in (
@@ -103,7 +105,7 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
 
     def test_skill_gateway_routing_and_strict_enforcement(self):
         ls = skill_gateway.list_skills()
-        self.assertEqual(ls["count"], 22)
+        self.assertEqual(ls["count"], 28)
 
         # Intent classification (English & Indonesian)
         self.assertEqual(skill_gateway.classify_intent("unwrap UV seams and bake normal map")["skill"], "blender-uv-bake")
@@ -241,7 +243,7 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
             self.assertEqual(r_info["status"], "success")
             self.assertEqual(r_info["result"]["protocol_version"], addon.PROTOCOL_VERSION)
             self.assertEqual(r_info["result"]["gateway_mode"], "balanced")
-            self.assertEqual(r_info["result"]["handler_count"], 38)
+            self.assertEqual(r_info["result"]["handler_count"], 51)
             self.assertEqual(r_ai["status"], "success")
             self.assertFalse(r_ai["result"]["meshy"]["enabled"])
             self.assertFalse(r_ai["result"]["tripo"]["enabled"])
@@ -304,7 +306,7 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
                         kit = c.args[0].value
                 tools[node.name] = (params, kit)
 
-        self.assertEqual(len(tools), 41, f"Expected 41 FastMCP tools, got {len(tools)}")
+        self.assertEqual(len(tools), 54, f"Expected 54 FastMCP tools, got {len(tools)}")
         for tname, (tparams, kit_name) in tools.items():
             if kit_name is None:
                 continue  # local Skill Gateway tool
@@ -313,9 +315,24 @@ class TestV4StandaloneAddonAndGateway(unittest.TestCase):
             missing = h_params - tparams
             self.assertEqual(missing, set(), f"Tool '{tname}' missing handler params: {missing}")
 
+    def test_numbers_in_the_texts_are_right(self):
+        """README, package.json and the setup guide state how many skills and tools there are."""
+        skills = len(list((ROOT / "skills").glob("*/SKILL.md")))
+        tools = len(re.findall(r"^@mcp\.tool\(\)", (MCP_DIR / "__init__.py").read_text(encoding="utf-8"), re.M))
+        for rel in ("README.md", "package.json", ".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", "skills/blender-setup/references/mcp-setup.md"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for m in re.finditer(r"\b(\d+)(?:\*\*)? (skills|MCP tools)\b", text):
+                self.assertEqual(int(m.group(1)), skills if m.group(2) == "skills" else tools, f"{rel}: {m.group(0)}")
+
+    def test_offline_bundle_has_every_handler(self):
+        bundle = (ROOT / "skills" / "blender-setup" / "templates" / "scripts" / "blender_kit_ops.py").read_text(encoding="utf-8")
+        for name in NATIVE_HANDLER_MAP:
+            self.assertIn(f'"{name}": {name},', bundle)
+            self.assertIn(f"\ndef {name}(", bundle)
+
     def test_addon_handler_registration_list(self):
         keys = addon.install_native_handlers_on_running_server()
-        self.assertEqual(len(keys), 38)
+        self.assertEqual(len(keys), 51)
 
 
 if __name__ == "__main__":

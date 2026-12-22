@@ -1,47 +1,56 @@
 ---
 name: blender-material
-description: "Use when creating, baking, or fixing materials, declarative shader/geometry/compositor node graphs, zero-bleed per-facet palette atlases, animated gleam sweeps, emissive glow, transparency modes, and PBR texture slots."
+description: "Use when something in Blender needs a surface or a look - metal, wood, stone, glass, water, skin, cloth, food, plastic, rust, dirt, wear, glow - or a theme look (cartoon, anime, comic, pixel, low poly), colours, transparency, gleam, shader or compositor node graphs, or textures that another program can read. Triggers: material, texture, color, shader, glass, metal, warna, bahan, tekstur."
 ---
-# Material (declarative node graphs, exportable PBR, zero-bleed facet atlas & gleam)
+# Material (real surfaces, theme looks, files)
 
 ## Requires
-UVs done (blender-uv-bake) or standalone Phase 1 swarm material lease (`MAT_<Asset>_*`). `docs/blender/engine.md` Materials rows (workflow, channel packing, normal map convention, color spaces, transparency).
+The object at real size with applied scale. `docs/blender/theme.md`. UVs (blender-uv-bake) only for painted or baked textures. For a file: `docs/blender/engine.md` Materials rows.
 
 ## Inputs
-`target_mode` (`game_realtime` | `film_cinematic` | `dual_cage`) | Theme rows Materials and textures, Shading, Outlines, Colour of `docs/blender/theme.md` (palette, procedural node graph, PBR, toon ramp or cel) | list of materials from `ref-analysis.md` section 6 | gleam/glow/transparency needs.
+Object names | what each part is made of | theme | colours (hex from the reference, `ref-analysis.md` section 6) | closest view | stays in Blender or leaves as a file.
 
 ## Steps
-1. DECISIONS: if `state.md` has not locked surface choices (`Q1: Surface workflow — Declarative Node Graph (node_graph_build) vs Zero-Bleed Per-Facet Palette Atlas vs Baked PBR Maps`, `Q2: Add animated gleam/shimmer sweep or compositor glare?`), decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
-2. LIST materials: one per surface type (`MAT_<Asset>_<Part>`); merge identical ones to minimize draw calls. In Swarm Phase 1, author standalone `MAT_<Asset>_*` datablocks (`obj_name=None, material_name="MAT_..."`) before binding at the Phase 2 Assembly Barrier.
-3. THEME LOOK: `look_apply_theme(theme=<brief.md Theme or config.md theme>, obj_names=[...])` builds themed copies of the materials (PBR, painted, flat, 3-step toon, 2-tone cel with rim, halftone), keeps textures, adds the inverted-hull outline the theme asks for, and sets render settings; `action="check"` reports what is missing, `action="remove"` restores the originals. A custom theme passes its `based_on` theme. Colour changes: `material_recolor` (hue, tint, replace) or `look_apply_theme(color=[r, g, b])`.
-4. BUILD MATERIALS NATIVELY (`blender-kit-mcp` / `docs/blender/scripts/blender_kit_ops.py`):
-   - **Preset PBR (`material_apply_preset` / `kit_material_preset`):** build `metal_steel`, `gold_trim`, `wood_warm`, `stone_slate`, `crystal_glow`, `foliage_leaf`, or `stylized_pbr` using version-safe Principled BSDF sockets.
-   - **Declarative Shader, Geometry Nodes & Compositor DAGs (`node_graph_build` / `kit_node_graph_build`):** construct multi-node graphs using semantic socket aliases (`base_color`, `roughness`, `metallic`, `specular`, `emission`, `transmission`, `coat`, `normal`) or built-in macros (`"triplanar_pbr"`, `"edge_cavity_wear"`, `"subd_micro_displacement"`, `"gn_surface_scatter"`, `"gn_curve_profile_sweep"`, `"comp_cinematic_glare_grade"`).
-   - **Zero-Bleed Facet Atlas (for low-poly / repaired AI meshes):** pack each triangle into its own padded cell (`2048x2048` with `>= 6px` inner padding) using the palette from `ref-analysis.md` so `bleed_faces == 0`.
-5. GLEAM & EMISSIVE:
-   - If requested, call `surface_add_gleam_effect` (`kit_add_gleam_effect` in `docs/blender/scripts/blender_kit_ops.py`) with `mode="shader_sweep"` or `mode="starburst_mesh"`.
-6. TRANSPARENCY & NAMES: pick the mode `engine.md` lists (`opaque` / `cutout` / `blend`, default `opaque`). Name materials `MAT_<Asset>_<Part>` and textures `T_<Asset>_<Slot>`. Pack modified images (`img.pack()`).
-7. VISUAL & BLEED AUDIT: run `docs/blender/scripts/audit_naming.py` and `audit_run_isolated(audit_type="visual_match")` (`docs/blender/scripts/audit_visual_match.py`); capture `look(mode="angles", shading="material")` (and `shading="rendered"` for `film_cinematic`).
+1. LIST the parts and say what each is made of ("legs: old oak; seat: red leather"). One material per kind of surface: `MAT_<Asset>_<Part>`. Same surface = same material.
+   A picture shows the design? Then its drawing is the paint: `ref_trace(asset_name="Knight")`, `material_from_ref(objects=[...all parts...], asset_name="Knight")`: colours, rims, emblems and shades from the picture in one crisp texture (blender-ref step 8), checked with `ref_compare_look`. Steps 2-4 only for what no picture shows.
+2. THEME DECIDES THE WAY:
+   | Theme | Way |
+   |---|---|
+   | realistic, stylized | step 3, then `look_apply_theme(action="check")` |
+   | lowpoly, voxel, pixel | flat colours or a small palette: `material_apply_preset(preset="stylized_pbr", base_color="#C0392B", secondary_color="#C0392B")`, then step 4 |
+   | cartoon, anime, comic | flat base colours first, then step 4 turns them into toon, cel or halftone shading with outlines |
+3. REAL SURFACES: `material_apply_preset(obj_name="SM_Table", preset="wood_warm", wear=0.4, dirt=0.3)`. 58 surfaces with pattern, relief and roughness in real size (`preset="list"`, table and tricks: `references/surfaces.md`). `base_color` recolours any of them, `scale` changes the pattern, `slot` picks one of several materials. Light panels, emblems, magic: `preset="glow"` shows exactly its colour; the shine round it is `render_output(action="setup", glow=0.4)`.
+4. THEME LOOK: `look_apply_theme(theme=<theme>, obj_names=[...])`: PBR, painted, flat, 3-step toon, 2-tone cel with rim, halftone, plus outline and render settings; `action="check"` says what is missing, `action="remove"` brings the originals back. A custom theme passes its `based_on` theme.
+5. CHANGE COLOURS later: `material_recolor` (hue, tint, replace, split by colour).
+6. SOMETHING SPECIAL: `node_graph_build` with own nodes or the macros "triplanar_pbr", "edge_cavity_wear", "subd_micro_displacement", "gn_surface_scatter", "gn_curve_profile_sweep", "comp_cinematic_glare_grade". Gleam: `surface_add_gleam_effect`.
+7. LOOK in the real light: `look(shading="rendered")`, close and from the shot camera. Compare with the reference: colour, how sharp the reflections are, size of the pattern. Change one value at a time.
+8. LEAVES BLENDER? `bake_maps(lp_obj_name="SM_Table", maps=["DIFFUSE", "ROUGHNESS", "METALLIC", "NORMAL"], apply=true)`: one material made of pictures that every program reads; the live one stays in the file. Flat colours: `bake_maps(lp_obj_name=[...], palette=true, apply=true)`, one tiny picture for the whole model. Details: `references/pbr-minimum.md`.
+9. AUDIT: names with `audit_run_isolated(audit_type="naming")`; palette pictures with `audit_type="visual_match"` (`bleed_ratio`), painted ones by looking.
 
 ## Hard rules
 | Rule | Detail |
 |---|---|
-| Zero UV bleed | `audit_visual_match.py` must report `bleed_ratio <= 0.05` (`0` intra-triangle bleed for facet atlases) |
-| Target-aware export | `game_realtime` exports Principled BSDF + baked image nodes (`references/pbr-minimum.md`); `film_cinematic` supports live procedural `node_graph_build` trees |
-| Version-safe sockets | Always resolve sockets via `node_graph_build` aliases or `[i.name for i in bsdf.inputs]`; never hardcode Blender 3.x socket names |
-| Color spaces | base color sRGB; all data maps Non-Color |
-| No noisy normal maps on flat low-poly | disconnect corrupt normal/metallic maps on flat-shaded low-poly meshes |
+| Say the stuff, not the colour | "brown" is not a material; decide wood, leather, rust or bread first |
+| Nothing is one flat value | realistic: colour, roughness and relief all vary a little; toon and flat themes: clean colours |
+| Roughness carries realism | fingerprints, dust and wear change roughness more than colour |
+| Real brightness | base colours between #1E1E1E and #EBEBEB; pure black and white look false |
+| Metal is 0 or 1 | half-metal only for dirt on metal and car paint |
+| Colour spaces | base colour sRGB; every other map Non-Color |
+| Files | procedural surfaces are baked before export; no glass or skin shader travels without loss: say so |
 
 ## Done when
-Every material is valid for `target_mode`; `audit_visual_match.py` passes with zero missing-texture blotches; names pass `audit_naming.py`; `look` multi-angle screenshots saved.
+Every part has its surface; the rendered close view matches the reference or the brief; no white, black or stretched patches; the theme check passes; for files the baked maps exist and are applied.
 
 ## On fail
 | Failure | Action |
 |---|---|
-| Unknown socket error from `node_graph_build` | read the returned `Valid inputs/outputs` list and re-call `node_graph_build` |
-| Intra-triangle color bleed or white occlusion patches | repack into per-facet padded UV cells and fill from `ref-analysis.md` palette |
-| Dark/inverted facet shading | clear `custom_normal` attribute, set `use_smooth = False` (low-poly) or `True` (SubD), disconnect corrupt normal map |
-| Missing textures after export | run `img.pack()` and save images to `<session_dir>/assets/<asset>/textures/` |
+| Colours are not those of the picture | `ref_compare_look` names the places; paint from the picture instead of choosing by eye; light `preset="painted"`, view "Standard" |
+| Looks like plastic | more roughness variation, `wear=0.3`, `dirt=0.3`, a softer key light, right pattern size |
+| Metal or glass is black | nothing to mirror: sky or lamps with `scene_light_rig(hdri="studio")` |
+| Pattern too big or small | object not at real size, or `scale=` |
+| Grain runs the wrong way | it follows the longest side: model planks as separate boards |
+| Unknown surface | take the nearest one, change `base_color` and `roughness`, or step 6 |
+| Dark facets | `custom_normal` data from an import: clear it, set the shading again |
 
 ## Next
-blender-rig (deforming) or blender-qa.
+blender-rig (moving things), blender-light, or blender-qa.

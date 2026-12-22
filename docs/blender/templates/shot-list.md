@@ -1,21 +1,29 @@
-# Shot list: <scene or showcase name>
+# Shot list: <film, scene or showcase name>
 
-One row per shot. Written by blender-camera before building rigs. Every move needs a Purpose.
+One row per shot, written before the cameras. Every move needs a purpose. Frames follow each other without holes.
 
-scene_fps:            aspect:            lens_unit: mm            engine_profile:
+fps:            picture shape:            theme:            mood:            total seconds:
 
-| Shot | Scene | Purpose (story beat / showcase goal) | Size | Angle | Movement | Lens mm | Rig objects | Frames (start-end) | Duration s | Subject | Notes |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| 01 | | | | | | | CAM_01 | | | | |
+| Shot | Beat | Purpose (what the viewer must see or feel) | Subject | Size | Angle | Side | Move | Lens mm | Frames (start-end) | Seconds | Moves in the picture (body, object, weather) | Transition in |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 01 | | | | | | | | | 1- | | | fade |
 
-## Engine recipe (when the camera animation is rebuilt in the engine)
-- FOV convention (vertical or horizontal, from engine.md Camera rows):
-- Camera path and timing (positions, durations, easing):
-- Cinematic tool used in the engine (engine.md Camera rows, UNVERIFIED if unknown):
+## Sound notes (for whoever adds it later; the kit makes no sound)
+| Shot | Sound idea | At frame |
+|---|---|---|
+
+## Seen and changed
+| Round | What the user said about the storyboard | Shots changed |
+|---|---|---|
 
 ## Audit results
-| Shot | audit_camera pass | roll_deg | subject frame fraction | duration s | speed m/s |
+| Shot | pass | subject share of the picture | horizon deg | speed m/s | note |
 |---|---|---|---|---|---|
+
+## Rebuild elsewhere (only when the camera animation leaves Blender)
+- Field of view: vertical or horizontal (engine.md Camera rows):
+- Path and timing (positions, seconds, easing):
+- Tool in the other program (UNVERIFIED if unknown):
 
 ## Open assumptions
 -

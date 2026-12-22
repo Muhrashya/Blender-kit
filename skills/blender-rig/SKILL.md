@@ -1,50 +1,55 @@
 ---
 name: blender-rig
-description: "Use when rigging a mesh for game_realtime or film_cinematic - declarative armature creation (rig_build_armature), bone hierarchies, IK/FK and bone constraints, analytical ENVELOPE_KDTREE or AUTO_HEAT skin weights, influence limits, and test poses."
+description: "Use when a character, creature, robot or any thing with joints must bend or be posed in Blender - bones, hierarchy, IK, constraints, skin weights, weight limits, test poses, control bones - for film animation or an exported skeleton. Triggers: rig, bones, armature, skeleton, weights, IK, tulang."
 ---
-# Rig (declarative armature, IK/constraints & deterministic skin weights)
+# Rig (skeleton, weights, controls)
 
 ## Requires
-Mesh with `state.md` topology = PASS (or `Landmark Graph` coordinates in Swarm Phase 1). Hands done (characters). `docs/blender/engine.md` Rig rows (skeleton type, bone naming, influences, max bones) when the rig leaves Blender. `docs/blender/theme.md` row Rig and hands (stretchy bones for cartoon squash and stretch, rigid weights for voxel, face shape keys for anime). Transforms applied.
+A finished mesh, scale applied, front to -Y, arms a little away from the body, legs apart. Topology with loops at the joints (blender-topology) when it is seen close. Hands done (characters). `docs/blender/theme.md` row Rig and hands. `docs/blender/engine.md` Rig rows only when the skeleton leaves Blender.
 
 ## Inputs
-Rig type (humanoid / quadruped / mech-prop) -> read ONE file from `variants/`. `target_mode` (`game_realtime` max 4 influences vs `film_cinematic` max 8 influences + bendy bones).
+Kind -> read ONE file from `variants/`: humanoid.md, quadruped.md, mech-prop.md | what it will do (walks only, acts in close-ups, is exported) | `target_mode` (weight limit 4 for real-time files, 8 for film).
 
 ## Steps
-1. DECISIONS: if `state.md` has not locked rigging choices (`Q1: Weight binding mode — Analytical ENVELOPE_KDTREE vs AUTO_HEAT vs RIGID_BONE`, `Q2: IK & Constraint setup`), decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
-2. PRE-CHECK: in single-agent or Phase 2 mode, run `audit_run_isolated(audit_type="topology")` (`docs/blender/scripts/audit_topology.py`). Joint-zone pole/tri counts must be 0.
-3. BUILD ARMATURE & CONSTRAINTS NATIVELY (`rig_build_armature` / `kit_rig_build_armature` in `docs/blender/scripts/blender_kit_ops.py`):
-   - Pass `armature_name="ARM_<Asset>"`, `bones=[{name, head, tail, roll_deg, parent, use_connect, use_deform, bbone_segments}]` placed at exact `Landmark Graph` / measured joint centers with symmetric `.L` / `.R` names and single root bone.
-   - Pass `constraints=[{bone, type: "IK"|"COPY_ROTATION"|"DAMPED_TRACK"|"LIMIT_ROTATION"|"STRETCH_TO", target_obj, subtarget, chain_count, pole_target, pole_subtarget, pole_angle_deg, influence}]`.
-   - In Swarm Phase 1, pass `bind_meshes=[]` so `ARM_<Asset>` is authored without touching `SM_*` meshes.
-4. SKIN & BIND WEIGHTS (Phase 2 Assembly or Single-Call):
-   - Call `rig_build_armature` with `bind_meshes=[{mesh_name, bind_mode: "ENVELOPE_KDTREE"|"AUTO_HEAT"|"RIGID_BONE", max_influences: 4 (game) or 8 (film)}]`.
-   - `ENVELOPE_KDTREE` computes analytical bone-segment distances, normalizes weights to `1.0`, and caps influences automatically even on multi-part non-manifold meshes where `AUTO_HEAT` fails.
-5. HANDS: apply the weight ramps from `docs/blender/reference/hand-topology.md` section 8.
-6. TEST POSES & VISUAL CHECK: test 3 poses per joint (`references/weights.md` section 4) and capture `look(mode="angles", shading="material")` + `shading="xray"`.
-7. AUDIT: run `audit_run_isolated(audit_type="rig", armature_name="ARM_<Asset>", target_mode=target_mode)` (`docs/blender/scripts/audit_rig.py`) and `docs/blender/scripts/audit_naming.py`.
+1. KIND:
+   | Figure | Way |
+   |---|---|
+   | person, avatar, robot with two legs | `rig_build_armature(armature_name="ARM_Hero", preset="humanoid", bind_meshes=["SM_Hero"])` |
+   | dog, horse, cat, dragon on four legs | the same with `preset="quadruped"` |
+   | wings on any of them (angel, dragon, bird) | add `bones=[...]`: wing_01.L from the shoulder blade to the wrist, wing_02.L to the tip, parent spine_03, the same with .R; then `motion_type="fly"` |
+   | armour, robot, doll built from separate parts | `bones=[...]` or a preset, every part with its own bone: `bind_mode="RIGID_BONE"`, bind first, join afterwards |
+   | snake, tail, tentacle, cape | `bones=[...]`: a chain along the middle line, one bone per 1.5 x thickness |
+   | machine, door, toy with hard parts | `bones=[...]` with the head on the hinge, `bind_mode="RIGID_BONE"` per part |
+   | only slides, turns, bounces | no rig: `anim_object_motion` |
+2. PRESET: it measures the mesh (crotch, knees, shoulders, elbows, neck) at any size and style and reports `measured` and `assumed`. Several meshes (body, clothes, shoes, the parts of a robot): name them all. Skin, cloth and one-piece bodies bend softly; closed pieces that sit on one bone (a robot's forearm, a helmet, a button) stay stiff by themselves and are listed in `stiff_parts`. Every bound mesh becomes a child of the skeleton, so moving the skeleton moves the figure.
+3. LOOK: `look(mode="angles", views=["front", "right"], shading="xray")`: every joint in the middle of its limb? Move single ones with a second call: `bones=[{"name": "forearm.L", "head": [...], "tail": [...]}]` together with the preset.
+4. RIGID THINGS that are not where you want them (sword, eyes, a robot's trunk that must not bend): `bind_meshes=[{"mesh_name": "SM_Sword", "bind_mode": "RIGID_BONE", "bone": "hand.R"}]`.
+5. FINGERS: bones per `variants/humanoid.md`, weights per `docs/blender/reference/hand-topology.md` section 8.
+6. CONTROLS (only for hand animation by a person, or special cases): `constraints=[{"bone": "calf.L", "type": "IK", ...}]`; poses and walks from `anim_pro_motion` need no IK: it solves feet and hands itself.
+7. TEST POSES: `anim_pro_motion(motion_type="poses", poses=[...])` with arms up, deep crouch, twist; `look(mode="frames")`. Details: `references/weights.md` section 4.
+8. AUDIT: `audit_run_isolated(audit_type="rig", armature_name="ARM_Hero", target_mode=...)` (`docs/blender/scripts/audit_rig.py`), `docs/blender/scripts/audit_naming.py`.
 
 ## Hard rules
 | Rule | Detail |
 |---|---|
 | One root bone | and a single armature object `ARM_<Asset>` |
-| Native context-free build | Use `rig_build_armature` (`kit_rig_build_armature`) so `EditBone` creation and weight binding are guarded by `atomic_context_guard` |
-| Naming | `engine.md` rules first; else variant file names with `.L` / `.R` |
-| Rest pose | the pose the mesh was modeled in; never skin in a different pose |
-| Influences | `<= 4` for `game_realtime` (or `engine.md` limit); `<= 8` for `film_cinematic` |
-| Weights | normalized (`sum == 1.0`), `unweighted_verts == 0` |
+| Names | pelvis, spine_01.., neck, head, clavicle, upperarm, forearm, hand, thigh, calf, foot, toe with `.L` / `.R`; other programs' usual names are understood too; engine.md rules first when it is exported |
+| Rest pose | the pose the mesh was modeled in; never bind in a posed state |
+| Weights | sum 1, no vertex without weight, <= 4 influences for real-time files, <= 8 for film |
 | Scale | armature scale 1, rotation applied |
+| Before hair and faces | bind first, then blender-hair and blender-face |
 
 ## Done when
-`audit_rig.py` / `audit_run_isolated(audit_type="rig")` pass; test pose `look` screenshots show no tears or collapse; weights normalized; `state.md` updated.
+The rig audit passes; the test poses show no tears, no collapsed joints, no part that follows the wrong bone; `state.md` updated.
 
 ## On fail
 | Failure | Action |
 |---|---|
-| `AUTO_HEAT` solver fails on disconnected parts | switch `bind_mode` to `"ENVELOPE_KDTREE"` or `"RIGID_BONE"` in `rig_build_armature` |
-| Collapse or pinch at a joint | blender-diagnose row D -> blender-topology-fix (joint loops) |
-| Too many influences | re-run `rig_build_armature` with `max_influences=4` |
-| Candy-wrapper forearm | twist bones (`variants/humanoid.md` section 3) |
+| Preset puts joints wrong | figure not facing -Y, legs or arms touching, a robe: fix the pose of the mesh or give those bones yourself |
+| A part follows the wrong bone | bind it alone with `bind_mode="RIGID_BONE"`, or edit the vertex group |
+| Joint collapses or pinches | blender-diagnose table D -> joint loops (blender-topology-fix) |
+| Clothes cut through the body | bind both to the same skeleton; delete the hidden skin; else cloth in blender-vfx-sim |
+| Forearm twists like a candy wrapper | twist bones (`variants/humanoid.md` section 3) |
 
 ## Next
-blender-animate (clips) or blender-qa -> blender-export.
+blender-animate; then blender-qa.

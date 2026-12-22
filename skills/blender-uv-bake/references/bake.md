@@ -6,7 +6,7 @@ Contents: 1 introspection | 2 setup | 3 run | 4 verify | 5 common artifacts
 ```python
 import bpy
 print(bpy.app.version_string)
-print([i.identifier for i in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items])   # confirm CYCLES exists
+bpy.context.scene.render.engine = 'CYCLES'   # baking needs Cycles; the enum list does not show it, setting it does
 print([p.identifier for p in bpy.types.BakeSettings.bl_rna.properties])                          # confirm the settings below
 ```
 
@@ -14,6 +14,7 @@ print([p.identifier for p in bpy.types.BakeSettings.bl_rna.properties])         
 ```python
 sc = bpy.context.scene
 sc.render.engine = 'CYCLES'
+sc.cycles.use_denoising = False       # builds without a denoiser bake black pictures otherwise
 b = sc.render.bake
 b.use_selected_to_active = True      # HP selected, LP active
 b.cage_extrusion = 0.02              # meters [START]; raise if rays miss the HP
@@ -31,7 +32,7 @@ bpy.ops.object.select_all(action='DESELECT')
 hp.select_set(True); lp.select_set(True)
 bpy.context.view_layer.objects.active = lp
 bpy.ops.object.bake(type='NORMAL')
-img.filepath_raw = '//blender-out/Name/textures/T_Name_Normal.png'; img.file_format = 'PNG'; img.save()
+img.filepath_raw = r'<session_dir>/assets/Name/textures/T_Name_Normal.png'; img.file_format = 'PNG'; img.save()
 ```
 AO: `type='AO'` into its own image (Non-Color). Report the file path and bytes.
 

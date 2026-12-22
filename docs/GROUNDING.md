@@ -4,7 +4,7 @@ The full rules are in `skills/blender-setup/templates/ground-rules.md` (copied t
 In one table:
 | Never | Instead |
 |---|---|
-| invent engine limits | read engine.md; unknown = UNVERIFIED |
+| invent the limits of another program | read engine.md; unknown = UNVERIFIED |
 | guess an operator argument | introspect `get_rna_type().properties` |
 | estimate a triangle count | run audit_mesh.py |
 | claim "done" | show the audit JSON numbers |

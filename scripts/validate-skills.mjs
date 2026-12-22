@@ -45,6 +45,12 @@ for (const name of skillNames) {
   const fm = frontmatter(text);
   if (!fm) { err(`${name}: frontmatter missing`); continue; }
   if (fm.name !== name) err(`${name}: frontmatter name "${fm.name}" != folder`);
+  // an unquoted value with ": " or " #" is not valid YAML: strict agents then ignore the whole skill (blender-setup 4.1-4.3 had this)
+  for (const line of text.split("---\n")[1].split("\n")) {
+    const m = line.match(/^[a-z_-]+:\s+(.*)$/i);
+    if (m && !/^["']/.test(m[1]) && /: | #/.test(m[1])) err(`${name}: frontmatter value needs quotes (it contains ": " or " #"): ${m[1].slice(0, 60)}...`);
+    if (m && m[1].startsWith('"') && !/^"(?:[^"\\]|\\.)*"\s*$/.test(m[1])) err(`${name}: frontmatter quotes do not close: ${m[1].slice(0, 60)}...`);
+  }
   if (!fm.description) err(`${name}: description missing`);
   else {
     if (!/^use (when|for)/i.test(fm.description)) err(`${name}: description must start with "Use when" or "Use for"`);
@@ -164,16 +170,16 @@ for (const m of routes.matchAll(/\bblender-[a-z0-9-]+\b/g)) if (!skillNames.incl
   }
 }
 
-// skills are not tied to an engine: only the export profiles in templates/engines/ may name one
+// skills are not tied to a game engine: no file may name one, export profiles included (a user's own profile lives in their project)
 {
-  const ENGINE_NAMES = /\b(roblox|unity|unreal|godot|three\.js|threejs)\b/i;
-  const engineDir = path.join("skills", "blender-setup", "templates", "engines");
+  const ENGINE_NAMES = /\b(roblox|unity|unreal|godot|three\.js|threejs|web-three)\b/i;
+  const allowedProfiles = new Set(["_template.md", "generic-gltf.md", "film-subd.md"]);
+  for (const f of fs.readdirSync(engDir)) if (!allowedProfiles.has(f)) err(`engines/${f}: the kit ships only general profiles (${[...allowedProfiles].join(", ")})`);
   for (const f of walkAll(skillsDir).filter((p) => /\.(md|py)$/.test(p) && !p.includes("__pycache__"))) {
     const rel = path.relative(root, f);
-    if (rel.startsWith(engineDir)) continue;
     const t = fs.readFileSync(f, "utf8");
     const m = t.match(ENGINE_NAMES);
-    if (m) err(`${rel}: names the engine "${m[0]}" (skills stay engine-neutral; engine facts go in templates/engines/)`);
+    if (m) err(`${rel}: names the engine "${m[0]}" (skills stay neutral)`);
   }
 }
 

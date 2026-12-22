@@ -1,5 +1,5 @@
 """
-1-Click Add-on Installer and Blender 4.2+ Extension ZIP Builder for blender-kit v4.3.
+1-Click Add-on Installer and Blender 4.2+ Extension ZIP Builder for blender-kit v4.4.
 Usage:
   blender-kit-mcp build-addon [output.zip]
   blender-kit-mcp install-addon [--blender-version 5.3]
@@ -17,9 +17,9 @@ HANDLERS_DIR = PKG_DIR / "handlers"
 
 BLENDER_MANIFEST_TOML = """schema_version = "1.0.0"
 id = "blender_kit_addon"
-version = "4.3.0"
-name = "Blender-Kit v4.3 Standalone MCP, Swarm & AI Extensions"
-tagline = "Standalone MCP server with 38 native handlers, Skill Gateway, 5-role Swarm leases, Vision look & optional Meshy/Tripo"
+version = "4.4.0"
+name = "Blender-Kit v4.4 Standalone MCP, Swarm & AI Extensions"
+tagline = "MCP server with 51 native handlers for objects, scenes, films, plus skill gateway and picture checks"
 maintainer = "blender-kit"
 type = "add-on"
 blender_version_min = "4.0.0"

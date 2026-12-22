@@ -1,5 +1,5 @@
 """
-Session Vault, Datablock Lease Table, and Atomic Context Guard for blender-kit v3.0.
+Session Vault, Datablock Lease Table, and Atomic Context Guard for blender-kit v4.4.
 Resolves OS App-Data session paths keyed to scene UUID, mirrors state into
 bpy.data.texts[".blender_kit_session"], seeds template config files in zero-footprint
 mode, enforces 5-role swarm datablock leases, and guards unavoidable EDIT-mode calls.
@@ -19,6 +19,36 @@ try:
     import bpy
 except ImportError:
     bpy = None  # Allows unit testing under standard python3 with mock fixtures
+
+TARGET_MODES = ("game_realtime", "film_cinematic", "dual_cage")
+
+
+def unknown_word(what: str, word: Any, valid) -> Dict[str, Any]:
+    """The answer for a word no tool knows: never a silent default, always the words that work."""
+    return {"error": f"unknown {what} '{word}'", "valid": [str(v) for v in valid]}
+
+
+def display_rgb(value: Any) -> tuple:
+    """'#RRGGBB', '#RGB' or [r, g, b] in 0-1 -> three display (sRGB) values; a word like 'blue' is an error."""
+    if isinstance(value, str):
+        h = value.strip().lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) != 6 or any(c not in "0123456789abcdefABCDEF" for c in h):
+            raise ValueError(f"colour '{value}' is not '#RRGGBB' or [r, g, b]")
+        return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    if not isinstance(value, (list, tuple)) or len(value) < 3:
+        raise ValueError(f"colour {value!r} is not '#RRGGBB' or [r, g, b]")
+    return tuple(float(c) for c in value[:3])
+
+
+def linear_rgb(value: Any) -> tuple:
+    """'#RRGGBB' (as picked on a screen) or [r, g, b] (already linear) -> linear RGB."""
+    rgb = display_rgb(value)
+    if not isinstance(value, str):
+        return rgb
+    return tuple(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb)
+
 
 LEASE_TTL_SECONDS = 300.0
 _DATABLOCK_LEASES: Dict[str, Dict[str, Any]] = {}
@@ -71,6 +101,19 @@ def _current_blend_stem() -> str:
     return "unsaved"
 
 
+def _session_renders(folder: Path) -> bool:
+    """True while a background render writes into this folder (it gives a sign of life every few seconds)."""
+    for pattern in ("assets/*/renders/*/progress.json", "renders/*/progress.json"):
+        for p in folder.glob(pattern):
+            try:
+                st = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if st.get("state") in ("starting", "rendering", "encoding") and time.time() - float(st.get("beat", 0)) < 60:
+                return True
+    return False
+
+
 def resolve_session_dir(asset_name: Optional[str] = None, target_mode: str = "game_realtime") -> str:
     local_cfg = Path.cwd() / "docs" / "blender" / "config.md"
     if local_cfg.is_file():
@@ -92,6 +135,8 @@ def resolve_session_dir(asset_name: Optional[str] = None, target_mode: str = "ga
         for existing in root.glob(f"*_{uid}"):
             if existing.is_dir() and existing != desired_dir:
                 try:
+                    if _session_renders(existing):              # saved under a new name while a film renders: leave its folder alone
+                        raise OSError("in use")
                     existing.rename(desired_dir)
                 except OSError:
                     desired_dir = existing
@@ -203,6 +248,24 @@ def _prune_expired_leases() -> None:
         _DATABLOCK_LEASES.pop(role, None)
 
 
+# Commands that change nothing in the scene, for every role at any time. A set names the actions (or kinds) of a
+# mixed tool that only read.
+_READ_ONLY: Dict[str, Optional[set]] = {
+    "kit_audit_run_isolated": None, "kit_get_scene_info": None, "kit_get_object_info": None, "kit_look": None,
+    "kit_ai_status": None, "get_scene_info": None, "get_viewport_screenshot": None, "get_object_info": None,
+    "kit_render_mask_compare": None,
+    "kit_theme_look": {"check"}, "kit_camera_shot": {"list", "audit"}, "kit_render_output": {"status", "list"},
+    "kit_sim": {"list"}, "kit_face": {"list"},
+}
+
+
+def is_read_only(cmd_type: str, params: Dict[str, Any]) -> bool:
+    if cmd_type not in _READ_ONLY:
+        return False
+    allowed = _READ_ONLY[cmd_type]
+    return allowed is None or str(params.get("action") or params.get("kind") or "").lower() in allowed
+
+
 def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     _prune_expired_leases()
     cmd_type = command.get("type", "")
@@ -241,7 +304,7 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                         "message": "Invalid or missing orchestrator lease_token for lease mutation.",
                     }
     elif agent_role == "auditor":
-        if cmd_type in ("kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+        if is_read_only(cmd_type, params):
             return None
         return {
             "status": "error",
@@ -272,7 +335,7 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 }
         return None
 
-    if cmd_type in ("kit_session_manage", "kit_checkpoint", "kit_audit_run_isolated", "kit_get_scene_info", "kit_get_object_info", "kit_look", "kit_ai_status", "get_scene_info", "get_viewport_screenshot", "get_object_info"):
+    if cmd_type in ("kit_session_manage", "kit_checkpoint") or is_read_only(cmd_type, params):
         return None
 
     lease_info = _DATABLOCK_LEASES.get(agent_role)
@@ -295,11 +358,11 @@ def verify_lease(command: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
     prefixes: List[str] = lease_info.get("prefixes", [])
     candidates: List[str] = []
-    for key in ("name", "obj_name", "target_name", "material_name", "armature_name", "lp_obj_name", "attach_object"):
+    for key in ("name", "obj_name", "target_name", "material_name", "armature_name", "lp_obj_name", "attach_object", "surface"):
         val = params.get(key)
         if isinstance(val, str) and val:
             candidates.append(val)
-    for list_key in ("join_objects", "bind_meshes", "assign_materials", "objects"):
+    for list_key in ("join_objects", "bind_meshes", "assign_materials", "objects", "obj_names"):
         val_list = params.get(list_key)
         if isinstance(val_list, list):
             for item in val_list:
@@ -430,6 +493,8 @@ def kit_session_manage(
     part_spec: Optional[List[Dict[str, Any]]] = None,
     landmark_graph: Optional[Dict[str, List[float]]] = None,
 ) -> Dict[str, Any]:
+    if target_mode not in TARGET_MODES:
+        return unknown_word("target_mode", target_mode, TARGET_MODES)
     _prune_expired_leases()
     session_root = Path(resolve_session_dir(None, target_mode=target_mode))
     asset_dir = Path(resolve_session_dir(asset_name, target_mode=target_mode))

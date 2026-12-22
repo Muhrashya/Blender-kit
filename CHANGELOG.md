@@ -1,5 +1,71 @@
 # Changelog
 
+## 4.4.0
+The kit works for anything made in Blender: any object, places, characters, physics and whole films. The skills no longer read as if they were made for cars and games.
+
+What was wrong before (each point was reproduced first):
+- The picture tools closed every opening of a reference (the handle of a mug, the slats of a chair), looked for wheels, and the guides spoke of cars.
+- Engine profiles for Roblox, Unity, Unreal, Godot and three.js were still in the kit although the skills no longer named them.
+- There was no way from an idea to a film: no sets, light moods, shot cameras, background renders or cutting.
+- `material_apply_preset` answered OK for glass, skin or any unknown word and gave a flat brown box; baked metal came out nearly black.
+- "Make my character walk" bent every bone in a wave. There was no skeleton that fits a figure.
+- The header of `blender-setup/SKILL.md` was not valid YAML, so strict agents ignored that skill.
+- The oldest modelling tools carried sizes of one kind of object: "top edges" meant 5 cm, the default bevel 3 cm, a joint 18 cm. On a 2 cm object the cleaner deleted faces. The game compile made everything flat-shaded, and a second compile threw away edits made since the first.
+- 25 settings accepted any word in silence; an unknown shape became a cube, an unknown edit did nothing and reported success.
+- `look` showed the shot camera instead of the asked side as soon as a scene had shots.
+
+New skills (28 in all): `blender-film` (idea, beats, storyboard, shots, edit), `blender-scene`, `blender-light`, `blender-render`, `blender-hair`, `blender-face`. `blender-vfx-sim` is rewritten for physics, weather, water, smoke and fire.
+
+The same design as the picture, 1:1. Until now only the outline was measured: a knight with a good outline had the right colour on just 55 percent of its surface, and 13,790 triangles because every rim was modelled. Three tools close that gap, and a fourth keeps it light. The same knight again: outline 0.99, colours 0.98, lines 0.98, 2,465 triangles.
+- `ref_trace`: reads the drawing in a measured picture: every coloured region with exact corners and its colour, also eyes, thin lines and rare colours; glow and haze round the subject are left out.
+- `material_from_ref`: puts that drawing on the model as one crisp texture (or the photo itself), with glow as a second picture; where flat regions would lose something, that spot comes from the photo; the dark line cartoons draw round every part stays off the backs of round bodies, or out altogether (`contour`); parts in front hide what lies behind them; the back shows the drawing, only the shell, or one colour.
+- `ref_compare_look`: outline, colours and inner lines of the model against the picture through the same camera, as paint or as a real render, with the largest differences listed by place (pixels of your picture), part and colour. `zoom_px` shows one place enlarged with pixel numbers, picture and model side by side: to read corners before building and to check a face at the end.
+- `mesh_optimize`: the fewest triangles that look the same at the size on the screen: flat areas, hidden faces (in every pose), corners whose loss moves the surface by less than a pixel; joints keep their rings, UVs, weights and colour borders stay; a budget says what it costs.
+- `mesh_from_outline` finds the exact outline from rough corners (`snap_px`) and keeps as few corners as the tolerance allows, makes round bodies from an outline (`profile="round"`), sweeps wings back (`tilt`), builds from traced regions, and lays plates onto a body (`onto`).
+- `fx_drawn`: fire rings, portals, explosions, fireballs, eruptions, dashes, campfires, slashes and smoke, drawn picture by picture as in cartoons and anime, in one call; 7 palettes, own colours, three looks.
+- Budgets in `config.md` are ceilings now, and lower: the goal is the fewest triangles that look the same.
+
+New tools (54 in all, 51 native handlers), besides the ones above:
+- `mesh_from_outline`: plates, armour, wings, feathers, blades, emblems, frames and letters from corner points, in metres or in the pixels of the reference picture; frame in its own material, flat, gem, ridge or open middle, bent round a body, twin on the other side.
+- `scene_scatter`: grass, trees, debris, crowds on a surface, with distances, slopes and areas to avoid.
+- `scene_light_rig`: 15 moods that scale to the subject, skies, HDRIs, backdrops, fog; `practicals` are lamps that stand in the picture and can come on, go out, fade or flicker; lamps hidden behind a wall are reported with the turn that frees them.
+- `camera_shot`: framing from the subject's real size, 17 moves, depth of field, handheld, an audit per shot, timeline markers.
+- `render_output`: setup, stills, shots and films in a second Blender while the window stays free, checks for black, blown-out and frozen frames, titles, cuts and fades to one MP4, sprite sheets with JSON.
+- `sim_setup`: cloth, soft bodies, falling and breaking things, sea, rain, snow, dust, embers, smoke, fire, wind.
+- `hair_groom` (strands, locks, cards) and `anim_face` (expressions, lip movement from text, blinks).
+
+New guide `blender-ref/references/figure-from-picture.md`: from a single picture to the same design in 3D (exact parts from rough corners, depth from left-right pairs, the drawing as paint, compare and fix, skeleton). `blender-vfx/references/drawn-effects.md`: drawn fire and smoke, also in the style of a picture. `blender-hands/variants/fist.md` has finished numbers for a closed hand round a weapon. `blender-topology` and `blender-uv-bake` are rewritten in plain words with a table that decides first what the mesh is for.
+
+Changed tools:
+- `ref_measure` keeps openings and tells what it closed; left-right pairs (`pairs_px`) give depth from a single picture, `turn_deg` and `axis_px` handle a figure that stands a little turned or holds something on one side; `mesh_from_silhouettes` builds hulls and round bodies; loft and compare work for any object, with a score that sees holes.
+- `material_apply_preset` has 58 real surfaces (metal, wood, stone, clear, cloth, living, food, light) with `wear` and `dirt`; patterns are in metres. `bake_maps` handles metal, glow and several materials and can put the baked material on the object (`apply=true`); `palette=true` puts all colours of a low-poly model into one tiny picture and one material.
+- `rig_build_armature(preset="humanoid" | "quadruped")` measures the figure and places the bones. Closed parts that sit on one bone (robots, armour, dolls) stay stiff; every bound mesh is attached to its skeleton.
+- `anim_pro_motion`: walk, run, sneak (also to a place, feet planted), idle, jump, sit, wave, and `poses` in words: look at, reach, hold and drop things, lean, sit, turn round with steps. A neck turns only as far as a neck can. `motion_type="fly"` beats wings (five styles) and lets the body, legs, tail and cape answer.
+- `mesh_transform_and_assemble` also moves, turns, resizes, sets down, copies, parents and deletes; applying transforms never moves a surface or its parts.
+- `mesh_create_primitive`: the size you ask for is the size you get for every shape, `arch` has legs, `figure` is a standing person for scale and storyboards; `curve_create_tube(smooth=true)`; tubes are closed, and `sizes=[[width, depth], ...]` makes limbs, torsos, helmets and boots from rings.
+- `mesh_modifier` hides Boolean cutters in renders and takes a recipe without `action`.
+- Every distance that is not given is a share of the object: the same call works on a ring, a crate and a ship (tested at 2 cm, 1 m and 100 m).
+- Unknown words are errors that list the valid ones. Every tool text explains its settings, units and origin.
+- `look`: shots no longer take over other pictures, small things fill the frame, ground and weather do not shrink the subject, moving things stay in the picture, fog stays out of check pictures.
+- `render_output(action="setup", glow=0.4)`: only shining parts light up the picture round them, on any background. `step=2` holds every picture for two frames instead of playing the film at double speed; frames that look like the one before are copied (`reuse`); the noise filter fits the quality, which halves the time without a graphics card.
+- A picture stays connected to its asset when the .blend is saved under a name.
+- A background render that is still running after Blender was closed and opened again is found: a second one with the same name no longer writes into its frames, and `cancel` stops it. Saving the file under a new name no longer moves the folder a render writes into. A stopped render goes on only when the scene is still the same; after a change it starts from the first picture instead of mixing two states.
+- `look_apply_theme`: outlines no longer shoot out in spikes at sharp tips, shining parts keep their light in cartoon, anime and comic looks, and a look can be taken off an object that had no material.
+- `render_mask_compare` and `ref_compare_look` also count what sticks out beyond the edge of the picture.
+- `audit_run_isolated`: `visual_match` judges colours that run into each other only on small colour pictures, not on drawings and photos; poles near a joint count only between quads in real-time meshes; `scene` checks a film scene before rendering; whole turns count as a closed loop; parts that hang on one bone need no joint loops; texel density is judged only when a target is given; a turned object is no failure.
+- STL files are written in millimetres; shape keys survive an export.
+
+Removed: the Roblox, Unity, Unreal, Godot and three.js profiles. `generic-gltf` and `film-subd` stay; `/blender-setup engine <name>` makes one for your project.
+
+Router: 253 test prompts in English and Indonesian lead to the right skill, film, scene, light, render, hair, face, physics and acting requests included; small changes such as "make it bigger" or "cut a hole" go straight to the tool.
+
+Checks:
+- `tests/test_skill_calls.py` reads every tool call written in a skill or guide: tool, setting and value must exist, and every tool must be used somewhere.
+- `npm run validate` also checks the YAML header of every skill and looks for engine names everywhere under `skills/`.
+- The Blender smoke test has 309 checks (164 before) and passes on Blender 5.3.1, 5.2.6, 4.5.18, 4.2.23 and 4.0.2, headless on Linux. 59 unit tests.
+- The film example of `film-plan.md` was made with the kit's tools from the storyboard to the cut MP4 (preview engine) and two finished frames (`docs/images/film-example.png`); a treasure chest went from shapes to a baked GLB with one material and was read back.
+- Not tested: Blender's own fluid domain, Windows, macOS and rendering on a graphics card.
+
 ## 4.3.0
 One theme system for any look, and an object pipeline for any object: block out, model with modifiers or sculpt, colour and texture, give it a theme, animate it.
 

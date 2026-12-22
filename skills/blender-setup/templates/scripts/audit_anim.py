@@ -1,8 +1,8 @@
 # audit_anim.py - checks actions (Blender 3/4/5 slotted): fps, duration, loop closure, root drift. Prints JSON.
-import bpy, json
+import bpy, json, math
 
 LOOP_SUFFIX = "_loop"       # actions whose name ends with this must close
-TOLERANCE = 1e-3
+TOLERANCE = 0.005           # share of the movement that may be missing at the end
 ROOT_BONE = None            # e.g. "root"; None = skip root drift check
 
 def iter_fcurves(act):
@@ -29,7 +29,10 @@ for a in bpy.data.actions:
         bad = []
         for fc in fcs:
             d = abs(fc.evaluate(f0) - fc.evaluate(f1))
-            if d > TOLERANCE:
+            if "rotation_euler" in fc.data_path:  # whole turns of a wheel end where they began
+                d = abs((d + math.pi) % (2 * math.pi) - math.pi)
+            values = [k.co.y for k in fc.keyframe_points] or [0.0]
+            if d > TOLERANCE * (max(values) - min(values)) + 1e-5:
                 bad.append({"channel": f"{fc.data_path}[{fc.array_index}]", "diff": round(d, 4)})
         row["loop_open_channels"] = bad[:20]
         row["loop_closed"] = (len(fcs) > 0) and (not bad)

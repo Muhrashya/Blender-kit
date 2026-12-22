@@ -9,7 +9,7 @@ Quad = 4-vertex face (2 triangles). Triangle count of a mesh = sum over faces of
 | Situation | Use | Why |
 |---|---|---|
 | Deforming zone (joints, face, shoulders) | quads | predictable bending, weight painting, loops |
-| Flat static surface, hard-surface prop | triangles allowed | engine triangulates anyway; saves budget |
+| Flat static surface, hard-surface prop | triangles allowed | everything is drawn as triangles anyway; saves budget |
 | Silhouette curve on a static prop | quads or tris, whichever keeps the outline with fewer faces | budget |
 | Mesh later bakes with a normal map | keep source quads, triangulate on export | avoids baked shading mismatch |
 | N-gon (5+) anywhere | never | triangulates unpredictably, breaks shading |
@@ -43,14 +43,14 @@ Rules: poles come in pairs (every loop reduction adds a 3-pole and a 5-pole). Pu
 | Spikes | edges longer than 3x or shorter than 1/3 of the median [START] are defects |
 | Ring vertex count | constant along limbs and tubes |
 
-## 6. Minimum-triangle method (do in this order, stop when measured tris <= budget)
+## 6. Minimum-triangle method (real-time files only; do in this order, stop when measured tris <= budget)
 | Step | Action | Typical saving |
 |---|---|---|
 | 1 Budget | write the number; label [START] or [USER] | n/a |
-| 2 Silhouette | place edges only where the outline curves at gameplay distance | largest |
+| 2 Silhouette | place edges only where the outline curves at the real viewing distance | largest |
 | 3 Remove hidden | delete faces never visible: bottoms, backs, interior, joins | large on kits and props |
-| 4 Bake | normal map / texture instead of bevels, screws, panels | large on hard-surface |
-| 5 Dissolve flat | `bmesh.ops.dissolve_limit` (recipe R6) on coplanar edges | medium |
+| 4 Paint | texture (drawing, `material_from_ref`) or normal map instead of rims, bevels, screws, panels: a relief frame costs 6-10 times a flat plate | largest on armour, machines, ornaments |
+| 5 Optimize | `mesh_optimize`: steps 3 and 5 of the old way (hidden faces, flat areas) and every corner nobody would miss, checked against the shape | medium |
 | 6 Reduce segments | round shapes per section 8 | medium |
 | 7 Merge repeats | instance/mirror, share one mesh | n/a |
 | 8 Measure | audit_mesh.py | n/a |
@@ -68,7 +68,7 @@ If still over budget, cut in THIS order: hidden faces -> tiny details -> density
 | Retopo | sculpts, bad flow | time | blender-retopo |
 
 ## 8. Segments for round shapes (static)
-| Screen size at gameplay distance | Sides |
+| Size on the screen | Sides |
 |---|---|
 | tiny or far | 6-8 |
 | medium | 8-12 |
@@ -84,7 +84,7 @@ Only silhouette-critical rings get more.
 | Capped tube | open tube + 2 x (sides - 2) |
 | Quadriflow target | `target_faces` counts quads: target_faces = budget_tris / 2 |
 | Closed all-quad mesh | vertices = faces + Euler characteristic (2 for sphere-like) |
-Engines count vertices after splitting at UV seams, hard edges and material borders; compare triangles, not vertices.
+Game engines count vertices after splitting at UV seams, hard edges and material borders; compare triangles, not vertices.
 
 ## 10. Static vs deforming
 | | Static | Deforming |

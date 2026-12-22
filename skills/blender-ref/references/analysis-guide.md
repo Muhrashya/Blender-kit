@@ -5,7 +5,7 @@ Contents: 1 views | 2 proportions | 3 silhouette tiers | 4 parts | 5 colors | 6 
 ## 1. Views
 | View | What it gives | Limit |
 |---|---|---|
-| Orthographic front/side | reliable proportions | none |
+| Orthographic front, side, top | reliable proportions | none |
 | Perspective 3/4 | shape, volume | distorts ratios; label [ESTIMATED] |
 | Photo | materials, wear | perspective + lighting; no exact edges |
 
@@ -37,10 +37,17 @@ Palette from measure_ref.py -> use as the palette texture entries. Other regions
 Ask the user only when the hidden part is large (more than a quarter of the object) or changes how it works.
 
 ## 7. Object classes
-| Class | Next skill detail |
+What to look up, measure and watch per class: `references/object-classes.md`. The matching file of blender-model:
+| Class | Variant |
 |---|---|
-| prop, hard-surface | blender-model variants/prop.md or hard-surface.md |
-| environment piece | variants/env-kit.md |
-| humanoid | variants/character.md + blender-hands |
-| animal, monster | variants/creature.md |
-| effect | blender-vfx |
+| everyday things, furniture as single objects, food, loot, tools | variants/prop.md |
+| machines, robots, electronics, gadgets | variants/hard-surface.md |
+| swords, bows, firearms, shields, armor | variants/weapons-armor.md |
+| cars, bikes, boats, aircraft, spaceships | variants/vehicles.md |
+| buildings, rooms, stairs, built-in furniture | variants/architecture-interior.md |
+| wall, floor and trim pieces that snap together | variants/env-kit.md |
+| trees, plants, rocks, terrain, crystals | variants/nature-foliage.md |
+| people, avatars | variants/character.md, then blender-hands |
+| animals, monsters | variants/creature.md |
+| an effect | blender-vfx |
+| a whole place | blender-scene |

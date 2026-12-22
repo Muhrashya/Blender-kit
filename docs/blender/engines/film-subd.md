@@ -1,19 +1,19 @@
 ---
 engine: film-subd
-version: USD / Alembic / Blender 4.x-5.x
+version: USD / Alembic / Blender 4.0-5.3
 source: https://openusd.org/
 verified: never
 status: SEED
 ---
-# Engine profile: film-subd (Catmull-Clark Subdivision Surface & Cinematic Render Pipeline)
+# Export profile: film-subd (smooth models for films and close-ups)
 
-Use when `target_mode: film_cinematic` is active for film, animation, broadcast, turntable renders, or high-poly SubD asset authoring.
+Use when a film model goes to another film program (USD, Alembic). Films rendered in Blender itself need no export: blender-film and blender-render.
 
 ## Import
 | Item | Value | Label |
 |---|---|---|
-| Preferred mesh format | USD (`.usdc` / `.usda`) or native `.blend` asset | [START] |
-| Other accepted formats | Alembic (`.abc`), multi-pass OpenEXR (`.exr`) | [START] |
+| Preferred mesh format | USD (`export_asset(fmt="USD")`) or the `.blend` itself | [START] |
+| Other accepted formats | Alembic (`fmt="ALEMBIC"`) for cached movement; EXR pictures with passes from `render_output` | [START] |
 | Import path / tool | DCC / renderer dependent | UNVERIFIED |
 
 ## Coordinates and scale
@@ -65,7 +65,7 @@ Follow `config.md` prefixes (`SM_<Asset>_HP`, `MAT_<Asset>_*`, `GN_<Asset>_*`, `
 ## Materials
 | Item | Value | Label |
 |---|---|---|
-| Workflow | declarative Shader Node graphs (`kit_node_graph_build`), Principled BSDF + procedural masks/displacement | [START] |
+| Workflow | node materials (`node_graph_build`, `look_apply_theme`), Principled BSDF + procedural masks and displacement; bake to pictures for other programs | [START] |
 | Channel packing | uncompressed linear EXR/PNG maps or live procedural node trees | [START] |
 | Normal map | OpenGL (+Y) + procedural bump/micro-displacement | [START] |
 | Color spaces | AgX / Filmic view transform; base color sRGB, data maps Non-Color | [START] |
@@ -73,16 +73,16 @@ Follow `config.md` prefixes (`SM_<Asset>_HP`, `MAT_<Asset>_*`, `GN_<Asset>_*`, `
 | Transparency | Raytraced transmission / alpha blend | [START] |
 
 ## VFX
-Live Geometry Nodes (`GN_<Asset>_*`), volumetric shaders, animated gleam sweeps, and Compositor glare (`comp_cinematic_glare_grade`) are supported directly. [START]
+Everything stays live in a Blender render: scatters, hair, cloth, breaking, sea, rain, smoke and fire (`sim_setup`), gleam sweeps, compositor glow. For another program: cloth and breaking travel as cached movement in Alembic or USD. [START]
 
 ## Camera
 | Item | Value | Label |
 |---|---|---|
 | Camera animation import | native Blender camera + USD camera export | [START] |
-| In-engine cinematic tool | Blender Camera Rig (`camera_rig.py`) + Compositor | [START] |
+| Cinematic tool | `camera_shot`, timeline markers, `render_output(action="edit")` | [START] |
 | FOV convention (vertical or horizontal) | focal length in mm (35mm full-frame sensor default) | [START] |
 | Sensor / physical camera | 36mm x 24mm physical sensor with DOF blades | [START] |
-| Depth of field | enabled on hero shots | [START] |
+| Depth of field | on close shots (`fstop=2.8`), off on wide shots | [START] |
 | Motion blur | shutter 0.5 (180-degree shutter rule) | [START] |
 
 ## Export call
@@ -91,6 +91,6 @@ Live Geometry Nodes (`GN_<Asset>_*`), volumetric shaders, animated gleam sweeps,
 ```
 
 ## Import test
-1. Inspect the SubD cage in wireframe + rendered shading (`look(mode="angles", shading="rendered")`).
+1. Look at the smooth model in wireframe and in the render (`look(mode="angles", shading="rendered")`).
 2. Confirm `audit_run_isolated(target_mode="film_cinematic")` passes (`ngons == 0`, `curved_surface_tris == 0`, `pole_balance % 8 == 0`).
 3. Record in `assets.md`.

@@ -1,57 +1,57 @@
 # Camera moves
 
-Contents: 1 purpose -> move | 2 Blender recipes and timing | 3 combos and transitions | 4 source
+Contents: 1 purpose -> move | 2 settings and timing | 3 combos and transitions | 4 source
 
 Diagram of all moves: `docs/blender/reference/figures/camera-moves.png`.
 
 ## 1. Purpose -> move
-Move list and storytelling purposes follow StudioBinder's guide to camera movement (paraphrased); Blender recipes and numbers are the kit's own.
-| Move | What the camera does | Storytelling purpose | Good for game assets and scenes |
+Move list and storytelling purposes follow StudioBinder's guide to camera movement (paraphrased); settings and numbers are the kit's own.
+| Move | What the camera does | Storytelling purpose | Good for |
 |---|---|---|---|
-| Static | locked in place; only subjects move | focus on performance, dialogue, precise composition | model sheets, UI-like showcases, calm beats |
-| Pan | rotates horizontally | follow a subject, reveal new information | follow a character, reveal a vista |
-| Whip pan | very fast pan | energy, link two subjects or places without a cut | transition between two characters or locations |
-| Tilt | rotates vertically | show scale, dominance, awe; capture verticality | towering boss, tall building reveal |
-| Push in | moves toward the subject | build tension or intimacy; imply inner thought | focus on a hero or item, boss reaction |
-| Pull out | moves away from the subject | isolation, detachment, reveal the setting or scope | end of a scene, reveal the arena |
-| Zoom | changes focal length without moving | draw attention to a detail; can feel unnatural, unease | horror or thriller beats, detail focus |
-| Dolly zoom | dolly one way, zoom the opposite way | warps depth: disorientation, dread, internal conflict (or a link between characters) | rare dramatic moment |
-| Roll | rotates around the lens axis | disorient, instability, discomfort | quake, madness, power shift (sparingly) |
-| Tracking | travels through the scene following the action | immersion, fluid energy | chase, walk-and-talk, run cycle showcase |
-| Truck | tracking shot sideways | follow lateral motion | side-scrolling style showcase |
-| Arc | circles the subject | dynamism, menace, energy around a subject | hero reveal, turntable |
-| Boom / crane | moves vertically | grand establishing shots, scale, subtle reveals | location establishing shot |
-| Handheld | random shake | documentary realism, subjectivity, chaos | impact moments, found-footage feel (restraint) |
-| Bird's-eye | looks down from above | distance, insignificance, surveillance, map-like overview | tactical overview, arena layout |
-General: a push-in or other move works best after the camera has been still, so the move itself becomes the event.
+| Static | locked in place; only subjects move | focus on performance, dialogue, precise composition | calm beats, product stills, comedy |
+| Pan | rotates sideways | follow a subject, reveal new information | someone enters, a wide view opens |
+| Whip pan | very fast pan | energy, link two subjects or places without a cut | from one character to another |
+| Tilt | rotates up or down | show scale, dominance, awe | a tower, a giant, shoes to face |
+| Push in | moves toward the subject | build tension or intimacy; imply inner thought | a decision, a product detail, a threat |
+| Pull out | moves away from the subject | isolation, detachment, reveal the setting | end of a scene, how small someone is |
+| Zoom | changes focal length without moving | draw attention to a detail; can feel unnatural, unease | horror beats, comedy, old film style |
+| Dolly zoom | moves one way, zooms the other way | warps depth: dread, inner conflict | one rare dramatic moment |
+| Roll | rotates around the lens axis | disorient, instability | earthquake, madness, a fall |
+| Track / truck | travels beside the action | immersion, fluid energy | walk and talk, chase, driving car |
+| Follow | goes behind or before a moving subject | we go with them | entering a place, flight |
+| Arc / orbit | circles the subject | dynamism, menace, energy | hero moment, product, turntable |
+| Boom / crane | moves up or down | grand openings, scale, reveals | over a wall, from a street to the city |
+| Handheld | small random shake | documentary realism, chaos | fights, found footage (sparingly) |
+| Bird's-eye | looks straight down | distance, insignificance, map-like overview | layout of a place, someone lying down |
+General: a move works best after the camera has been still, so the move itself becomes the event.
 
-## 2. Blender recipes and timing [START] (frames at 24 fps; scale by fps / 24)
-| Move | Rig in camera_rig.py | Keys | Interpolation | Frames | Pitfalls |
-|---|---|---|---|---|---|
-| Static | camera + optional Track To target | none | n/a | any | accidental tripod drift: no keys |
-| Pan | camera fixed, Track To target empty moves sideways | target location keys | Bezier ease | 48-120 | target moves faster than the subject: reads as whip |
-| Whip pan | same, short distance in few frames | target keys; motion blur on | linear or strong ease | 3-8 | no motion blur: looks like a jump cut |
-| Tilt | camera fixed, target moves vertically | target keys | Bezier ease | 48-96 | target path not vertical: diagonal drift |
-| Push in / pull out | camera location along the view axis | camera location keys | Bezier ease (subtle) or linear | 96-192 subtle, 48-96 dramatic | camera passes through the subject: clip |
-| Zoom | lens keys only | lens keys | Bezier ease | 48-120 | combine with a move only as dolly zoom |
-| Dolly zoom | camera location + lens keyed with lens proportional to distance | both channels | LINEAR for both | 48-120 | subject size drifts when the formula is off: audit frac |
-| Roll | no Track To; baked quaternion keys | rotation_quaternion every 4 frames | linear | 48-120 | accumulated rotation over 180 degrees: split keys |
-| Tracking / truck | camera location keys parallel to subject path | location keys | LINEAR (constant speed) | match the subject motion | speed mismatch: sliding subject |
-| Arc | camera child of a pivot empty; pivot rotates about Z | pivot rotation keys | Bezier ease or linear | 96-192 for 90-180 degrees | radius changes: keep radius constant |
-| Boom / crane | camera location Z keys, target fixed or none | location keys | Bezier ease | 72-192 | tilt from Track To when a pure boom is wanted: disable the constraint |
-| Handheld | baked seeded wobble on camera and target | keys every 2 frames | Bezier | any | strength too high: motion discomfort; keep location 0.005-0.02 m, rotation 0.2-0.6 degrees equivalent [START] |
-| Bird's-eye | camera high, looking straight down | optional slow descent | Bezier ease | 72-192 | gimbal at straight down: build with rotation (0,0,0) default |
-Ease guidance: starts and ends of human-feeling moves use ease in/out; mechanical, constant-speed moves (tracks, turntables, dolly zoom) use linear.
+## 2. Settings and timing [START] (frames at 24 fps; scale by fps / 24)
+| `move=` | What `amount` means | Frames | Pitfalls |
+|---|---|---|---|
+| static | - | any | nothing moves in the picture either: 3 seconds feel long |
+| pan, tilt | degrees | 48-120 | subject leaves the frame: use `subject_end` instead of degrees |
+| whip_pan | degrees | 4-8 | needs motion blur in the render |
+| push_in, pull_out | share of the distance (0.3 = 30 %) | 96-192 subtle, 48-96 dramatic | camera runs into the subject |
+| track, truck, boom | share of the distance | as long as the action | speed must match the subject, or it slides |
+| zoom | share; or `lens_end` in mm | 48-120 | combine with a move only as dolly zoom |
+| dolly_zoom | share of the distance | 48-120 | needs a background with depth, or nobody sees it |
+| arc | degrees (30-90) | 72-144 | something stands in the circle |
+| orbit | degrees (360) | 120-240 | the last frame equals the first: end one frame earlier for a loop |
+| roll | degrees (5-30) | 24-72 | more than 30 looks like a mistake |
+| birdseye | share (slow descent) | 72-192 | roofs and trees in the way |
+| follow | - (`offset` moves the camera) | as long as the action | camera ahead of the subject for talking, behind for exploring |
+| path | - (`points`) | 72-240 | sharp corners: more points, wide curves |
+`shake`: 0.1 breathing, 0.3 handheld, 0.7 running, 1.0 explosion. `ease`: smooth for human moves, linear for constant speed (track, orbit, dolly zoom).
 
 ## 3. Combos and transitions
 | Combo | How |
 |---|---|
-| Static then push in | hold 24-72 frames, then move; the contrast is the effect |
-| Whip pan transition | whip out of shot A, whip into shot B with matching direction and blur |
-| Boom + tilt reveal | rise while the target moves up: scale reveal |
-| Arc + push in | dramatic hero reveal; keep subject size stable |
-| Pull out after tracking | end a chase by releasing the camera |
-Never stack three moves in one shot without a written reason.
+| Static, then push in | `hold=24` to `hold=72` with `move="push_in"`: the contrast is the effect |
+| Whip pan transition | whip out of shot A, whip into shot B in the same direction |
+| Rise and tilt | `move="boom"` with `look_at` on the subject: scale reveal |
+| Arc and push in | `move="path"` with points on a spiral: hero moment; keep the subject size steady |
+| Pull out after a chase | release the viewer: the subject goes on, the camera stops |
+Never stack three moves in one shot.
 
 ## 4. Source
 StudioBinder, "Types of Camera Movements in Film Explained: Definitive Guide" (public article of The Shot List series). Re-read it for film examples; this file keeps only the kit's paraphrase.

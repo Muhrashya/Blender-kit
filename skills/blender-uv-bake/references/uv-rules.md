@@ -22,10 +22,11 @@ Contents: 1 seams | 2 packing and margin | 3 section A palette | 4 section B bak
 ## 3. Section A: palette textures (voxel, lowpoly, pixel and flat-colour themes)
 | Item | Rule |
 |---|---|
-| Texture | 16x16 to 64x64 palette, one texel per color |
-| UV | island collapsed onto the texel center of its color: place UVs at (x + 0.5)/W, (y + 0.5)/H |
-| Filtering | nearest in the engine; mention in the export report |
-| Gradients | a ramp row in the palette if the theme needs smooth shading |
+| One call | `bake_maps(lp_obj_name=[...], palette=true, apply=true)` does all of this: one colour per face, up to 256 colours, 4 x 4 pixels each, one material |
+| By hand: texture | 16x16 to 64x64 palette, one texel per color |
+| By hand: UV | island collapsed onto the texel center of its color: place UVs at (x + 0.5)/W, (y + 0.5)/H |
+| Filtering | nearest, also in the other program; mention it in the export report |
+| Gradients | read per face: a colour run becomes one tone per face; a smooth ramp needs its own row in the palette |
 | Audit | audit_uv density does not apply; check UVs inside 0-1 and unique colors count |
 
 ## 4. Section B: baked textures (stylized, realistic)

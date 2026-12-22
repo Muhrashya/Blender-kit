@@ -1,4 +1,6 @@
-# PBR minimum (exportable)
+# PBR minimum (what every program can read)
+
+`bake_maps(..., apply=true)` builds exactly this. Use the code below for textures that were made somewhere else, or in script mode.
 
 Contents: 1 node set | 2 socket introspection | 3 snippet | 4 audit | 5 transparency and emission
 
@@ -39,4 +41,4 @@ for m in bpy.data.materials:
 Allowed types: BSDF_PRINCIPLED, TEX_IMAGE, NORMAL_MAP, OUTPUT_MATERIAL (+ UVMAP/MAPPING only if engine.md allows). Anything else: bake and replace.
 
 ## 5. Transparency and emission
-Alpha/blend mode properties differ by version (`blend_method` older, `surface_render_method` newer): introspect with `[p.identifier for p in bpy.types.Material.bl_rna.properties]`. Emission: set the Principled emission color/strength sockets read in section 2; glTF supports an emissive strength extension (engine support from engine.md).
+Alpha/blend mode properties differ by version (`blend_method` older, `surface_render_method` newer): introspect with `[p.identifier for p in bpy.types.Material.bl_rna.properties]`. Emission: set the Principled emission color/strength sockets read in section 2; glTF supports an emissive strength extension (whether the other program reads it: engine.md). Glass: glTF has a transmission extension; a safe way for all programs is alpha 0.2-0.3 with low roughness.

@@ -1,51 +1,62 @@
 ---
 name: blender-vfx
-description: Use when the user wants a game visual effect or gleam/shimmer effect made in or exported from Blender in any theme (realistic, stylized, low poly, voxel, cartoon, anime, comic, 8-bit pixel) - gleam sweep, starburst glint, hit, slash, explosion, smoke, fire, magic, aura, shockwave, beam, trail, shield, lightning, glow, dust, destruction.
+description: "Use when the user wants a visual effect in Blender, for a film shot, a picture, a sprite sheet or an export, in any theme - explosion, hit, slash, fire, smoke, magic, aura, portal, shockwave, beam, trail, shield, lightning, glow, sparks, dust, destruction, gleam or starburst glint. Triggers: effect, VFX, explosion, magic, efek, ledakan, sihir."
 ---
-# VFX router + FX spec + Gleam effects
+# VFX (choose, plan and layer an effect)
 
 ## Requires
-brief.md; `docs/blender/engine.md` section VFX; config.md (theme, fx_theme, platform).
+brief.md; config.md (theme, fx_theme, platform). `docs/blender/engine.md` section VFX only when another program must play the effect.
 
 ## Inputs
-Effect name | fx theme (`fx=` or config.md `fx_theme`) | trigger (loop / one-shot / on-hit) | duration | world size | palette | camera distance | platform.
+Effect name | fx theme (`fx=` or config.md `fx_theme`) | WHERE IT PLAYS | once, loop or on a hit | seconds | size in metres | colours | distance of the camera.
 
 ## Steps
-1. DECISIONS (`Q1: Effect delivery — Gleam Sweep + 3D Starburst Glint vs Scrolling Mesh vs Flipbook`, `Q2: Palette & Emission Strength`, `Q3: Duration & Loop vs One-Shot`): decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
-2. ENGINE: read engine.md VFX rows; mark each as [DOC], [RECALLED] or UNVERIFIED in the spec.
-3. THEME: fx_theme = `fx=` argument, else config.md `fx_theme`, else `theme` (old keys `fx_style`, `style`). Read that row of `docs/blender/reference/vfx-themes.md` (shape language, alpha edges, colours, frames, triangles, motion); a custom theme uses its `based_on` row plus its VFX row.
-4. RECIPE: find the effect in `references/cookbook.md` or `references/gleam-and-shimmer.md` (for gleam sweeps, crystal glints, starbursts, and fresnel rim glow); take its layers and the style variant.
-5. CLASSIFY with `references/effect-types.md`: choose the CHEAPEST type that reads at the camera distance: gleam sweep / starburst mesh (`surface_add_gleam_effect`; script mode `kit_add_gleam_effect` in `docs/blender/scripts/blender_kit_ops.py`), declarative shader/compositor/geometry-node graph (`node_graph_build`), texture+mesh, flipbook, trail, chunks, baked.
-6. TIMING: effect-types.md section 2 [START] and the life curve: build 10-20 percent, peak 20-30, fade 50-70.
-7. SPEC: copy `docs/blender/templates/fx-spec.md` to `<session_dir>/assets/<fx>/FX_<Name>.spec.md` (or `blender-out/<fx>/` on SHIP); fill type, theme, trigger, duration, fps, palette, blend, the LAYERS table, engine recipe draft, budgets.
-8. ROUTE & EXECUTE:
-   - gleam / glint -> call `surface_add_gleam_effect` (`mode="shader_sweep"` and/or `mode="starburst_mesh"`) or `node_graph_build(tree_type="COMPOSITOR", target_name="Scene", macro="comp_cinematic_glare_grade")` per `references/gleam-and-shimmer.md`;
-   - mesh -> blender-vfx-texture then blender-vfx-mesh;
-   - flipbook -> (blender-vfx-sim if volumetric and the theme is realistic) then blender-vfx-flipbook;
-   - trail -> blender-vfx-texture; chunks -> blender-vfx-sim.
-9. PREVIEW WITH `look`: capture `look(mode="frames", frame_count=6, shading="rendered")` (and `shading="material"`) across $t = 0, 0.1, 0.25, 0.5, 0.75, 1.0$ on dark and light backgrounds.
-10. AUDIT: sub-skill audits; for every flipbook also `docs/blender/scripts/audit_fx_style.py` with THEME set.
+1. WHERE DOES IT PLAY? It decides what is allowed:
+   | Plays in | Allowed | Ends with |
+   |---|---|---|
+   | this Blender film or picture | everything: volumes, simulations, particles, glow in the compositor | the shot itself |
+   | a video or a 2D game | everything, then rendered | sprite sheet or transparent PNG frames |
+   | a game or another 3D program | meshes, textures, sheets, keys, shape keys | files + FX sheet |
+2. THEME: fx_theme = `fx=` argument, else config.md `fx_theme`, else `theme`. Read that row of `docs/blender/reference/vfx-themes.md` (shape language, alpha edges, colours, frames, motion); a custom theme uses its `based_on` row plus its VFX row.
+3. RECIPE: find the effect in `references/cookbook.md`, or `references/gleam-and-shimmer.md` for gleams, glints and rim glow; take its layers and the column of the theme. Not in the list: build from the closest row and say which.
+4. TYPE per layer, the CHEAPEST that reads at this distance (`references/effect-types.md`): gleam, mesh, texture, flipbook, trail, pieces, physics.
+5. TIMING: effect-types.md section 2 and the life curve: build 10-20 percent, peak 20-30, fade 50-70. An effect that happens to someone needs 2-4 frames before (anticipation) and a reaction after.
+6. FX SHEET: more than two layers, or anything that leaves Blender -> copy `docs/blender/templates/fx-spec.md` to `<session_dir>/assets/<fx>/FX_<Name>.spec.md` and fill it.
+7. BUILD the layers:
+   - drawn fire, smoke, explosion, slash, portal (cartoon, anime, comic, stylized, game icons): `fx_drawn(kind="explosion", palette="fire", size=2)`, one call, plays by itself (`references/drawn-effects.md`);
+   - gleam, glint -> `surface_add_gleam_effect(mode="shader_sweep")` or `mode="starburst_mesh"`;
+   - shapes (slash, ring, beam, dome) -> blender-vfx-texture, blender-vfx-mesh; movement with `anim_object_motion`;
+   - real fire, smoke, embers, dust, rain, breaking -> blender-vfx-sim;
+   - sheet -> `render_output(action="sprites", subject=[...], directions=1)` or blender-vfx-flipbook;
+   - light: a real effect lights its surroundings: `scene_light_rig(preset="none", practicals=[{"at": [0, 0, 1], "name": "LGT_FX_Blast", "color": 2200, "on": 40, "off": 48, "fade": 5}])`, on and off with the effect;
+   - glow in the picture: `render_output(action="setup", glow=0.8)`: only what shines, on any background.
+8. SHAKE AND HIT: on an impact `camera_shot(..., shake=0.6)` for a few frames, things nearby move (`motion="shake"`).
+9. LOOK: `look(mode="frames", frame_count=6, shading="rendered")` at the start, the peak and the end, on the real background and once on the opposite brightness.
+10. AUDIT: the sub-skill's audits; for every sheet also `docs/blender/scripts/audit_fx_style.py` with THEME set.
 
 ## Hard rules
 | Rule | Detail |
 |---|---|
-| No Blender-only systems unbaked | particles, simulations, geometry nodes, and procedural gleam ramps are baked to meshes/textures/actions for engine export |
-| Theme obeyed | the theme's row of vfx-themes.md holds; hard-edged themes (lowpoly, voxel, cartoon, comic, pixel) use crisp geometry or alpha and a clean palette |
-| Cheapest first | fewer, bigger, simpler shapes; overdraw is the main cost |
-| Layers capped | pc 4-6, mobile 2-3 |
-| Engine values | every engine value in the recipe is [DOC], [RECALLED] or UNVERIFIED |
-| Readability | verified via `look(mode="frames")` on dark and light backgrounds at gameplay distance |
+| Theme obeyed | hard-edged themes (lowpoly, voxel, cartoon, comic, pixel) use crisp shapes and few clean colours, no soft smoke |
+| Silhouette first | the effect is readable as one flat black shape before colour and glow |
+| Nothing Blender-only in a file | volumes, particles, geometry nodes and live materials are baked to meshes, textures, keys or sheets when the effect leaves Blender |
+| Layers | film: what the shot needs; real-time files: pc 4-6, mobile 2-3 |
+| Values of other programs | [DOC], [RECALLED] or UNVERIFIED, never invented |
+| No sound | the kit makes none; name the moment (frame) where a sound would sit |
 
 ## Done when
-Spec complete, gleam/mesh/flipbook assets pass their audits, `look(mode="frames")` readability screenshots saved.
+The effect reads at its real distance on dark and light; timing follows the curve; audits pass; the shot, sprite sheet or files exist, with their FX sheet when there is one.
 
 ## On fail
 | Failure | Action |
 |---|---|
-| Engine cannot play the chosen type | next type in step 5 order |
-| Looks muddy or inconsistent | vfx-themes.md section 4 fixes (cut colors, harden edges, match palette) |
+| Looks muddy or inconsistent | vfx-themes.md section 4 fixes (fewer colours, harder edges, match the palette) |
+| Does not look like the user's picture | name what differs (tones, rim, smoke, direction), colours from `ref_trace`, one change at a time |
+| Weak, no impact | shorter build, brighter first 2 frames, a lamp, a small shake, one frame of pure flash |
 | Peak too late or pops off | re-time the layers; audit_fx_style peak_position_ok / ends_clear |
-| Over budget | simplify shapes, fewer frames, smaller textures |
+| Hidden by the background | darker or lighter backdrop behind it, or an outline |
+| Other program cannot play the type | next type in effect-types.md section 1 |
+| Over budget | simpler shapes, fewer frames, smaller textures |
 
 ## Next
-blender-vfx-texture / -mesh / -flipbook / -sim, then blender-qa -> blender-export.
+blender-vfx-texture / -mesh / -flipbook / -sim; then blender-camera and blender-render (film), or blender-qa and blender-export (files).

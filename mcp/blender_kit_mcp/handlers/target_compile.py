@@ -6,6 +6,8 @@ game_realtime optimization so cages can be non-destructively restored or re-comp
 """
 import math
 import os
+import zlib
+from array import array
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -19,21 +21,26 @@ except ImportError:
     Vector = None
 
 try:
-    from .session_store import atomic_context_guard, restore_state_from_blend, mirror_state_to_blend
+    from .session_store import TARGET_MODES, atomic_context_guard, mirror_state_to_blend, restore_state_from_blend, unknown_word
 except ImportError:
-    from session_store import atomic_context_guard, restore_state_from_blend, mirror_state_to_blend
+    from session_store import TARGET_MODES, atomic_context_guard, mirror_state_to_blend, restore_state_from_blend, unknown_word
 
 
 def kit_clean_and_strip_shells(
     obj_name: str,
-    weld_dist: float = 0.0005,
+    weld_dist: Optional[float] = None,
     strip_inner_shells: bool = True,
-    shell_ray_dist: float = 0.015,
-    flat_shade: bool = True,
+    shell_ray_dist: Optional[float] = None,
+    flat_shade: Optional[bool] = None,
 ) -> Dict[str, Any]:
+    """Weld, remove hidden inner skins, faces without area and loose points. Distances are a share of the object's
+    size when not given; flat_shade None keeps the shading as it is."""
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    big, unit = _largest_side(obj), _units_per_metre(obj)
+    weld_dist = min(0.0005 * unit, 0.0005 * big) if weld_dist is None else float(weld_dist) * unit
+    shell_ray_dist = 0.015 * big if shell_ray_dist is None else float(shell_ray_dist) * unit
 
     mesh = obj.data
     orig_verts, orig_faces = len(mesh.vertices), len(mesh.polygons)
@@ -50,7 +57,7 @@ def kit_clean_and_strip_shells(
     stripped_shells = 0
     if strip_inner_shells:
         from mathutils.bvhtree import BVHTree
-        bvh = BVHTree.FromBMesh(bm, epsilon=1e-5)
+        bvh = BVHTree.FromBMesh(bm, epsilon=1e-7 * big)
         visited = set()
         comps = []
         for f in bm.faces:
@@ -79,7 +86,7 @@ def kit_clean_and_strip_shells(
                 no = f.normal
                 if no.length < 1e-6:
                     continue
-                origin = f.calc_center_median() + no * 0.0006
+                origin = f.calc_center_median() + no * (0.0006 * big)
                 loc, norm, idx, dist = bvh.ray_cast(origin, no, shell_ray_dist)
                 if loc is not None and idx not in comp_indices:
                     buried_count += 1
@@ -90,7 +97,7 @@ def kit_clean_and_strip_shells(
         if del_faces:
             bmesh.ops.delete(bm, geom=del_faces, context='FACES')
 
-    degen = [f for f in bm.faces if f.calc_area() < 1e-7]
+    degen = [f for f in bm.faces if f.calc_area() < 1e-9 * big * big]
     if degen:
         bmesh.ops.delete(bm, geom=degen, context='FACES')
 
@@ -104,8 +111,9 @@ def kit_clean_and_strip_shells(
     if "custom_normal" in mesh.attributes:
         mesh.attributes.remove(mesh.attributes["custom_normal"])
 
-    for p in mesh.polygons:
-        p.use_smooth = not bool(flat_shade)
+    if flat_shade is not None:
+        for p in mesh.polygons:
+            p.use_smooth = not bool(flat_shade)
 
     mesh.update()
     return {
@@ -119,6 +127,17 @@ def kit_clean_and_strip_shells(
 
 
 mesh_clean_and_strip_shells = kit_clean_and_strip_shells
+
+
+def _largest_side(obj) -> float:
+    """Largest side of the mesh in its own units, never zero."""
+    return max(max(max(c[i] for c in obj.bound_box) - min(c[i] for c in obj.bound_box) for i in range(3)), 1e-9)
+
+
+def _units_per_metre(obj) -> float:
+    """Units of the mesh in one world metre (an object can still carry a scale)."""
+    k = obj.matrix_world.to_scale()
+    return 3.0 / max(1e-9, abs(k.x) + abs(k.y) + abs(k.z))
 
 
 def _resolve_joint_positions(obj, joint_landmarks: Optional[List[List[float]]] = None) -> List[Any]:
@@ -150,13 +169,16 @@ def kit_optimize_quads_to_tris(
     obj_name: str,
     planar_angle_deg: float = 2.5,
     preserve_joint_quads: bool = True,
-    joint_radius: float = 0.18,
+    joint_radius: Optional[float] = None,
     triangulate_static: bool = True,
     joint_landmarks: Optional[List[List[float]]] = None,
 ) -> Dict[str, Any]:
+    """Merge flat areas and cut the rest into triangles; the quads round joints stay (joint_radius: metres,
+    default a tenth of the object's largest side)."""
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    joint_radius = 0.1 * _largest_side(obj) if joint_radius is None else float(joint_radius) * _units_per_metre(obj)
 
     mesh = obj.data
     bm = bmesh.new()
@@ -217,9 +239,23 @@ def kit_optimize_quads_to_tris(
 topo_optimize_quads_to_tris = kit_optimize_quads_to_tris
 
 
-def _backup_or_restore_quad_cage(obj, restore: bool = False) -> str:
+def _mesh_stamp(mesh) -> str:
+    """Short fingerprint of a mesh's points and faces, to see whether somebody changed it."""
+    co = array("f", [0.0]) * (len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get("co", co)
+    return f"{len(mesh.vertices)}:{len(mesh.polygons)}:{zlib.crc32(co.tobytes())}"
+
+
+def _backup_or_restore_quad_cage(obj, restore: bool = False, notes: Optional[List[str]] = None) -> str:
+    """The quad mesh from before the first compile is kept, so a second compile starts from it and not from triangles.
+    A mesh that was edited after the last compile is newer than that copy: then it becomes the kept one."""
     cage_name = f".kit_cage_{obj.name}"
     existing_cage = bpy.data.meshes.get(cage_name)
+    if existing_cage is not None and obj.get("kit_compiled") != _mesh_stamp(obj.data):
+        bpy.data.meshes.remove(existing_cage)
+        existing_cage = None
+        if notes is not None:
+            notes.append(f"{obj.name} was edited since the last compile: this version is the new cage")
     if restore and existing_cage is not None:
         old_mesh = obj.data
         obj.data = existing_cage.copy()
@@ -238,19 +274,20 @@ def _backup_or_restore_quad_cage(obj, restore: bool = False) -> str:
 def kit_compile_target(
     obj_name: str,
     target_mode: str = "game_realtime",
-    tri_budget: int = 2500,
+    tri_budget: int = 0,
     subd_levels: int = 2,
     render_levels: int = 3,
     preserve_joint_quads: bool = True,
-    joint_radius: float = 0.18,
+    joint_radius: Optional[float] = None,
     joint_landmarks: Optional[List[List[float]]] = None,
 ) -> Dict[str, Any]:
     obj = bpy.data.objects.get(obj_name)
     if not obj or obj.type != 'MESH':
         return {"error": f"Mesh object '{obj_name}' not found"}
+    notes: List[str] = []
 
     if target_mode == "film_cinematic":
-        _backup_or_restore_quad_cage(obj, restore=True)
+        _backup_or_restore_quad_cage(obj, restore=True, notes=notes)
         for p in obj.data.polygons:
             p.use_smooth = True
 
@@ -272,8 +309,10 @@ def kit_compile_target(
         quads = sum(1 for p in obj.data.polygons if len(p.vertices) == 4)
         tris = sum(1 for p in obj.data.polygons if len(p.vertices) == 3)
         ngons = sum(1 for p in obj.data.polygons if len(p.vertices) > 4)
+        obj["kit_compiled"] = _mesh_stamp(obj.data)
         return {
             "object": obj.name,
+            **({"notes": notes} if notes else {}),
             "target_mode": "film_cinematic",
             "cage_quads": quads,
             "cage_tris": tris,
@@ -283,12 +322,12 @@ def kit_compile_target(
         }
 
     elif target_mode == "game_realtime":
-        cage_name = _backup_or_restore_quad_cage(obj, restore=True)
-        for m in list(obj.modifiers):
-            if m.type in ("SUBSURF", "BEVEL") and m.name.startswith("KIT_"):
+        cage_name = _backup_or_restore_quad_cage(obj, restore=True, notes=notes)
+        for m in list(obj.modifiers):  # only what the film version of this tool added; a bevel you made yourself stays
+            if m.name in ("KIT_SUBD_BEVEL", "KIT_SUBSURF"):
                 obj.modifiers.remove(m)
 
-        clean_res = kit_clean_and_strip_shells(obj.name, flat_shade=True)
+        clean_res = kit_clean_and_strip_shells(obj.name)
         opt_res = kit_optimize_quads_to_tris(
             obj.name,
             planar_angle_deg=2.5,
@@ -298,9 +337,17 @@ def kit_compile_target(
             joint_landmarks=joint_landmarks,
         )
         total_tris = opt_res["total_triangles"]
+        live = [m.name for m in obj.modifiers if m.type != "ARMATURE" and m.show_viewport]
+        if live:  # they are in the exported file, so they count
+            bpy.context.view_layer.update()
+            ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            total_tris = sum(len(p.vertices) - 2 for p in ev.data.polygons)
+            notes.append(f"live modifiers {live} make {total_tris} triangles; mesh_modifier(action='apply_all') before UVs and baking")
         budget_ok = (tri_budget <= 0) or (total_tris <= tri_budget)
+        obj["kit_compiled"] = _mesh_stamp(obj.data)
         return {
             "object": obj.name,
+            **({"notes": notes} if notes else {}),
             "target_mode": "game_realtime",
             "backup_cage": cage_name,
             "stripped_inner_shells": clean_res["stripped_inner_shells"],
@@ -308,7 +355,7 @@ def kit_compile_target(
             "tris": opt_res["tris"],
             "ngons": opt_res["ngons"],
             "total_triangles": total_tris,
-            "tri_budget": tri_budget,
+            "tri_budget": tri_budget or None,
             "pass": opt_res["ngons"] == 0 and budget_ok,
         }
 
@@ -317,24 +364,26 @@ def kit_compile_target(
         hp_name = f"{base_stem}_HP"
         lp_name = f"{base_stem}_LP"
 
-        hp_obj = bpy.data.objects.get(hp_name)
-        if not hp_obj:
-            hp_mesh = obj.data.copy()
-            hp_mesh.name = f"{hp_name}_Mesh"
-            hp_obj = bpy.data.objects.new(hp_name, hp_mesh)
-            hp_obj.matrix_world = obj.matrix_world.copy()
-            for c in obj.users_collection:
-                c.objects.link(hp_obj)
+        def twin(name):
+            """The _HP or _LP object, made again from the source mesh unless it was edited by hand since."""
+            tw = bpy.data.objects.get(name)
+            if tw is None:
+                tw = bpy.data.objects.new(name, obj.data.copy())
+                for c in obj.users_collection:
+                    c.objects.link(tw)
+            elif tw != obj:
+                if tw.get("kit_compiled") != _mesh_stamp(tw.data):
+                    notes.append(f"{name} was edited by hand: kept as it is, delete it to build it from {obj.name} again")
+                    return tw
+                old = tw.data
+                tw.data = obj.data.copy()
+                if old.users == 0:
+                    bpy.data.meshes.remove(old)
+            tw.data.name = f"{name}_Mesh"
+            tw.matrix_world = obj.matrix_world.copy()
+            return tw
 
-        lp_obj = bpy.data.objects.get(lp_name)
-        if not lp_obj:
-            lp_mesh = obj.data.copy()
-            lp_mesh.name = f"{lp_name}_Mesh"
-            lp_obj = bpy.data.objects.new(lp_name, lp_mesh)
-            lp_obj.matrix_world = obj.matrix_world.copy()
-            for c in obj.users_collection:
-                c.objects.link(lp_obj)
-
+        hp_obj, lp_obj = twin(hp_name), twin(lp_name)
         hp_res = kit_compile_target(hp_obj.name, target_mode="film_cinematic", subd_levels=subd_levels, render_levels=render_levels)
         lp_res = kit_compile_target(
             lp_obj.name,
@@ -345,13 +394,27 @@ def kit_compile_target(
             joint_landmarks=joint_landmarks,
         )
         return {
+            **({"notes": notes} if notes else {}),
             "target_mode": "dual_cage",
             "hp": hp_res,
             "lp": lp_res,
             "pass": hp_res.get("pass", False) and lp_res.get("pass", False),
         }
 
-    return {"error": f"Unknown target_mode '{target_mode}'"}
+    return unknown_word("target_mode", target_mode, TARGET_MODES)
+
+
+def _first_operator(*paths: str):
+    """The first operator of these that exists in this Blender (bpy.ops hands out a wrapper for any name)."""
+    for path in paths:
+        mod, name = path.split(".")
+        op = getattr(getattr(bpy.ops, mod, None), name, None)
+        try:
+            op.get_rna_type()
+            return op
+        except Exception:
+            continue
+    return None
 
 
 def kit_export_asset(
@@ -385,6 +448,10 @@ def kit_export_asset(
         "FBX": (getattr(bpy.ops.export_scene, "fbx", None), ".fbx", {"apply_scale_options": "FBX_SCALE_ALL", "add_leaf_bones": False}),
         "USD": (getattr(bpy.ops.wm, "usd_export", None), ".usd", {"selected_objects_only": True}),
         "ALEMBIC": (getattr(bpy.ops.wm, "alembic_export", None), ".abc", {"selected": True}),
+        "OBJ": (getattr(bpy.ops.wm, "obj_export", None), ".obj", {"apply_modifiers": True}),
+        "STL": (_first_operator("wm.stl_export", "export_mesh.stl"), ".stl",
+                {"apply_modifiers": True, "use_mesh_modifiers": True, "global_scale": 1000.0}),
+        "PLY": (getattr(bpy.ops.wm, "ply_export", None), ".ply", {"apply_modifiers": True}),
     }
     if fmt_u not in op_map:
         return {"error": f"Unsupported export format '{fmt}'. Valid: {sorted(op_map.keys())}", "export_ok": False}
@@ -399,8 +466,22 @@ def kit_export_asset(
         out_file = Path.cwd() / "blender-out" / asset_name / "export" / f"{asset_name}{ext}"
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
-    props = {p.identifier for p in op.get_rna_type().properties}
+    try:
+        props = {p.identifier for p in op.get_rna_type().properties}
+    except Exception:  # bpy.ops hands out a wrapper for any name; only a real operator has an RNA type
+        return {"error": f"Exporter operator for '{fmt_u}' is unavailable in this Blender build", "export_ok": False}
     merged_opts = dict(default_opts)
+    # Applying modifiers on export drops every shape key (faces, baked cloth) without a word, so keep them off then.
+    keyed = [n for n in objects if getattr(bpy.data.objects[n].data, "shape_keys", None)]
+    notes = []
+    if fmt_u == "STL" and "global_scale" not in (options or {}):
+        notes.append("STL has no unit: written in millimetres, as 3D printing programs expect (options={'global_scale': 1} for metres)")
+    apply_key = next((k for k in ("export_apply", "use_mesh_modifiers") if k in default_opts or k in props), None)
+    if keyed and apply_key and apply_key not in (options or {}):
+        merged_opts[apply_key] = False
+        left = sorted({m.name for n in keyed for m in bpy.data.objects[n].modifiers if m.type != "ARMATURE" and m.show_viewport})
+        notes.append(f"shape keys on {keyed[:6]}: modifiers were not applied, or the keys would be lost"
+                     + (f"; not in the file: {left[:6]} (apply them before the keys are made)" if left else ""))
     merged_opts.update(options or {})
     merged_opts["filepath"] = str(out_file)
     if "use_selection" in props:
@@ -409,6 +490,8 @@ def kit_export_asset(
         merged_opts["selected_objects_only"] = True
     elif "selected" in props:
         merged_opts["selected"] = True
+    elif "export_selected_objects" in props:
+        merged_opts["export_selected_objects"] = True
 
     kept = {k: v for k, v in merged_opts.items() if k in props}
     dropped = sorted(set(merged_opts.keys()) - set(kept.keys()))
@@ -432,4 +515,5 @@ def kit_export_asset(
         "options_dropped_unsupported": dropped,
         "blender_version": bpy.app.version_string,
         "export_ok": ok,
+        **({"notes": notes} if notes else {}),
     }

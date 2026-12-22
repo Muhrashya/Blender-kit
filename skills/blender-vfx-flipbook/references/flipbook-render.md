@@ -1,4 +1,6 @@
-# Flipbook render
+# Flipbook render by hand
+
+`render_output(action="sprites", directions=1)` does all of this in one call. Use this file for script mode, for an own camera or for a layout that the tool does not make.
 
 Contents: 1 grid | 2 render setup | 3 loop | 4 packing
 
@@ -8,13 +10,13 @@ Contents: 1 grid | 2 render setup | 3 loop | 4 packing
 | Small hit or puff | 4x4 | 128 | 512 |
 | Smoke or fire | 6x6 or 8x8 | 128-256 | 768-2048 |
 | Mobile | 4x4 | 64-128 | 256-512 |
-Sheet and frame sizes power-of-two where the engine requires it (e.g. 4x4 of 128 = 512). A 6x6 grid of 128 gives 768, not a power of two: use 8x8 or 4x4 when engine.md requires power-of-two sheets.
+Sheet and frame sizes power-of-two where the other program needs it (e.g. 4x4 of 128 = 512). A 6x6 grid of 128 gives 768, not a power of two: use 8x8 or 4x4 then.
 
 ## 2. Render setup
 ```python
 import bpy
 sc = bpy.context.scene
-print([i.identifier for i in bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items])   # pick the real EEVEE id
+# render engine: keep what the scene uses, or set one of engine_ids() (ground-rules.md section 3)
 sc.render.film_transparent = True
 sc.render.image_settings.file_format = 'PNG'
 sc.render.image_settings.color_mode = 'RGBA'

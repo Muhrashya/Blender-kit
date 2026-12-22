@@ -1,50 +1,57 @@
 ---
 name: blender-export
-description: "Use when exporting a finished Blender asset to a file for another app, game engine or the web - FBX or GLB/glTF, axis and scale, apply modifiers, deform-only skeleton, animation clips, textures, naming, import test, driven by the export profile in engine.md. Triggers: export, FBX, GLB, glTF, import into another app, scale wrong, rotated 90."
+description: "Use when a finished object, character, animation or scene must leave Blender as a file - GLB/glTF, FBX, USD, Alembic, OBJ, STL, PLY - for a game, an app, a website, another 3D program or a 3D printer; axis and scale, applied modifiers, baked textures, skeleton, clips, shape keys, import test. Triggers: export, FBX, GLB, STL, import into, scale wrong, rotated 90, ekspor."
 ---
-# Export (engine profile driven)
+# Export (a file for another program)
 
 ## Requires
-state.md qa = PASS for the CURRENT asset version (no STALE stages). `docs/blender/engine.md` (the export profile; default generic-gltf) filled: Import, Coordinates, Mesh rules, Rig, Animation, Materials, Export call. Theme: shapes, topology, textures, colours and timing travel in the file; toon, cel, halftone shading and compositor effects stay in Blender renders, and an inverted-hull outline exports only if the user wants it applied as geometry. Checkpoint.
+state.md qa = PASS for the CURRENT version (no STALE stages). `docs/blender/engine.md`: the export profile (default generic-gltf, with a table of which format fits where). Pictures and videos are not exported: blender-render.
 
 ## Inputs
-Objects to export (names) | formats (from engine.md preferred) | clips (animated assets) | destination folder (`blender-out/<asset>/export/`).
+Objects (names) | where the file goes | format (else from the profile) | clips | destination folder (default `blender-out/<asset>/export/` in the project, so the user finds the file).
 
 ## Steps
 1. GATE: read state.md; any STALE or FAIL stage -> stop, route to it.
-2. PROFILE: read engine.md. List every UNVERIFIED or [RECALLED] row that this export depends on; show it to the user in the report.
-3. CHECKPOINT (`workflow_checkpoint(asset_name=..., tag="pre-export")` or `checkpoint.py`).
-4. PREPARE a clean selection per `references/exporters.md` section 1 (deliverables only; no references, cameras, lights, simulation objects, helper bones).
-5. TRIANGULATE only if engine.md says so (export copy or exporter option; never the working mesh).
-6. OPTIONS & NATIVE EXPORT (`export_asset` / `kit_export_asset` in `docs/blender/scripts/blender_kit_ops.py`):
-   - Call MCP tool `export_asset(objects=[...], asset_name=..., fmt="GLB"|"FBX"|"USD"|"ALEMBIC", options=..., require_ship=True)` (or `docs/blender/scripts/export_asset.py` in script mode).
-   - `export_asset` verifies `last_qa_verdict == "SHIP"`, introspects supported exporter RNA properties for THIS Blender version, drops unsupported keys and reports them, and requires `export_ok=True` with `bytes > 0`.
-7. VERIFY in Blender: re-import into a temporary scene or inspect the file size and object list (exporters.md section 3).
-9. REPORT: file paths, bytes, options used, options dropped, engine.md rows relied on that are UNVERIFIED/[RECALLED], and the engine import test steps from engine.md.
-10. LOG: assets.md row (Status SHIP, date), state.md.
+2. FORMAT from the destination: game, web, viewer GLB; older programs FBX; film programs USD or ALEMBIC; 3D printer STL; plain mesh OBJ or PLY. Read engine.md; list every UNVERIFIED or [RECALLED] row this export depends on and show it in the report.
+3. WHAT TRAVELS? Tell the user before, not after:
+   | In Blender | In the file |
+   |---|---|
+   | procedural materials | bake first: `bake_maps(..., apply=true)`; flat colours and glow: `palette=true`, one tiny picture for all objects |
+   | toon, cel, halftone look, `glow=` of the render | stays in Blender (glowing colours travel; the shine round them is a setting of the other program); colours travel; an outline shell only when applied as geometry |
+   | hair strands | `output="cards"` or `output="locks"` |
+   | cloth, jelly | shape keys (`shape_keys=true` in `sim_setup`) or Alembic |
+   | rain, smoke, fire, sea, scatter instances | sheets, meshes or `output="objects"` |
+   | lights, cameras | cameras in glTF; lights as an exporter option; else rebuilt |
+4. CHECKPOINT: `workflow_checkpoint(asset_name=..., tag="pre-export")` (script mode: `docs/blender/scripts/checkpoint.py`).
+5. PREPARE per `references/exporters.md` section 1: only deliverables; no references, stand-ins, simulation helpers, cutters.
+6. EXPORT: `export_asset(objects=[...], asset_name=..., fmt="GLB", require_ship=True)` (script mode: `docs/blender/scripts/export_asset.py`). It uses only options that this Blender knows, reports the ones it dropped, and leaves modifiers unapplied on objects with shape keys (applying removes the keys; it says so in `notes`). Triangulate only if engine.md says so, on a copy.
+7. VERIFY: `export_ok` true, `bytes` > 0; import the file into an empty scene: size in metres, facing, materials, clips, shape keys (exporters.md section 3).
+8. REPORT: file paths, bytes, options used and dropped, notes, unverified rows, and the import test steps from engine.md for the user.
+9. LOG: assets.md row (Status SHIP, date), state.md.
 
 ## Hard rules
 | Rule | Detail |
 |---|---|
-| No SHIP, no export | qa verdict required for this version |
-| Introspect options | never pass an exporter argument that the introspection list does not contain |
-| Engine facts | only from engine.md with their labels; UNVERIFIED rows are disclosed, never filled |
-| Clean selection | `use_selection` true; deliverables only |
-| Scale and axis | from engine.md; unknown -> export a 1 m cube first and ask the user to measure it in the engine |
-| Textures | relative paths or packed; report where they are |
-| File check | exists and non-empty, or the export did not happen |
+| No SHIP, no export | the QA verdict is for this version |
+| Introspect options | never pass an exporter argument that this Blender does not list |
+| Facts about other programs | only from engine.md with their labels; UNVERIFIED rows are said, never filled |
+| Clean selection | deliverables only |
+| Scale and axis | from engine.md; unknown -> export a 1 m cube first and ask the user to measure it there |
+| 3D print | STL is written in millimetres; closed mesh, walls at least 1.2 mm, flat side down |
+| File check | exists and is not empty, or the export did not happen |
 
 ## Done when
-`EXPORT_OK=True`, file(s) verified, report delivered with the import test steps, assets.md updated.
+`export_ok` is true, the file was imported again and looks the same, the report with the test steps is delivered, assets.md is updated.
 
 ## On fail
 | Failure | Action |
 |---|---|
-| Option not supported | script reports dropped keys; use the version's equivalent from the introspection list |
-| Empty or tiny file | wrong selection; modifiers hiding geometry; re-check selection and visibility |
-| Wrong scale/rotation in engine | blender-diagnose row C; adjust options per engine.md; re-export |
-| Animations missing | animation option (name differs per version) from introspection |
+| Option not supported | the tool reports dropped keys; use this version's equivalent |
+| Empty or tiny file | wrong names, hidden objects, modifiers that hide geometry |
+| Grey or missing textures | not baked, or not applied: step 3 |
+| Wrong size or rotation there | blender-diagnose table C; options per engine.md; export again |
+| Clips or face shapes missing | animation option of this version; notes about shape keys |
 | STALE stages | run blender-qa again |
 
 ## Next
-User runs the engine import test; then blender-qa logs the result, or blender-diagnose if the engine shows a problem.
+The user runs the import test; then blender-qa logs the result, or blender-diagnose if something is wrong there.

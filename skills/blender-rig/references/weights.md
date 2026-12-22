@@ -9,7 +9,7 @@ Select the mesh(es), then the armature (active), run parent with automatic weigh
 | Step | Action |
 |---|---|
 | 1 | remove weights below 0.001 and clean empty groups |
-| 2 | limit total influences to the engine value (operator `bpy.ops.object.vertex_group_limit_total` with `limit` = value; if the poll fails, print the error and report, do not guess a mode) |
+| 2 | limit total influences (4 for most real-time files, 8 for film) (operator `bpy.ops.object.vertex_group_limit_total` with `limit` = value; if the poll fails, print the error and report, do not guess a mode) |
 | 3 | normalize all (`bpy.ops.object.vertex_group_normalize_all`) |
 | 4 | smooth only the joint zones, not whole limbs |
 | 5 | hands: apply the ramp table from hand-topology.md section 8 |

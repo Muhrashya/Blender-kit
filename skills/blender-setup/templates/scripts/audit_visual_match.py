@@ -33,7 +33,9 @@ for obj in objs:
         if mat and mat.use_nodes and mat.node_tree:
             for n in mat.node_tree.nodes:
                 if n.type == 'TEX_IMAGE' and n.image and n.image.size[0] > 0 and n.image.size[1] > 0:
-                    slot_images[s_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:])
+                    # small colour pictures only: over a drawing or a photo the colours of a face may differ
+                    small = max(n.image.size) <= 256
+                    slot_images[s_idx] = (n.image.size[0], n.image.size[1], n.image.pixels[:] if small else None)
                     break
 
     if uv_layer and slot_images:
@@ -43,6 +45,8 @@ for obj in objs:
             if not entry:
                 continue
             W, H, px = entry
+            if px is None:
+                continue
             cols = []
             for li in poly.loop_indices:
                 uv = uv_data[li].uv

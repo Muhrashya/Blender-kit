@@ -7,7 +7,7 @@ TARGET = None              # single object name, or None
 TARGETS = []               # optional list of object names
 ARMATURE = None            # armature object name (enables joint checks), or None
 TARGET_MODE = "game_realtime"  # "game_realtime" | "film_cinematic"
-JOINT_RADIUS_EDGES = 3.0   # [START] joint zone radius = this x median edge length
+JOINT_RADIUS_EDGES = 3.0   # [START] joint zone radius = this x median edge length, at least 4.5 % of the size
 THIN_RATIO = 4.0           # [START] quad longest/shortest edge ratio flagged above this
 SPIKE_RATIO = 3.0          # [START] edge length vs median flagged above this (or below 1/this)
 NONPLANAR = 0.05           # [START] max vertex distance from face plane / mean edge length
@@ -77,12 +77,20 @@ if ARMATURE and ARMATURE in bpy.data.objects:
     joints = [arm.matrix_world @ b.head_local for b in arm.data.bones if b.parent]
     inv = obj.matrix_world.inverted()
     joints = [inv @ j for j in joints]
-    rad = JOINT_RADIUS_EDGES * med
+    rad = max(JOINT_RADIUS_EDGES * med, 0.045 * max(max(c[i] for c in obj.bound_box) - min(c[i] for c in obj.bound_box) for i in range(3)))   # 8 cm on a person
     near = lambda p: any((p - j).length <= rad for j in joints)
+    # parts that hang on one single bone (armour, robots) do not bend: poles and triangles are fine there
+    lay, owner = bm.verts.layers.deform.active, {}
+    for v in bm.verts:
+        w = {g: x for g, x in v[lay].items() if x > 0.0} if lay else {}
+        top = max(w, key=w.get) if w else None
+        owner[v.index] = top if top is not None and w[top] > 0.98 * sum(w.values()) else None
+    stiff_f = {f.index for f in bm.faces if owner[f.verts[0].index] is not None and len({owner[v.index] for v in f.verts}) == 1}
+    stiff_v = {v.index for v in bm.verts if v.link_faces and all(f.index in stiff_f for f in v.link_faces)}
     joint_report = {
         "joints_checked": len(joints), "radius": round(rad, 5),
-        "poles_near_joints": [i for i in poles3 + poles5 + poles6p if near(bm.verts[i].co)][:LIMIT],
-        "tris_near_joints": [i for i in tris if near(bm.faces[i].calc_center_median())][:LIMIT],
+        "poles_near_joints": [i for i in poles3 + poles5 + poles6p if i not in stiff_v and near(bm.verts[i].co)][:LIMIT],
+        "tris_near_joints": [i for i in tris if i not in stiff_f and near(bm.faces[i].calc_center_median())][:LIMIT],
         "ngons_near_joints": [i for i in ngons if near(bm.faces[i].calc_center_median())][:LIMIT],
     }
 
