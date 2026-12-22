@@ -38,7 +38,7 @@ except ImportError:
     import skill_gateway as _skill_gateway
 
 _SERVER_INSTRUCTIONS = (
-    "Blender-Kit v4.2 Skill Gateway is active. For ANY Blender 3D task (even without typing /blender): "
+    "Blender-Kit v4.3 Skill Gateway is active. For ANY Blender 3D task (even without typing /blender): "
     "1) Call skill_gateway(prompt=<user request>, has_reference=<true when the user attached or linked an image>) "
     "BEFORE any mutating Blender tool. It classifies the request, loads the SKILL.md rules and returns a stage_token, "
     "plus `constraints` and `also_mentioned`: record those in brief.md; they never switch the stage. "
@@ -130,7 +130,7 @@ def skill_gateway(
     Skill Gateway entry point: call BEFORE mutating Blender to classify the request with intents.md,
     load the matching SKILL.md rules and acquire a stage_token. Set has_reference=True when the user
     attached or linked a reference image (a modeling request then starts with blender-ref).
-    Returns constraints (tri budget, engine, style) and also_mentioned intents for brief.md.
+    Returns constraints (tri budget, engine, theme) and also_mentioned intents for brief.md.
     Actions: 'enter' (default), 'complete', 'status', 'set_mode'.
     """
     act = (action or "enter").lower()
@@ -152,7 +152,7 @@ def skill_gateway(
 
 @mcp.tool()
 def skill_list() -> Dict[str, Any]:
-    """List all 21 installed Blender-Kit skills, descriptions, and recommended MCP tools."""
+    """List all installed Blender-Kit skills (22), descriptions, and recommended MCP tools."""
     return _skill_gateway.list_skills()
 
 
@@ -437,10 +437,19 @@ def mesh_modifier(
     mod_name: Optional[str] = None,
     apply_now: bool = False,
     settings: Optional[Dict[str, Any]] = None,
+    recipe: Optional[str] = None,
+    stack: Optional[List[Dict[str, Any]]] = None,
+    index: Optional[int] = None,
+    count: int = 6,
+    center: Optional[List[float]] = None,
+    axis: str = "Z",
     agent_role: str = "orchestrator",
 ) -> Dict[str, Any]:
     """
-    Manage Blender modifiers natively (add, apply via isolated single-modifier depsgraph, remove).
+    Model with modifiers, non-destructively. action: add | set | apply | apply_all | remove | move | list | stack | recipe.
+    recipe (sizes scale with the object): mirror_x, smooth, hard_surface, shell, array_line, array_ring (count, center,
+    axis), rock, voxelize (count = blocks across), lowpoly_facets, bend, twist, taper, lathe, wireframe.
+    stack: [{"type": "BEVEL", "name": "...", "settings": {...}}, ...]. Angles in radians, or degrees with a _deg suffix.
     """
     return _call_native(
         "kit_modifier",
@@ -451,6 +460,12 @@ def mesh_modifier(
             "mod_name": mod_name,
             "apply_now": apply_now,
             "settings": settings or {},
+            "recipe": recipe,
+            "stack": stack,
+            "index": index,
+            "count": count,
+            "center": center,
+            "axis": axis,
             "agent_role": agent_role,
         },
     )
@@ -1166,6 +1181,113 @@ def material_recolor(
         tool_name="material_recolor",
         stage_token=stage_token,
     )
+
+@mcp.tool()
+def mesh_sculpt(
+    obj_name: str,
+    op: str = "draw",
+    points: Optional[List[List[float]]] = None,
+    radius: Optional[float] = None,
+    strength: float = 0.5,
+    falloff: str = "smooth",
+    direction: Optional[List[float]] = None,
+    symmetry_x: bool = False,
+    iterations: int = 1,
+    voxel_size: Optional[float] = None,
+    levels: int = 1,
+    side: str = "+X",
+    noise_scale: Optional[float] = None,
+    seed: int = 0,
+    snap: bool = True,
+    agent_role: str = "orchestrator",
+) -> Dict[str, Any]:
+    """
+    Sculpt any mesh with strokes given as data (works headless and with the Blender window open).
+    Stroke ops (points = a stroke in world space that snaps to the surface; radius in metres, default 10% of size):
+    draw, clay, inflate, deflate, grab (direction), smooth (iterations), flatten, pinch, crease, noise (noise_scale, seed).
+    inflate, deflate, smooth and noise without points work on the whole mesh. symmetry_x mirrors the stroke.
+    Mesh ops: remesh (voxel_size, default size/64) for even density first, subdivide (levels), symmetrize (side +X or -X).
+    """
+    return _call_native(
+        "kit_sculpt",
+        {
+            "obj_name": obj_name, "op": op, "points": points, "radius": radius, "strength": strength,
+            "falloff": falloff, "direction": direction, "symmetry_x": symmetry_x, "iterations": iterations,
+            "voxel_size": voxel_size, "levels": levels, "side": side, "noise_scale": noise_scale, "seed": seed,
+            "snap": snap, "agent_role": agent_role,
+        },
+        tool_name="mesh_sculpt",
+    )
+
+
+@mcp.tool()
+def look_apply_theme(
+    theme: str = "cartoon",
+    obj_names: Optional[List[str]] = None,
+    action: str = "apply",
+    outline: Optional[bool] = None,
+    outline_width: Optional[float] = None,
+    outline_color: Optional[List[float]] = None,
+    render: bool = True,
+    engine: Optional[str] = None,
+    pixel_size: int = 128,
+    lights: bool = False,
+    color: Optional[List[float]] = None,
+    agent_role: str = "orchestrator",
+) -> Dict[str, Any]:
+    """
+    Give objects a theme's look: realistic, stylized, lowpoly, voxel, cartoon, anime, comic or pixel (a custom theme:
+    pass its based_on theme). Builds themed copies of the materials (PBR, painted, flat, 3-step toon, 2-tone cel with rim,
+    halftone), an inverted-hull outline (width = fraction of the object's size), render settings (EEVEE, view transform,
+    film filter, pixel resolution) and an optional light rig. Keeps textures. action: apply | check | remove (restores).
+    """
+    return _call_native(
+        "kit_theme_look",
+        {
+            "theme": theme, "obj_names": obj_names, "action": action, "outline": outline,
+            "outline_width": outline_width, "outline_color": outline_color, "render": render, "engine": engine,
+            "pixel_size": pixel_size, "lights": lights, "color": color, "agent_role": agent_role,
+        },
+        tool_name="look_apply_theme",
+    )
+
+
+@mcp.tool()
+def anim_object_motion(
+    obj_name: str,
+    motion: str = "spin",
+    frame_start: int = 1,
+    frame_end: int = 48,
+    axis: str = "Z",
+    amount: Optional[float] = None,
+    timing: Optional[str] = None,
+    theme: Optional[str] = None,
+    pivot: Optional[List[float]] = None,
+    loop: Optional[bool] = None,
+    cycles: int = 1,
+    seed: int = 0,
+    clip_name: Optional[str] = None,
+    set_scene_range: bool = False,
+    agent_role: str = "orchestrator",
+) -> Dict[str, Any]:
+    """
+    Animate any object without a rig: spin, turntable, bob, float, bounce, squash_stretch, pulse, shake, swing,
+    hinge (pivot), orbit (pivot), wobble, pop_in. amount: degrees for turns, metres for moves, a ratio for scale.
+    timing: smooth | snappy | twos | threes | stepped | hold (default from theme: realistic smooth, stylized snappy,
+    lowpoly snappy, voxel stepped, cartoon snappy, anime twos, comic hold, pixel stepped). Motions on different
+    channels stack (spin + bob).
+    """
+    return _call_native(
+        "kit_object_motion",
+        {
+            "obj_name": obj_name, "motion": motion, "frame_start": frame_start, "frame_end": frame_end,
+            "axis": axis, "amount": amount, "timing": timing, "theme": theme, "pivot": pivot, "loop": loop,
+            "cycles": cycles, "seed": seed, "clip_name": clip_name, "set_scene_range": set_scene_range,
+            "agent_role": agent_role,
+        },
+        tool_name="anim_object_motion",
+    )
+
 
 
 def main() -> None:

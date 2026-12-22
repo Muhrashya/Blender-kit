@@ -1,11 +1,11 @@
 ---
 name: blender-export
-description: "Use when exporting a finished Blender asset to a game engine or web - FBX or GLB/glTF, axis and scale, apply modifiers, deform-only skeleton, animation clips, textures, naming, import test. Triggers: export, FBX, GLB, glTF, import into Roblox/Unity/Unreal/Godot, scale wrong, rotated 90."
+description: "Use when exporting a finished Blender asset to a file for another app, game engine or the web - FBX or GLB/glTF, axis and scale, apply modifiers, deform-only skeleton, animation clips, textures, naming, import test, driven by the export profile in engine.md. Triggers: export, FBX, GLB, glTF, import into another app, scale wrong, rotated 90."
 ---
 # Export (engine profile driven)
 
 ## Requires
-state.md qa = PASS for the CURRENT asset version (no STALE stages). `docs/blender/engine.md` filled: Import, Coordinates, Mesh rules, Rig, Animation, Materials, Export call. Checkpoint.
+state.md qa = PASS for the CURRENT asset version (no STALE stages). `docs/blender/engine.md` (the export profile; default generic-gltf) filled: Import, Coordinates, Mesh rules, Rig, Animation, Materials, Export call. Theme: shapes, topology, textures, colours and timing travel in the file; toon, cel, halftone shading and compositor effects stay in Blender renders, and an inverted-hull outline exports only if the user wants it applied as geometry. Checkpoint.
 
 ## Inputs
 Objects to export (names) | formats (from engine.md preferred) | clips (animated assets) | destination folder (`blender-out/<asset>/export/`).

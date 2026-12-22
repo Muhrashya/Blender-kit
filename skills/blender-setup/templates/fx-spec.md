@@ -4,10 +4,10 @@ Written by blender-vfx. This file is the contract between Blender and the game e
 Blender cannot export its particles, simulations or geometry nodes. The engine rebuilds the effect from the assets + this recipe.
 
 type: mesh | flipbook | trail | texture | chunks | baked
-fx_style: realistic | stylized | lowpoly | voxel
+fx_theme: <a theme row of docs/blender/reference/vfx-themes.md>
 trigger: loop | one-shot | on-hit
 duration_s:                      fps:
-style:                           palette: #hex, #hex
+theme:                           palette: #hex, #hex
 blend: additive | alpha | cutout | multiply
 engine_profile:                  platform: pc | mobile
 camera_distance: close | mid | far
@@ -34,7 +34,7 @@ Fill with values the engine exposes. Anything not confirmed in engine.md is writ
 ## Budgets
 tris: / texture KB: / max simultaneous instances: / estimated overdraw (stacked transparent screen area):
 
-## Style audit (flipbooks)
+## Theme audit (flipbooks)
 audit_fx_style: peak_ratio= | end_energy_ratio= | soft_alpha_ratio= | colors= | pass=
 
 ## Readability test

@@ -11,7 +11,7 @@ Contents: 1 when to ask | 2 question format | 3 stage decision tables | 4 record
 | `every_call` | Confirm before every mutating call |
 | `upfront_grill` | Ask all stage tables below once, at the start of the asset |
 
-In every mode, inspect the scene (`get_scene_info` / `look`) and any reference images first. Never ask what the request, `config.md`, `state.md`, or the live scene already answers: a gateway `constraints` value (tri budget, engine, style) is an answer.
+In every mode, inspect the scene (`get_scene_info` / `look`) and any reference images first. Never ask what the request, `config.md`, `state.md`, or the live scene already answers: a gateway `constraints` value (tri budget, engine, theme) is an answer.
 
 ## 2. Question format (Q1, Q2, Q3...)
 Present a concise numbered **Decision List** (using the native `ask_question` UI tool when available, or formatted markdown options):

@@ -32,9 +32,10 @@ Fill BEFORE modeling. Observed = visible in the image. Assumed = not visible, yo
 | Item | Chosen simplest assumption | Critical? (ask user if yes) |
 |---|---|---|
 
-## 8. Style match
-- Style file in use:
-- Deviations the image has from that style:
+## 8. Theme match
+- Theme in use (docs/blender/theme.md):
+- Nearest built-in theme, if the picture has its own look (then make a custom theme):
+- Deviations the image has from that theme:
 
 ## 9. Verdict
 - Enough to model? yes / no (if no: the single question to ask)

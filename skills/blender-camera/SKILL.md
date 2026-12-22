@@ -5,7 +5,7 @@ description: "Use when planning or animating cinematic camera work in Blender - 
 # Camera (cinematic shots)
 
 ## Requires
-brief.md (asset or scene, purpose). Subject objects exist in the scene. `docs/blender/engine.md` Camera rows when the camera animation leaves Blender. Scene fps from engine.md or the render target.
+brief.md (asset or scene, purpose). Subject objects exist in the scene. `docs/blender/engine.md` Camera rows when the camera animation leaves Blender. Scene fps from engine.md or the render target. `docs/blender/theme.md` rows Lighting, Colour, Post effects and Render for renders.
 
 ## Inputs
 Per shot: purpose (story beat or showcase goal) | subject object name | duration | deliverable (rendered frames/video, or camera animation for the engine).
@@ -17,7 +17,7 @@ Per shot: purpose (story beat or showcase goal) | subject object name | duration
 4. RIG: run `docs/blender/scripts/camera_rig.py` (edit the SHOTS list at the bottom): target-driven pan/tilt, straight dolly/track/boom, zoom, dolly zoom, arc pivot, roll, baked handheld, bird's-eye. Names: `CAM_<Shot>`, `CAMRIG_<Shot>_Target`, `CAMRIG_<Shot>_Pivot`.
 5. TIMING + EASING: `camera-moves.md` section 2 [START]; Bezier ease for human-feeling moves, linear for constant-speed tracks, dolly zoom and turntables.
 6. SEQUENCE: each camera is bound to a timeline marker by the script; cut pace from `references/showcase-and-render.md` section 3.
-7. LIGHT + RENDER: `showcase-and-render.md` sections 1 and 2 (aspect, fps, shutter, depth of field, composition guides).
+7. LIGHT + RENDER: `showcase-and-render.md` sections 1 and 2 (aspect, fps, shutter, depth of field, composition guides). Theme: `look_apply_theme(theme=..., lights=True)` sets the engine, view transform, film filter and pixel resolution and adds a key (and rim) light; toon, cel and halftone looks render in EEVEE. Pixel theme: scale the render up with nearest-neighbour only. Turntables: `anim_object_motion(motion="turntable")` on the subject.
 8. AUDIT: `docs/blender/scripts/audit_camera.py` (edit its SHOTS list): subject framed at start/mid/end, horizon level unless roll, clip planes, duration, speed.
 9. PREVIEW: viewport screenshots at start, middle, end of each shot to `blender-out/<scene>/screens/cam_<shot>_<n>.png`.
 10. DELIVER: rendered frames/video, or camera animation export only when engine.md Camera rows say it is supported; otherwise write the engine recipe (FOV convention, path, timing) in the shot list.

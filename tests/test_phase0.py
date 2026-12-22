@@ -86,7 +86,7 @@ class TestGatewayRouting(unittest.TestCase):
         self.assertEqual(r["skill"], "blender-model")
         self.assertEqual(r["constraints"]["tri_budget"], 5000)
         self.assertEqual(r["constraints"]["engine"], "roblox")
-        self.assertEqual(r["constraints"]["style"], "lowpoly")
+        self.assertEqual(r["constraints"]["theme"], "lowpoly")
         self.assertIn("topology rules", [a["intent"] for a in r["also_mentioned"]])
         self.assertEqual(skill_gateway.classify_intent("a 5k tris prop")["constraints"]["tri_budget"], 5000)
 

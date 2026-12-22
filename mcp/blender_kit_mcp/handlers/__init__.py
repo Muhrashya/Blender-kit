@@ -1,7 +1,8 @@
 """
-Unified Handler Registry for blender-kit v4.2.
-Exports NATIVE_HANDLER_MAP (all 35 kit_* RPC command handlers: 20 creation/rig/audit/export
-+ 4 vision/introspection + 4 optional Meshy/Tripo AI extensions + 7 reference matching / AI cleanup)
+Unified Handler Registry for blender-kit v4.3.
+Exports NATIVE_HANDLER_MAP (all 38 kit_* RPC command handlers: 20 creation/rig/audit/export
++ 4 vision/introspection + 4 optional Meshy/Tripo AI extensions + 7 reference matching / AI cleanup
++ 3 object pipeline: sculpt, theme look, object motion)
 and legacy aliases.
 """
 try:
@@ -67,6 +68,11 @@ try:
         kit_reduce_to_budget,
         kit_material_recolor,
     )
+    from .object_pipeline import (
+        kit_sculpt,
+        kit_theme_look,
+        kit_object_motion,
+    )
 except ImportError:
     from session_store import (
         resolve_session_dir,
@@ -130,6 +136,11 @@ except ImportError:
         kit_reduce_to_budget,
         kit_material_recolor,
     )
+    from object_pipeline import (
+        kit_sculpt,
+        kit_theme_look,
+        kit_object_motion,
+    )
 
 NATIVE_HANDLER_MAP = {
     "kit_session_manage": kit_session_manage,
@@ -167,4 +178,7 @@ NATIVE_HANDLER_MAP = {
     "kit_render_mask_compare": kit_render_mask_compare,
     "kit_reduce_to_budget": kit_reduce_to_budget,
     "kit_material_recolor": kit_material_recolor,
+    "kit_sculpt": kit_sculpt,
+    "kit_theme_look": kit_theme_look,
+    "kit_object_motion": kit_object_motion,
 }

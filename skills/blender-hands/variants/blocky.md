@@ -1,4 +1,4 @@
-# Variant: blocky / mitten (voxel, Roblox-style parts)
+# Variant: blocky / mitten (voxel and block-character parts)
 | Topic | Rule |
 |---|---|
 | Hand | one box (12 tris) or a box with a bevelled outer edge (44 tris) |

@@ -9,6 +9,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "mcp", "blender_kit_mcp"))
 os.environ.setdefault("LOCALAPPDATA", tempfile.mkdtemp(prefix="bk_smoke_"))
 
 import bpy
+import math
+from mathutils import Vector
 from handlers import NATIVE_HANDLER_MAP as H
 from handlers import session_store
 
@@ -306,6 +308,172 @@ for label, ok in [("auditor read-only with no leases", v4 is not None),
                   ("auditor cannot reset leases", v5 is not None),
                   ("auditor may read state", v6 is None)]:
     results.append((label, ok, "")); print(("PASS " if ok else "FAIL ") + label)
+
+# v4.3: session configs get theme.md; the FX theme audit runs for every theme preset in real Blender
+import re as _re, io as _io, contextlib as _ctx, numpy as _np
+_sd = session_store._seed_session_config(__import__("pathlib").Path(tempfile.mkdtemp()), target_mode="game_realtime")
+_ok = (_sd / "theme.md").is_file() and "theme: lowpoly" in (_sd / "theme.md").read_text()
+results.append(("session config has theme.md", _ok, "")); print(("PASS " if _ok else "FAIL ") + "session config has theme.md")
+
+def _sheet(path, cols=4, rows=2, fpx=64):
+    """8 frames of a hard-edged two-colour disc: peak at frame 2, last frame empty."""
+    radii = [8, 16, 24, 20, 14, 9, 5, 0]
+    w, h = cols * fpx, rows * fpx
+    px = _np.zeros((h, w, 4), dtype=_np.float32)
+    yy, xx = _np.mgrid[0:fpx, 0:fpx]
+    d = _np.hypot(xx - fpx / 2 + 0.5, yy - fpx / 2 + 0.5)
+    for i, r in enumerate(radii):
+        c, rr = i % cols, i // cols
+        y0 = h - (rr + 1) * fpx
+        f = px[y0:y0 + fpx, c * fpx:(c + 1) * fpx]
+        f[d < r] = (1.0, 0.55, 0.0, 1.0)
+        f[d < r / 2] = (1.0, 1.0, 1.0, 1.0)
+    img = bpy.data.images.new("FX_Sheet", w, h, alpha=True)
+    img.pixels.foreach_set(px.ravel())
+    img.filepath_raw = path
+    img.file_format = "PNG"
+    img.save()
+    bpy.data.images.remove(img)
+
+_sheet_path = os.path.join(tempfile.mkdtemp(), "T_FX_Test_FB_4x2.png")
+_sheet(_sheet_path)
+_src = open(os.path.join(HERE, "..", "skills", "blender-setup", "templates", "scripts", "audit_fx_style.py")).read()
+
+def _audit(theme, based_on=None):
+    code = _re.sub(r'(?m)^PATH = .*$', f"PATH = {_sheet_path!r}", _src)
+    code = _re.sub(r'(?m)^COLS, ROWS = .*$', "COLS, ROWS = 4, 2", code)
+    code = _re.sub(r'(?m)^THEME = .*$', f"THEME = {theme!r}", code)
+    code = _re.sub(r'(?m)^BASED_ON = .*$', f"BASED_ON = {based_on!r}", code)
+    buf = _io.StringIO()
+    try:
+        with _ctx.redirect_stdout(buf):
+            exec(compile(code, "audit_fx_style.py", "exec"), {"__name__": "__main__"})
+    except SystemExit as e:
+        return json.loads(str(e.code))
+    return json.loads(buf.getvalue().split("AUDIT_PASS=")[0])
+
+# 8 frames, hard alpha, 2 colours: every preset passes except realistic (needs 16-64 frames)
+for _theme in ["realistic", "stylized", "lowpoly", "voxel", "cartoon", "anime", "comic", "pixel"]:
+    _r = _audit(_theme)
+    _want = _theme != "realistic"
+    _ok = _r.get("theme") == _theme and _r.get("pass") is _want and _r["peak_frame"] == 2 and _r["end_energy_ratio"] == 0
+    results.append((f"audit_fx_style {_theme}", _ok, "" if _ok else _r))
+    print(("PASS " if _ok else "FAIL ") + f"audit_fx_style {_theme}" + ("" if _ok else f"  -> {_r}"))
+_r = _audit("neon-noir", "cartoon")
+_ok = _r.get("preset") == "cartoon" and _r.get("pass") is True
+results.append(("audit_fx_style custom theme uses BASED_ON", _ok, "" if _ok else _r))
+print(("PASS " if _ok else "FAIL ") + "audit_fx_style custom theme uses BASED_ON")
+_r = _audit("neon-noir")
+_ok = "error" in _r
+results.append(("audit_fx_style custom theme without BASED_ON errors", _ok, "" if _ok else _r))
+print(("PASS " if _ok else "FAIL ") + "audit_fx_style custom theme without BASED_ON errors")
+
+# v4.3: object pipeline - modifier recipes, sculpt strokes, theme looks, object motion
+import bmesh as _bm2
+from handlers import object_pipeline as _op
+
+
+def _ok(label, cond, info=""):
+    results.append((label, bool(cond), "" if cond else info))
+    print(("PASS " if cond else "FAIL ") + label + ("" if cond else f"  -> {str(info)[:300]}"))
+
+
+def _mk(name, kind="sphere", loc=(0.0, 0.0, 0.0)):
+    me = bpy.data.meshes.new(name)
+    b = _bm2.new()
+    if kind == "sphere":
+        _bm2.ops.create_uvsphere(b, u_segments=24, v_segments=12, radius=1.0)
+    else:
+        _bm2.ops.create_cube(b, size=1.0)
+    b.to_mesh(me)
+    b.free()
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.collection.objects.link(ob)
+    ob.location = loc
+    return ob
+
+
+def _co(ob):
+    a = _np.empty(len(ob.data.vertices) * 3)
+    ob.data.vertices.foreach_get("co", a)
+    return a.reshape(-1, 3)
+
+
+_mk("SM_PipeBox", "cube", (20, 0, 0))
+run("modifier recipe hard_surface", "kit_modifier", obj_name="SM_PipeBox", action="recipe", recipe="hard_surface",
+    check=lambda r: [m.type for m in bpy.data.objects["SM_PipeBox"].modifiers] == ["BEVEL", "WEIGHTED_NORMAL"])
+run("modifier set (degrees)", "kit_modifier", obj_name="SM_PipeBox", action="set", mod_name="KIT_Bevel",
+    settings={"angle_limit_deg": 40},
+    check=lambda r: abs(bpy.data.objects["SM_PipeBox"].modifiers["KIT_Bevel"].angle_limit - math.radians(40)) < 1e-6)
+run("modifier move", "kit_modifier", obj_name="SM_PipeBox", action="move", mod_name="KIT_WeightedNormal", index=0,
+    check=lambda r: bpy.data.objects["SM_PipeBox"].modifiers[0].name == "KIT_WeightedNormal")
+run("modifier apply_all", "kit_modifier", obj_name="SM_PipeBox", action="apply_all",
+    check=lambda r: len(bpy.data.objects["SM_PipeBox"].modifiers) == 0 and len(bpy.data.objects["SM_PipeBox"].data.polygons) > 6)
+_mk("SM_PipeFin", "cube", (20.6, 0, 0)).scale = (0.2, 0.2, 0.2)
+bpy.context.view_layer.update()
+run("modifier recipe array_ring", "kit_modifier", obj_name="SM_PipeFin", action="recipe", recipe="array_ring", count=6,
+    center=[20, 0, 0],
+    check=lambda r: len(bpy.data.objects["SM_PipeFin"].evaluated_get(bpy.context.evaluated_depsgraph_get()).data.vertices) == 48)
+_mk("SM_PipeVox", "sphere", (24, 0, 0))
+run("modifier recipe voxelize", "kit_modifier", obj_name="SM_PipeVox", action="recipe", recipe="voxelize", count=16,
+    apply_now=True, check=lambda r: (_np.abs(_np.array([list(p.normal) for p in bpy.data.objects["SM_PipeVox"].data.polygons])).max(1) > 0.999).mean() > 0.99)
+_e = H["kit_modifier"](obj_name="SM_PipeVox", action="recipe", recipe="nope")
+_ok("modifier unknown recipe lists recipes", "recipes" in _e, _e)
+
+_mk("SM_PipeHead", "sphere", (28, 0, 0))
+run("sculpt remesh", "kit_sculpt", obj_name="SM_PipeHead", op="remesh", voxel_size=0.05,
+    check=lambda r: r["verts"] > r["verts_before"] * 4)
+_c0 = _co(bpy.data.objects["SM_PipeHead"])
+run("sculpt draw stroke (snapped)", "kit_sculpt", obj_name="SM_PipeHead", op="draw",
+    points=[[27.5, 0, 1.3], [28.5, 0, 1.3]], radius=0.3, strength=0.6, check=lambda r: r["affected"] > 0)
+_d = _np.linalg.norm(_co(bpy.data.objects["SM_PipeHead"]) - _c0, axis=1)
+_ok("sculpt draw moves only the stroke area", _d[_c0[:, 2] > 0.8].max() > 0.05 and _d[_c0[:, 2] < -0.5].max() < 1e-9)
+run("sculpt inflate with symmetry", "kit_sculpt", obj_name="SM_PipeHead", op="inflate", points=[[28.7, 0, 0.6]],
+    radius=0.25, symmetry_x=True, check=lambda r: r["affected"] > 0)
+run("sculpt smooth whole mesh", "kit_sculpt", obj_name="SM_PipeHead", op="smooth", iterations=2,
+    check=lambda r: r["affected"] > 0)
+run("sculpt symmetrize", "kit_sculpt", obj_name="SM_PipeHead", op="symmetrize", side="+X",
+    check=lambda r: r["kept_side"] == "+X")
+_e = H["kit_sculpt"](obj_name="SM_PipeHead", op="draw")
+_ok("sculpt stroke op without points is an error", "error" in _e, _e)
+
+_toy = _mk("SM_PipeToy", "cube", (32, 0, 0))
+_m = bpy.data.materials.new("MAT_PipeToy")
+_m.use_nodes = True
+_tex = _m.node_tree.nodes.new("ShaderNodeTexImage")
+_tex.image = bpy.data.images.new("T_PipeToy", 4, 4)
+_bsdf = [n for n in _m.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"][0]
+_m.node_tree.links.new(_tex.outputs["Color"], _bsdf.inputs["Base Color"])
+_toy.data.materials.append(_m)
+run("look cartoon apply", "kit_theme_look", theme="cartoon", obj_names=["SM_PipeToy"],
+    check=lambda r: _toy.modifiers.get("KIT_Outline") is not None and _toy.material_slots[0].material.name == "MAT_PipeToy__cartoon")
+_tm = _toy.material_slots[0].material
+_ok("look keeps the texture", any(l.from_node.bl_idname == "ShaderNodeTexImage" and l.to_node.bl_idname == "ShaderNodeMix"
+                                   for l in _tm.node_tree.links))
+run("look check passes", "kit_theme_look", theme="cartoon", obj_names=["SM_PipeToy"], action="check",
+    check=lambda r: r["pass"] is True)
+run("look pixel resolution", "kit_theme_look", theme="pixel", obj_names=["SM_PipeToy"], pixel_size=96,
+    check=lambda r: min(bpy.context.scene.render.resolution_x, bpy.context.scene.render.resolution_y) == 96)
+run("look remove restores", "kit_theme_look", obj_names=["SM_PipeToy"], action="remove",
+    check=lambda r: [s.material.name for s in _toy.material_slots] == ["MAT_PipeToy"] and _toy.modifiers.get("KIT_Outline") is None)
+
+_coin = _mk("SM_PipeCoin", "cube", (36, 0, 0))
+run("motion spin loop", "kit_object_motion", obj_name="SM_PipeCoin", motion="spin", frame_start=1, frame_end=24,
+    check=lambda r: r["loop_closed"] and r["action"].endswith("_loop"))
+run("motion bob on twos stacks", "kit_object_motion", obj_name="SM_PipeCoin", motion="bob", theme="anime",
+    frame_start=1, frame_end=24,
+    check=lambda r: r["frame_step"] == 2 and sorted({f.data_path for f in _op._op_fcurves(_coin)}) == ["location", "rotation_euler"])
+_lid = _mk("SM_PipeLid", "cube", (40, 0, 1))
+_hinge = H["kit_object_motion"](obj_name="SM_PipeLid", motion="hinge", pivot=[40, 0.5, 1.5], axis="X", amount=90,
+                                frame_start=1, frame_end=12, loop=False)
+_pts = []
+for _f in (1, 6, 12):
+    bpy.context.scene.frame_set(_f)
+    _pts.append((_lid.matrix_world @ Vector((0.5, 0.5, 0.5))).copy())
+_ok("motion hinge turns about the pivot", all((p - _pts[0]).length < 1e-4 for p in _pts), (_hinge, _pts))
+run("motion pop_in held poses", "kit_object_motion", obj_name="SM_PipeLid", motion="pop_in", theme="comic",
+    frame_start=1, frame_end=12, check=lambda r: r["timing"] == "hold" and r["loop"] is False)
+bpy.context.scene.frame_set(1)
 
 fails = [r for r in results if not r[1]]
 print(f"SMOKE_SUMMARY total={len(results)} pass={len(results)-len(fails)} fail={len(fails)}")

@@ -2,7 +2,7 @@
 
 Contents: 1 universal rules | 2 zone table | 3 ring vertex counts | 4 rest pose | 5 checks
 
-Tiers: Low = lowpoly, voxel soft joints, mobile | Mid = stylized, NPC | Hero = realistic, close-up.
+Tiers: Low = lowpoly, pixel, voxel soft joints, mobile | Mid = stylized, cartoon, anime, comic, NPC | Hero = realistic, close-up.
 "Joint loops" = edge loops perpendicular to the bone axis within half a bone segment of the joint center. Numbers are [START] best-practice values; the audit gate counts poles/ngons/tris, you judge loops from the wireframe screenshot.
 
 ![Joint loops per tier](figures/joint-loops.png)

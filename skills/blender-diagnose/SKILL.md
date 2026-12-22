@@ -5,7 +5,7 @@ description: Use when something looks wrong or the user asks why/what/how in Ble
 # Diagnose (symptom -> check -> fix -> route)
 
 ## Requires
-Blender session reachable (or script mode). `docs/blender/engine.md` for engine-related symptoms.
+Blender session reachable (or script mode). `docs/blender/engine.md` for export-related symptoms; `docs/blender/theme.md` (Pitfalls row) for look problems.
 
 ## Inputs
 The user's symptom in their own words, plus screenshot if given.

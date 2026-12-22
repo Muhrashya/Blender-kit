@@ -1,5 +1,6 @@
 ---
 engine: roblox
+words: roblox studio
 version: UNVERIFIED
 source: https://create.roblox.com/docs
 verified: never

@@ -5,7 +5,7 @@ description: Use for clean quad topology, dual-target compilation (game_realtime
 # Topology: Universal Quad Control Cage -> Film SubD or Game Triangles
 
 ## Requires
-`brief.md` (budget, `target_mode`, deforming yes/no, style, camera distance). A mesh from blender-model, blender-hands or blender-retopo. `docs/blender/engine.md` Rig section for influence/bone limits.
+`brief.md` (budget, `target_mode`, deforming yes/no, theme, camera distance). A mesh from blender-model, blender-hands or blender-retopo. `docs/blender/engine.md` Rig section for influence/bone limits.
 
 ## Inputs
 Budget (`config.md` row) | `target_mode` (`game_realtime` | `film_cinematic` | `dual_cage`) | deforming? | camera distance | armature or `Landmark Graph` if it exists.

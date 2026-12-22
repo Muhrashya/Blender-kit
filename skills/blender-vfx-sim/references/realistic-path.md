@@ -3,7 +3,7 @@
 Contents: 1 when | 2 steps | 3 lighting and color | 4 render and pack | 5 checks
 
 ## 1. When
-Style realistic (or stylized with volumetric look) AND type flipbook or chunks. Low-poly/voxel styles skip simulation: draw the shapes with geometry (blender-vfx cookbook, Low-poly column).
+Theme realistic (or stylized with volumetric look) AND type flipbook or chunks. Other themes skip simulation: draw the shapes with geometry (blender-vfx cookbook, Low-poly column).
 
 ## 2. Steps
 1. CHECKPOINT. Introspect before setting anything: `[p.identifier for p in bpy.types.FluidDomainSettings.bl_rna.properties]`.
@@ -24,4 +24,4 @@ Rule: no colored scene lights in the bake; the effect must work on different gam
 Use blender-vfx-flipbook (camera, transparent film, Standard view transform, straight alpha). Frames 32-64 for realistic [START]; sheet 8x8 at 128-256 per frame; motion blur on when the engine will not add it. Denoise only if grain flickers between frames.
 
 ## 5. Checks
-`audit_flipbook.py` (sheet integrity) and `audit_fx_style.py` with STYLE = "realistic" (peak position, end clear, frame range). Compare the dark and light background screenshots.
+`audit_flipbook.py` (sheet integrity) and `audit_fx_style.py` with THEME = "realistic" (peak position, end clear, frame range). Compare the dark and light background screenshots.

@@ -5,7 +5,7 @@ description: "Use when converting a high-poly sculpt, scan, boolean-heavy or AI-
 # Retopology (high -> low, rig-ready)
 
 ## Requires
-Source mesh (HP). Brief with budget, style, deforming yes/no. Checkpoint. `docs/blender/engine.md` Rig section.
+Source mesh (HP). Brief with budget, theme, deforming yes/no. Checkpoint. `docs/blender/engine.md` Rig section.
 
 ## Inputs
 HP object name | target tris | deforming? | symmetric?

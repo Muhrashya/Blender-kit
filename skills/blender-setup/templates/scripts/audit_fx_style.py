@@ -1,19 +1,25 @@
-# audit_fx_style.py - measures a packed flipbook against its FX style and life curve. Prints JSON. Needs numpy.
+# audit_fx_style.py - measures a packed flipbook against its FX theme (docs/blender/reference/vfx-themes.md)
+# and the life curve. Prints JSON. Needs numpy.
 import bpy, numpy as np, json
 
 PATH = "//T_FX_Smoke_FB_4x4.png"
 COLS, ROWS = 4, 4
 FRAMES = None            # None = COLS*ROWS
-STYLE = "stylized"       # realistic | stylized | lowpoly | voxel
+THEME = "stylized"       # realistic | stylized | lowpoly | voxel | cartoon | anime | comic | pixel | <custom>
+BASED_ON = None          # custom theme only: its based_on theme, whose preset is used
 LOOP = False             # one-shot effects must end clear; loops skip that check
 PEAK_RANGE = (0.15, 0.45)   # [START] peak intensity position as a fraction of life (one-shot)
 END_ENERGY_MAX = 0.10       # [START] last frame energy / peak energy (one-shot)
-# [START] style presets: (max soft-alpha ratio, max quantized colors, frame count range)
+# [START] theme presets: (max soft-alpha ratio, max quantized colors, frame count range); vfx-themes.md section 3
 PRESETS = {
     "realistic": (None, None, (16, 64)),
     "stylized": (0.50, 24, (8, 24)),
     "lowpoly": (0.15, 8, (4, 12)),
     "voxel": (0.05, 6, (4, 8)),
+    "cartoon": (0.25, 12, (6, 16)),
+    "anime": (0.30, 16, (6, 16)),
+    "comic": (0.10, 10, (4, 12)),
+    "pixel": (0.02, 16, (4, 8)),
 }
 
 def analyse():
@@ -52,17 +58,20 @@ n, energy, coverage, soft, ncolors = analyse()
 peak = int(np.argmax(energy))
 peak_ratio = peak / max(1, n - 1)
 end_ratio = energy[-1] / max(max(energy), 1e-9)
-max_soft, max_colors, frange = PRESETS[STYLE]
+preset_name = THEME if THEME in PRESETS else BASED_ON
+if preset_name not in PRESETS:
+    raise SystemExit(json.dumps({"error": f"no preset for theme {THEME!r}: set BASED_ON to one of {sorted(PRESETS)}"}))
+max_soft, max_colors, frange = PRESETS[preset_name]
 soft_ratio = float(np.mean(soft))
 checks = {
-    "frame_count_in_style_range": frange[0] <= n <= frange[1],
+    "frame_count_in_theme_range": frange[0] <= n <= frange[1],
     "soft_alpha_ok": max_soft is None or soft_ratio <= max_soft,
     "color_count_ok": max_colors is None or ncolors <= max_colors,
     "peak_position_ok": LOOP or (PEAK_RANGE[0] <= peak_ratio <= PEAK_RANGE[1]),
     "ends_clear": LOOP or end_ratio <= END_ENERGY_MAX,
 }
 res = {
-    "file": PATH, "style": STYLE, "frames": n, "peak_frame": peak, "peak_ratio": round(peak_ratio, 3),
+    "file": PATH, "theme": THEME, "preset": preset_name, "frames": n, "peak_frame": peak, "peak_ratio": round(peak_ratio, 3),
     "end_energy_ratio": round(end_ratio, 3), "max_coverage": round(max(coverage), 3),
     "overdraw_proxy_note": "max_coverage is the largest fraction of the frame covered by visible pixels; stacked layers multiply it",
     "soft_alpha_ratio_mean": round(soft_ratio, 3), "quantized_colors_3bit": ncolors,

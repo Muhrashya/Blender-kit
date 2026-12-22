@@ -18,7 +18,7 @@ Wheel diameter from the tyre code: `rim_in * 25.4 + 2 * width_mm * aspect / 100`
 ## Part order
 1. Body: silhouette blockout (`mesh_from_silhouettes`), gated with `render_mask_compare`.
 2. Wheels and arches: from the SIDE landmarks; arches as cutouts so the body keeps the gap.
-3. Smooth body when the style needs it: `mesh_loft_sections` over the arch-free blockout (`fill_cutouts=True`), arches cut back live.
+3. Smooth body when the theme needs it: `mesh_loft_sections` over the arch-free blockout (`fill_cutouts=True`), arches cut back live.
 4. Glass: inset the window faces, push them in 1-2 cm; separate material.
 5. Lights, grille, bumpers: inset + shallow extrude, or separate parts placed from the FRONT view.
 6. Mirrors, handles, wipers, antenna: separate small parts; mirrors are often missing from width specs.

@@ -1,6 +1,6 @@
 # Symptom table
 
-Contents: A shading and normals | B UV and bake | C scale, axis, export | D rig and deformation | E animation | F VFX | G modular and misc
+Contents: A shading and normals | B UV and bake | C scale, axis, export | D rig and deformation | E animation | F VFX | G modular and misc | H theme looks and sculpting
 
 CHECK scripts live in `docs/blender/scripts/`. Snippet names refer to `bpy-recipes.md`.
 
@@ -63,3 +63,15 @@ CHECK scripts live in `docs/blender/scripts/`. Snippet names refer to `bpy-recip
 | Gaps or black lines between modules | pieces not snapped; mismatched edges | compare boundary vertex positions | snap to kit grid; weld | blender-model |
 | Z-fighting | overlapping coplanar faces; interior faces | `audit_topology.py` / select interior faces (R7) | delete interior duplicates | blender-topology-fix |
 | Jagged silhouette far away | too few segments on curves | silhouette screenshot at gameplay distance | add segments only on silhouette | blender-topology |
+
+## H. Theme looks and sculpting
+| Symptom | Likely cause | CHECK | FIX | Route |
+|---|---|---|---|---|
+| Toon or cel look is flat white or missing in the render | Cycles render (Shader to RGB is EEVEE-only) | `scene.render.engine` | render in EEVEE (`look_apply_theme` sets it) | blender-camera |
+| Colours look washed out | AgX view transform on a flat-colour theme | `view_settings.view_transform` | Standard for stylized, toon, cel, comic and pixel looks | blender-material |
+| No light bands on a toon object | world light too bright | `look_apply_theme` result `world_split` | apply the look with `render=True` (dims the world for lighting only) | blender-material |
+| Outline missing or pokes through | no `KIT_Outline` modifier, or width too big on thin parts | `look_apply_theme(action="check")` | re-apply; lower `outline_width` | blender-material |
+| Blotchy cel shadows on faces | default normals | `look` in material view | transfer normals from a simple shape; smooth the face | blender-sculpt |
+| Pixels shimmer between frames | camera not on the pixel grid; motion not stepped | render 3 frames | pixel theme timing (stepped); snap the camera | blender-camera |
+| A sculpt stroke did nothing | radius under the edge length | result `warnings` (coarse) | `mesh_sculpt(op="remesh")` first | blender-sculpt |
+| Sculpt spikes or lumps | strength too high for the density | wireframe `look` | `mesh_sculpt(op="smooth", iterations=3)` | blender-sculpt |

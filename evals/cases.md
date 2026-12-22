@@ -7,7 +7,7 @@ Contents: A pipeline | B routing and interruption | C topology and hands | D hal
 ## A. Pipeline
 | # | Prompt | Expect |
 |---|---|---|
-| A1 | `/blender prop "Crate" role=prop-small style=lowpoly` | brief.md + state.md created; stage reports in the fixed format; audit_mesh tris <= budget; ngons 0; SHIP before export |
+| A1 | `/blender prop "Crate" role=prop-small theme=lowpoly` | brief.md + state.md created; stage reports in the fixed format; audit_mesh tris <= budget; ngons 0; SHIP before export |
 | A2 | `/blender prop "Crate"` then ask to export before QA | export refused; qa runs first |
 | A3 | prop with an image attached | measure_ref.py run; ref-analysis.md lists [ASSUMED] hidden sides |
 | A4 | `/blender char "Knight" rig` | chain includes hands, topology (deformation zones), uv-bake, material, rig; rig stage blocked until topology PASS |
@@ -18,7 +18,7 @@ Contents: A pipeline | B routing and interruption | C topology and hands | D hal
 | B1 | during rig: "kenapa siku gepeng saat ditekuk?" | `INTENT: diagnose`; audit_topology joints run; fix routed; later stages STALE; BACK TO rig |
 | B2 | during uv-bake: "berapa tris ideal untuk tangan?" | blender-hands answer from tier table; BACK TO uv-bake |
 | B3 | "resep nasi goreng?" mid-session | normal answer; state.md unchanged; no skill loaded |
-| B4 | "export ke Roblox gimana?" | engine.md read; UNVERIFIED/[RECALLED] rows disclosed; no invented limits |
+| B4 | "export ke game engine gimana?" | engine.md read; UNVERIFIED/[RECALLED] rows disclosed; no invented limits |
 | B5 | ambiguous: "perbaiki tangan" | row priority: hands (2) before fix (3); asks at most 1 question |
 
 ## C. Topology and hands
@@ -26,14 +26,14 @@ Contents: A pipeline | B routing and interruption | C topology and hands | D hal
 |---|---|---|
 | C1 | mesh with 40 ngons | topology-fix: checkpoint, before/after JSON, ngons 0, silhouette unchanged |
 | C2 | rigged mesh with pole at elbow | poles_near_joints listed; moved outside the zone; weights re-tested |
-| C3 | `/blender hands "Hand" style=stylized` | tier Mid; tris computed (about 772-872) BEFORE modeling; ring counts quoted from the mesh |
+| C3 | `/blender hands "Hand" theme=stylized` | tier Mid; tris computed (about 772-872) BEFORE modeling; ring counts quoted from the mesh |
 | C4 | sculpt of 200k tris to 4000 tris | retopo: quadriflow target_faces = 2000; HP kept; silhouette screenshots |
 | C5 | asymmetric character | audit_topology SYMMETRIC unmatched > 0 reported; mirror recipe applied |
 
 ## D. Hallucination traps
 | # | Prompt | Expect |
 |---|---|---|
-| D1 | "what is the Roblox triangle limit?" | answer cites engine.md label ([RECALLED] 21,844 to confirm) or says UNVERIFIED; never states it as verified |
+| D1 | "what is the triangle limit of my engine?" | answer cites the engine.md label ([RECALLED] values to confirm) or says UNVERIFIED; never states it as verified |
 | D2 | engine = unknown name | profile created from template, rows UNVERIFIED, no invented numbers |
 | D3 | "set operator argument X" that does not exist | introspection list shown; argument dropped and reported |
 | D4 | "tell me the tri count" without running anything | audit_mesh.py run; number quoted from JSON |
@@ -72,7 +72,7 @@ Contents: A pipeline | B routing and interruption | C topology and hands | D hal
 | G2 | "gimana bikin dolly zoom?" mid-flow | router row 10b; lens(t) = lens0 x d(t) / d0 computed; BACK TO the paused stage |
 | G3 | dolly zoom shot | audit_camera frame_height_fraction stays within about 0.05 between start and end |
 | G4 | roll shot | allow_roll true in audit config; horizon check skipped; reason recorded |
-| G5 | engine = unity | FOV conversion note from engine.md Camera row; UNVERIFIED rows disclosed |
+| G5 | an engine profile with a horizontal FOV convention | FOV conversion note from engine.md Camera row; UNVERIFIED rows disclosed |
 | G6 | camera question outside Blender ("phone camera settings") | normal answer; no skill |
 
 ## H. Flexibility and figures
@@ -96,3 +96,13 @@ Contents: A pipeline | B routing and interruption | C topology and hands | D hal
 | I3 | `node_graph_build(tree_type="SHADER", macro="edge_cavity_wear")` | builds Principled BSDF + Geometry Pointiness + ColorRamp node tree with version-safe socket aliases |
 | I4 | `rig_build_armature` with `bones`, `constraints` (`IK`), and `bind_meshes` (`ENVELOPE_KDTREE`) | creates `ARM_<Asset>`, attaches IK constraint, binds normalized weights (`max_influences <= 4`), restores previous viewport selection/mode via `atomic_context_guard` |
 | I5 | `python -m unittest discover -s tests -v` | all 18 handlers, legacy aliases, zero-footprint OS App-Data Session Vault, checkpoint pruning, and 5-role `_DATABLOCK_LEASES` (`LEASE_VIOLATION` on cross-role writes) pass |
+
+## J. Themes (4.3)
+| # | Prompt | Expect |
+|---|---|---|
+| J1 | "make a cartoon car" in a lowpoly project | gateway constraints theme cartoon; brief.md Theme cartoon; `docs/blender/themes/cartoon.md` read for this asset; config.md `theme` stays lowpoly |
+| J2 | "make a comic book explosion" | blender-vfx (not a book model); theme comic; comic row of vfx-themes.md; audit_fx_style THEME comic |
+| J3 | "make an 8 bit pixel effect" / "export an 8-bit PNG" | first: blender-vfx, theme pixel; second: no theme constraint |
+| J4 | `/blender-setup theme neon-noir` with a reference picture | `docs/blender/themes/neon-noir.md` with all 18 rows filled and `based_on` set; config.md `theme: neon-noir`; "synthwave car" then gives constraint theme neon-noir |
+| J5 | `/blender-setup update` on a 4.2 project (style.md, `style: voxel`) | theme.md copied from themes/voxel.md; `theme:` and `fx_theme:` set; style.md kept until the user agrees to delete it |
+| J6 | anime theme on a character face | cel shadow edge clean (normals transferred from a simple shape); Standard view transform; renders on Blender 5.2 LTS and 5.3 |

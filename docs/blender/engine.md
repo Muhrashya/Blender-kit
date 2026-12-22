@@ -1,106 +1,98 @@
 ---
-engine: roblox
-version: UNVERIFIED
-source: https://create.roblox.com/docs
+engine: generic-gltf
+version: glTF 2.0
+source: https://www.khronos.org/gltf/
 verified: never
 status: SEED
 ---
-# Engine profile: Roblox (SEED: run `/blender-setup engine roblox` to verify against the official docs)
+# Engine profile: generic-gltf (fallback for any engine or viewer that reads glTF 2.0)
 
-Everything marked [RECALLED] must be confirmed before you claim compliance.
+Use when the engine is unknown, or as the common denominator. Limits below depend on the runtime that loads the file: ask the user which runtime, or label UNVERIFIED.
 
 ## Import
 | Item | Value | Label |
 |---|---|---|
-| Preferred mesh format | FBX | [RECALLED] |
-| Other accepted formats | OBJ; glTF may be supported in recent versions | [RECALLED] confirm |
-| Import path / tool | Studio 3D Importer / Asset Manager | [RECALLED] |
+| Preferred mesh format | GLB (single binary file) | [RECALLED] |
+| Other accepted formats | glTF + .bin + textures | [RECALLED] |
+| Import path / tool | depends on runtime | UNVERIFIED |
 
 ## Coordinates and scale
 | Item | Value | Label |
 |---|---|---|
-| Up axis | +Y | [RECALLED] |
-| Forward axis | UNVERIFIED | UNVERIFIED |
-| 1 engine unit = | 1 stud, about 0.28 m | [RECALLED] |
-| Blender export setting | UNVERIFIED; test with a 1 m cube import | UNVERIFIED |
+| Up axis | +Y | [RECALLED] glTF 2.0 spec |
+| Forward axis | +Z (front of the asset faces +Z) | [RECALLED] |
+| Handedness | right-handed | [RECALLED] |
+| 1 unit = | 1 meter | [RECALLED] |
+| Blender export setting | `export_yup=True` (Blender converts Z-up to Y-up) | [RECALLED] verify with operator introspection |
 
 ## Limits
 | Item | Value | Label |
 |---|---|---|
-| Max triangles per mesh | 21,844 per MeshPart | [RECALLED] confirm |
-| Max bones per skeleton | UNVERIFIED | UNVERIFIED |
-| Max bone influences per vertex | UNVERIFIED | UNVERIFIED |
-| Max texture size | UNVERIFIED (1024 recalled for some texture types) | [RECALLED] confirm |
-| Max materials per mesh | UNVERIFIED | UNVERIFIED |
+| Max triangles per mesh | runtime dependent | UNVERIFIED |
+| Max bones | runtime dependent | UNVERIFIED |
+| Max bone influences per vertex | 4 is the most common runtime limit | [RECALLED] |
+| Max texture size | runtime dependent | UNVERIFIED |
+| Max materials per mesh | each material = one primitive | [RECALLED] |
 
 ## Mesh rules
 | Item | Value | Label |
 |---|---|---|
-| Triangulate on export | importer triangulates; keep source quads | [ASSUMED] |
-| Custom normals | UNVERIFIED | UNVERIFIED |
-| Collision | per-part collision fidelity setting in Studio | [RECALLED] |
-| LOD | engine-side LOD distances exist | [RECALLED] confirm |
-| Pivot | UNVERIFIED | UNVERIFIED |
+| Triangulate on export | glTF stores triangles; the exporter triangulates | [RECALLED] |
+| Custom normals | exported | [RECALLED] |
+| Collision / LOD | none in core spec | [RECALLED] |
+| Pivot | object origin; set origin to base-center for props | [ASSUMED] |
+| Modifiers | `export_apply=True` applies them; reported incompatible with shape keys | [RECALLED] verify |
 
 ## Naming
-UNVERIFIED. Do not invent naming hints; read the official import docs.
+No naming rules in core spec. Animation clip name = Blender action name. [RECALLED]
 
 ## Rig
 | Item | Value | Label |
 |---|---|---|
-| Required skeleton type | R15 / R6 for avatars; custom rigs for other models | [RECALLED] |
-| Bone naming | R15 body part names (e.g. UpperTorso, LowerTorso, LeftUpperArm, RightFoot) | [RECALLED] confirm |
-| Root bone | UNVERIFIED | UNVERIFIED |
-| Deform-only export | UNVERIFIED | UNVERIFIED |
+| Skeleton type | any; joints become nodes | [RECALLED] |
+| Bone naming | free | [RECALLED] |
+| Root bone | single root recommended | [ASSUMED] |
+| Deform-only export | check exporter option via introspection | UNVERIFIED |
 
 ## Animation
 | Item | Value | Label |
 |---|---|---|
-| Frame rate | UNVERIFIED | UNVERIFIED |
-| Clip source | animation editor / import UNVERIFIED | UNVERIFIED |
-| Loop flag | set in Studio animation properties | [RECALLED] |
-| Root motion | UNVERIFIED | UNVERIFIED |
+| Frame rate | times stored in seconds; fps is not stored | [RECALLED] |
+| Clip source | actions / NLA tracks / scene (option name differs by Blender version: introspect `export_animation_mode` vs older `export_nla_strips`) | [RECALLED] |
+| Loop flag | none in core spec; runtime decides | [RECALLED] |
+| Root motion | runtime decides | UNVERIFIED |
 
 ## Materials
 | Item | Value | Label |
 |---|---|---|
-| Workflow | PBR via SurfaceAppearance (color, normal, metalness, roughness) | [RECALLED] confirm |
-| Channel packing | UNVERIFIED | UNVERIFIED |
-| Normal map | UNVERIFIED (check green-channel convention in docs) | UNVERIFIED |
-| Color spaces | UNVERIFIED | UNVERIFIED |
-| Vertex color | UNVERIFIED | UNVERIFIED |
-| Transparency | UNVERIFIED | UNVERIFIED |
+| Workflow | metallic-roughness PBR | [RECALLED] |
+| Channel packing | roughness = G, metallic = B in the metallicRoughness texture | [RECALLED] |
+| Normal map | OpenGL (+Y, green up) | [RECALLED] |
+| Color spaces | base color and emissive sRGB; other maps linear | [RECALLED] |
+| Vertex color | supported (COLOR_0) | [RECALLED] |
+| Transparency | OPAQUE / MASK / BLEND | [RECALLED] |
 
 ## VFX
-| Item | Value | Label |
-|---|---|---|
-| Particle system | ParticleEmitter | [RECALLED] |
-| Flipbook support | ParticleEmitter flipbook layouts 2x2, 4x4, 8x8 | [RECALLED] confirm |
-| Blend modes | LightEmission property for additive-like look | [RECALLED] confirm |
-| Mesh particles / trails / beams | Trail and Beam objects exist; mesh as part | [RECALLED] |
-| UV scroll / dissolve in materials | UNVERIFIED (custom shaders not available recalled) | UNVERIFIED |
-| Vertex animation textures | UNVERIFIED; assume NO and use flipbook | [ASSUMED] |
-| Max simultaneous particles | UNVERIFIED | UNVERIFIED |
+No particle system in glTF. Deliver meshes + textures + FX spec; the runtime rebuilds the effect. Everything else: UNVERIFIED.
 
 ## Camera
 | Item | Value | Label |
 |---|---|---|
-| Camera animation import | no camera animation import recalled; cameras are driven by scripts | [RECALLED] confirm |
-| In-engine cinematic tool | scripted Camera CFrame / FieldOfView tweening, or Studio cinematic tools | [RECALLED] confirm |
-| FOV convention (vertical or horizontal) | vertical FieldOfView (default 70) | [RECALLED] confirm |
-| Sensor / physical camera | n/a | UNVERIFIED |
-| Depth of field | UNVERIFIED | UNVERIFIED |
-| Motion blur | UNVERIFIED | UNVERIFIED |
+| Camera animation import | glTF supports camera nodes; the Blender exporter has a camera option (introspect `export_cameras`) | [RECALLED] |
+| In-engine cinematic tool | none in core spec | [RECALLED] |
+| FOV convention (vertical or horizontal) | vertical (yfov) in glTF perspective cameras | [RECALLED] |
+| Sensor / physical camera | n/a (FOV only) | [RECALLED] |
+| Depth of field | runtime decides | UNVERIFIED |
+| Motion blur | runtime decides | UNVERIFIED |
 
 ## Export call
 ```python
-# FBX example (test with a 1 m cube first):
-# bpy.ops.export_scene.fbx(use_selection=True, apply_scale_options='FBX_SCALE_ALL', axis_forward='-Z', axis_up='Y',
-#                          object_types={'MESH','ARMATURE'}, add_leaf_bones=False, mesh_smooth_type='FACE')
+# bpy.ops.export_scene.gltf(export_format='GLB', use_selection=True, export_apply=True, export_yup=True,
+#                           export_materials='EXPORT', export_animations=True)
+# Introspect first; export_asset.py drops unsupported keys and reports them.
 ```
 
 ## Import test
-1. Import a 1 m cube: measure it in Studio and write down the real scale factor here [MEASURED by user].
-2. Import the asset: orientation, scale, textures, collision.
-3. For rigs: play one clip.
-4. Record in docs/blender/assets.md.
+1. Re-import the GLB into a clean Blender scene: dimensions match (meters), orientation correct, materials present.
+2. Load it in the target runtime or any glTF viewer: scale, facing, textures, animation clips play.
+3. Record in docs/blender/assets.md.

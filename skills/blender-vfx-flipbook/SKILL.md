@@ -11,14 +11,14 @@ FX spec (blender-vfx). engine.md VFX row "Flipbook support + layouts" (grid size
 Frames | frame size | loop? | tint in engine? (grayscale + alpha) | duration | grid (from engine.md layouts; UNVERIFIED -> power-of-two square grids).
 
 ## Steps
-1. STYLE + GRID: frame count and size from `docs/blender/reference/vfx-styles.md` (realistic 16-64 frames, stylized 8-24, low-poly 4-12 stepped, voxel 4-8); grid from `references/flipbook-render.md` section 1; only layouts engine.md lists, else square power-of-two.
+1. THEME + GRID: frame count and size from the theme's row of `docs/blender/reference/vfx-themes.md` (realistic 16-64 frames, stylized 8-24, cartoon and anime 6-16, lowpoly and comic 4-12 stepped, voxel and pixel 4-8); grid from `references/flipbook-render.md` section 1; only layouts engine.md lists, else square power-of-two.
 2. CAMERA: orthographic, locked, subject centered, 8-10 percent padding on every side.
 3. RENDER SETUP: section 2 of flipbook-render.md (transparent film, RGBA PNG, Standard view transform, engine id introspected, no motion blur unless baked).
 4. LOOK: additive/glow -> emission only; smoke/dust -> soft low-contrast light. Tint in the engine: render grayscale + alpha. Low-poly and voxel: flat emissive colors, hard alpha, stepped timing (render every 2nd or 3rd frame and hold).
 5. LOOP: render N+1 frames and drop the last, or use a looping cache.
 6. RENDER the PNG sequence to `blender-out/<fx>/flipbook_frames/`.
 7. PACK: `docs/blender/scripts/pack_sheet.py` (set FRAMES_DIR, COLS, ROWS, FRAME_PX, OUT_PATH).
-8. AUDIT: `docs/blender/scripts/audit_flipbook.py` (PATH, COLS, ROWS, LOOP) and `docs/blender/scripts/audit_fx_style.py` (STYLE, LOOP). Fix every failure.
+8. AUDIT: `docs/blender/scripts/audit_flipbook.py` (PATH, COLS, ROWS, LOOP) and `docs/blender/scripts/audit_fx_style.py` (THEME, LOOP). Fix every failure.
 9. SPEC: grid CxR, frames, play rate = frames / lifetime, blend, tint plan, straight vs premultiplied alpha expectation (UNVERIFIED unless engine.md states it).
 
 ## Hard rules

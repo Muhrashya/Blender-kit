@@ -1,5 +1,6 @@
 ---
 engine: web-three
+words: three.js, threejs, webgl
 version: UNVERIFIED
 source: https://threejs.org/docs/
 verified: never

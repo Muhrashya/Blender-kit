@@ -507,6 +507,106 @@ def _apply_single_modifier_depsgraph(obj, target_mod) -> int:
     return len(obj.data.polygons)
 
 
+_MOD_POINTER_COLLECTIONS = {"Object": "objects", "Texture": "textures", "Collection": "collections",
+                            "Image": "images", "Material": "materials"}
+
+
+def _mod_set(mod, settings: Dict[str, Any], created: List[str]) -> List[str]:
+    """Set modifier properties; a pointer property takes a datablock name. Returns the unknown keys."""
+    unknown = []
+    for k, v in (settings or {}).items():
+        if k.endswith("_deg") and isinstance(v, (int, float)):
+            k, v = k[:-4], math.radians(v)  # angle_limit_deg=30 -> angle_limit in radians
+        prop = mod.bl_rna.properties.get(k)
+        if prop is None or k == "rna_type":
+            unknown.append(k)
+            continue
+        if prop.type == "POINTER" and isinstance(v, str):
+            coll_name = _MOD_POINTER_COLLECTIONS.get(prop.fixed_type.identifier)
+            coll = getattr(bpy.data, coll_name) if coll_name else None
+            ref = coll.get(v) if coll is not None else None
+            if ref is None and coll_name == "textures":
+                ref = bpy.data.textures.new(v, "CLOUDS")
+                created.append(f"texture {v} (CLOUDS)")
+            if ref is None:
+                raise ValueError(f"Setting '{k}': {prop.fixed_type.identifier} '{v}' not found")
+            v = ref
+        setattr(mod, k, v)
+    return unknown
+
+
+def _mod_recipe(obj, recipe: str, count: int, center, axis: str) -> List[Tuple[str, str, Dict[str, Any]]]:
+    """(name, type, settings) for a named stack; sizes scale with the object."""
+    s = max(max(obj.dimensions), 1e-6)
+    sc = obj.matrix_world.to_scale()
+    ms = max((abs(sc.x) + abs(sc.y) + abs(sc.z)) / 3.0, 1e-9)
+    loc = s / ms  # object size in local units
+    ax = axis.upper().lstrip("-")
+    if recipe == "mirror_x":
+        return [("KIT_Mirror", "MIRROR", {"use_axis": (True, False, False), "use_clip": True,
+                                          "use_mirror_merge": True, "merge_threshold": loc * 0.001})]
+    if recipe == "smooth":
+        return [("KIT_Smooth", "SUBSURF", {"levels": 2, "render_levels": 2})]
+    if recipe == "hard_surface":
+        return [("KIT_Bevel", "BEVEL", {"limit_method": "ANGLE", "angle_limit": math.radians(30.0), "width": loc * 0.02,
+                                        "segments": 3, "profile": 0.7, "harden_normals": True, "use_clamp_overlap": True}),
+                ("KIT_WeightedNormal", "WEIGHTED_NORMAL", {"keep_sharp": True})]
+    if recipe == "shell":
+        return [("KIT_Shell", "SOLIDIFY", {"thickness": loc * 0.03, "offset": -1.0, "use_even_offset": True})]
+    if recipe == "array_line":
+        return [("KIT_ArrayLine", "ARRAY", {"count": max(2, count), "relative_offset_displace": (1.05, 0.0, 0.0)})]
+    if recipe == "array_ring":
+        emp_name = f"KIT_RingCentre_{obj.name}"
+        emp = bpy.data.objects.get(emp_name) or bpy.data.objects.new(emp_name, None)
+        if emp.name not in bpy.context.scene.objects:
+            for col in obj.users_collection:
+                col.objects.link(emp)
+        emp.location = Vector(center) if center is not None else obj.matrix_world.translation.copy()
+        emp.rotation_euler = obj.rotation_euler.copy()
+        emp.rotation_euler["XYZ".index(ax)] += math.radians(360.0 / max(2, count))
+        return [("KIT_ArrayRing", "ARRAY", {"count": max(2, count), "use_relative_offset": False,
+                                            "use_object_offset": True, "offset_object": emp.name})]
+    if recipe == "rock":
+        return [("KIT_RockSubdiv", "SUBSURF", {"levels": 2, "render_levels": 2}),
+                ("KIT_RockDisplace", "DISPLACE", {"texture": f"TX_Rock_{obj.name}", "strength": loc * 0.12,
+                                                  "mid_level": 0.5}),
+                ("KIT_RockFacets", "DECIMATE", {"decimate_type": "COLLAPSE", "ratio": 0.35})]
+    if recipe == "voxelize":
+        blocks = count if count >= 8 else 16  # blocks across the object's largest side
+        depth = max(3, min(9, int(math.ceil(math.log2(blocks / 0.9)))))
+        return [("KIT_Voxelize", "REMESH", {"mode": "BLOCKS", "octree_depth": depth, "scale": 0.9,
+                                            "use_remove_disconnected": False})]
+    if recipe == "lowpoly_facets":
+        target = count if count >= 50 else 240  # faces to keep (count = face target when >= 50)
+        bpy.context.view_layer.update()
+        ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        faces = max(1, len(ev.data.polygons)) if obj.type == "MESH" else 1
+        ratio = max(0.02, min(1.0, target / faces))
+        return [("KIT_Facets", "DECIMATE", {"decimate_type": "COLLAPSE", "ratio": ratio, "use_collapse_triangulate": True})]
+    if recipe in ("bend", "twist", "taper"):
+        method = recipe.upper()
+        st = {"deform_method": method, "deform_axis": ax if ax in "XYZ" else "Z"}
+        st.update({"angle": math.radians(45.0)} if recipe == "bend" else
+                  {"angle": math.radians(90.0)} if recipe == "twist" else {"factor": 0.5})
+        return [(f"KIT_{recipe.capitalize()}", "SIMPLE_DEFORM", st)]
+    if recipe == "lathe":
+        return [("KIT_Lathe", "SCREW", {"angle": math.radians(360.0), "steps": max(8, count if count > 2 else 32),
+                                        "render_steps": max(8, count if count > 2 else 32), "axis": ax if ax in "XYZ" else "Z",
+                                        "use_merge_vertices": True})]
+    if recipe == "wireframe":
+        return [("KIT_Wireframe", "WIREFRAME", {"thickness": loc * 0.01})]
+    return []
+
+
+_MOD_RECIPES = ("mirror_x", "smooth", "hard_surface", "shell", "array_line", "array_ring", "rock", "voxelize",
+                "lowpoly_facets", "bend", "twist", "taper", "lathe", "wireframe")
+
+
+def _mod_info(obj) -> List[Dict[str, Any]]:
+    return [{"index": i, "name": m.name, "type": m.type, "viewport": m.show_viewport, "render": m.show_render}
+            for i, m in enumerate(obj.modifiers)]
+
+
 def kit_modifier(
     obj_name: str,
     action: str = "add",
@@ -514,50 +614,123 @@ def kit_modifier(
     mod_name: Optional[str] = None,
     apply_now: bool = False,
     settings: Optional[Dict[str, Any]] = None,
+    recipe: Optional[str] = None,
+    stack: Optional[List[Dict[str, Any]]] = None,
+    index: Optional[int] = None,
+    count: int = 6,
+    center: Optional[List[float]] = None,
+    axis: str = "Z",
 ) -> Dict[str, Any]:
+    """Modifiers: add | set | apply | apply_all | remove | move | list | stack | recipe.
+    Angles are radians, or degrees with a _deg suffix (angle_limit_deg=30); pointers (object, texture,
+    collection, image, material) take a name; a missing texture is made as CLOUDS."""
     obj = bpy.data.objects.get(obj_name)
     if not obj:
         return {"error": f"Object '{obj_name}' not found"}
-
-    name_use = mod_name or f"KIT_{mod_type}"
+    action = (action or "add").lower()
     settings = settings or {}
+    valid_types = [e.identifier for e in bpy.types.Modifier.bl_rna.properties["type"].enum_items]
+    created: List[str] = []
 
-    if action == "add":
-        mod = obj.modifiers.get(name_use) or obj.modifiers.new(name=name_use, type=mod_type)
-        unknown_settings = []
-        for k, v in settings.items():
-            if not hasattr(mod, k):
-                unknown_settings.append(k)
-                continue
-            prop = mod.bl_rna.properties.get(k)
-            # Any Object pointer (target, object, mirror_object, offset_object, ...) accepts a name.
-            if isinstance(v, str) and prop is not None and prop.type == "POINTER":
-                ref = bpy.data.objects.get(v)
-                if ref is None:
-                    return {"error": f"Setting '{k}': object '{v}' not found"}
-                v = ref
-            setattr(mod, k, v)
+    if action == "list":
+        return {"object": obj.name, "modifiers": _mod_info(obj)}
+
+    if action in ("add", "set"):
+        name_use = mod_name or f"KIT_{mod_type}"
+        mod = obj.modifiers.get(name_use)
+        if mod is None:
+            if action == "set":
+                return {"error": f"Modifier '{name_use}' not found on {obj.name}", "modifiers": _mod_info(obj)}
+            if mod_type not in valid_types:
+                return {"error": f"Unknown modifier type '{mod_type}'", "valid_types": valid_types}
+            mod = obj.modifiers.new(name=name_use, type=mod_type)
+        try:
+            unknown = _mod_set(mod, settings, created)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        res = {"object": obj.name, "modifier": mod.name, "type": mod.type, "applied": False,
+               "unknown_settings": unknown}
+        if created:
+            res["created"] = created
         if apply_now:
-            faces_cnt = _apply_single_modifier_depsgraph(obj, mod)
-            return {"object": obj.name, "modifier": name_use, "type": mod_type, "applied": True,
-                    "faces": faces_cnt, "unknown_settings": unknown_settings}
-        return {"object": obj.name, "modifier": name_use, "type": mod_type, "applied": False,
-                "unknown_settings": unknown_settings}
+            res["faces"] = _apply_single_modifier_depsgraph(obj, mod)
+            res["applied"] = True
+        return res
 
-    elif action == "apply":
+    if action in ("stack", "recipe"):
+        if action == "recipe":
+            entries = _mod_recipe(obj, (recipe or "").lower(), int(count), center, axis)
+            if not entries:
+                return {"error": f"Unknown recipe '{recipe}'", "recipes": list(_MOD_RECIPES)}
+            entries = [(n, ty, {**st, **{k: v for k, v in settings.items()}}) for n, ty, st in entries]
+        else:
+            entries = [(e.get("name") or f"KIT_{e.get('type', 'MOD')}", e.get("type", ""), e.get("settings", {}))
+                       for e in (stack or [])]
+            if not entries:
+                return {"error": "stack needs a list of {type, name?, settings?}"}
+        added = []
+        for name, ty, st in entries:
+            if ty not in valid_types:
+                return {"error": f"Unknown modifier type '{ty}'", "valid_types": valid_types, "added": added}
+            mod = obj.modifiers.get(name) or obj.modifiers.new(name=name, type=ty)
+            try:
+                unknown = _mod_set(mod, {k: v for k, v in st.items()}, created)
+            except ValueError as exc:
+                return {"error": str(exc), "added": added}
+            added.append({"name": mod.name, "type": ty, "unknown_settings": unknown})
+        if recipe in ("voxelize", "lowpoly_facets") and obj.type == "MESH":
+            obj.data.polygons.foreach_set("use_smooth", [False] * len(obj.data.polygons))
+            obj.data.update()
+        res = {"object": obj.name, "action": action, "recipe": recipe, "added": added, "modifiers": _mod_info(obj)}
+        if created:
+            res["created"] = created
+        if apply_now:
+            for a in added:
+                m = obj.modifiers.get(a["name"])
+                if m is not None:
+                    _apply_single_modifier_depsgraph(obj, m)
+            res["applied"] = True
+            res["faces"] = len(obj.data.polygons)
+        return res
+
+    if action == "apply":
+        name_use = mod_name or f"KIT_{mod_type}"
         mod = obj.modifiers.get(name_use)
         if not mod:
-            return {"error": f"Modifier '{name_use}' not found on {obj.name}"}
+            return {"error": f"Modifier '{name_use}' not found on {obj.name}", "modifiers": _mod_info(obj)}
         faces_cnt = _apply_single_modifier_depsgraph(obj, mod)
         return {"object": obj.name, "applied": name_use, "faces": faces_cnt}
 
-    elif action == "remove":
+    if action == "apply_all":
+        names = [m.name for m in obj.modifiers]
+        bpy.context.view_layer.update()
+        dg = bpy.context.evaluated_depsgraph_get()
+        new_me = bpy.data.meshes.new_from_object(obj.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+        old = obj.data
+        obj.modifiers.clear()
+        obj.data = new_me
+        if old.users == 0:
+            bpy.data.meshes.remove(old)
+        return {"object": obj.name, "applied": names, "faces": len(obj.data.polygons)}
+
+    if action == "remove":
+        name_use = mod_name or f"KIT_{mod_type}"
         mod = obj.modifiers.get(name_use)
         if mod:
             obj.modifiers.remove(mod)
-        return {"object": obj.name, "removed": name_use}
+        return {"object": obj.name, "removed": name_use if mod else None, "modifiers": _mod_info(obj)}
 
-    return {"error": f"Unknown modifier action '{action}'"}
+    if action == "move":
+        name_use = mod_name or f"KIT_{mod_type}"
+        if obj.modifiers.get(name_use) is None:
+            return {"error": f"Modifier '{name_use}' not found on {obj.name}", "modifiers": _mod_info(obj)}
+        to = max(0, min(int(index or 0), len(obj.modifiers) - 1))
+        with bpy.context.temp_override(object=obj, active_object=obj):
+            bpy.ops.object.modifier_move_to_index(modifier=name_use, index=to)
+        return {"object": obj.name, "moved": name_use, "index": to, "modifiers": _mod_info(obj)}
+
+    return {"error": f"Unknown modifier action '{action}'",
+            "actions": ["add", "set", "apply", "apply_all", "remove", "move", "list", "stack", "recipe"]}
 
 
 def kit_curve_tube(
