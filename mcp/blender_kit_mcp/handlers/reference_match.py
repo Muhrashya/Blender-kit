@@ -1,5 +1,5 @@
 """
-Reference matching for blender-kit v4.2: build an object that matches its reference pictures.
+Reference matching for blender-kit v4.3: build an object that matches its reference pictures.
 
   kit_ref_measure            picture -> subject mask, metres per pixel, landmarks (one view per call)
   kit_ref_setup              image empties + matching ortho cameras for the measured views

@@ -5,4 +5,4 @@ Per-asset detail lives in blender-out/<asset>/state.md. blender-qa writes the ve
 
 | Asset | Mode | Role | Stage | Status (IN-PROGRESS / BLOCKED / SHIP / NO-SHIP) | Tris / Budget | Engine | Date | State file |
 |---|---|---|---|---|---|---|---|---|
-| EtherealGuardian | char | creature | blender-qa | SHIP | 4896 / 5000 | roblox | 2026-11-01 | `blender-out/EtherealGuardian/state.md` |
+| EtherealGuardian | char | creature | blender-qa | SHIP | 4896 / 5000 | generic-gltf | 2026-11-01 | `blender-out/EtherealGuardian/state.md` |

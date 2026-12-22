@@ -12,7 +12,7 @@ Texture kind (list in `references/texture-types.md`) | size | tileable? | channe
 
 ## Steps
 1. PICK kind and recipe from `references/texture-types.md` section 1.
-2. SIZE + STYLE: per `docs/blender/reference/vfx-styles.md` (realistic 256-512, stylized 128-256, low-poly 64-128, voxel 16-64 nearest). Low-poly/voxel masks use hard edges (threshold the gradient), no noise.
+2. SIZE + THEME: per the theme's row of `docs/blender/reference/vfx-themes.md` (realistic 256-512; stylized, cartoon, anime, comic 128-256; lowpoly 64-128; voxel and pixel 16-64 nearest). Hard-edged themes (lowpoly, voxel, cartoon, comic, pixel) use hard mask edges (threshold the gradient), no noise; comic adds halftone dots in the shadow tone.
 3. BUILD procedurally in Blender (shader nodes -> bake) or paint in numpy via `bpy.data.images.new` pixels.
 4. RANGE: grayscale masks use the full 0-1 range; alpha masks keep a fully transparent border (at least 2 px).
 5. TILING: if the effect scrolls, check wrap continuity: left edge equals right edge, top equals bottom (difference under 0.02 on mean [START]).

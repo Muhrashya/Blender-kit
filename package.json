@@ -1,7 +1,7 @@
 {
   "name": "blender-kit",
-  "version": "4.2.0",
-  "description": "Standalone Blender MCP Add-on, Skill Gateway & Multi-Agent Swarm (Game Realtime & Film Catmull-Clark SubD): 21 skills, 38 MCP tools, Vision look, optional Meshy/Tripo AI extensions, and OS App-Data Session Vault.",
+  "version": "4.3.0",
+  "description": "Agent Skills + Blender MCP add-on for making any 3D object in any theme (realistic, stylized, low poly, voxel, cartoon, anime, comic, 8-bit pixel): 22 skills, 41 MCP tools for modeling, modifiers, sculpting, theme looks, materials, rigging, animation, VFX and export.",
   "type": "module",
   "license": "MIT",
   "keywords": [

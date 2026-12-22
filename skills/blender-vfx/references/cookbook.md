@@ -3,7 +3,7 @@
 Contents: 1 how to read | 2 impacts and melee | 3 explosions and elements | 4 magic and buffs | 5 projectiles and beams | 6 environment and misc
 
 ## 1. How to read
-Layers use fractions of the lifetime (t from 0 to 1). Asset kinds: M = mesh effect, F = flipbook, T = texture, C = chunks. Style columns come from `docs/blender/reference/vfx-styles.md` (Realistic | Low-poly game-like; stylized sits between them; voxel replaces curves with cubes). Every row is a starting recipe [START]; the engine recipe values still come from engine.md.
+Layers use fractions of the lifetime (t from 0 to 1). Asset kinds: M = mesh effect, F = flipbook, T = texture, C = chunks. Theme columns come from `docs/blender/reference/vfx-themes.md` (Realistic | Low-poly game-like; stylized sits between them; voxel replaces curves with cubes). Cartoon, anime, comic and pixel: start from the Low-poly column and apply that theme's row of vfx-themes.md (shape, alpha, colours, frames, motion). Every row is a starting recipe [START]; the engine recipe values still come from engine.md.
 Layer stack order (back to front): glow, core, secondary shapes, sparks or debris, smoke or dust. Cap layers: pc 4-6, mobile 2-3.
 
 ## 2. Impacts and melee

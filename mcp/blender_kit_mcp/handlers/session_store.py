@@ -7,6 +7,7 @@ mode, enforces 5-role swarm datablock leases, and guards unavoidable EDIT-mode c
 import contextlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -130,14 +131,28 @@ def _seed_session_config(session_dir: Path, target_mode: str = "game_realtime") 
         if eng_src.is_file():
             shutil.copy2(eng_src, eng_dst)
 
-    style_dst = cfg_dir / "style.md"
-    if not style_dst.exists():
-        style_name = "realistic.md" if target_mode == "film_cinematic" else "lowpoly.md"
-        style_src = tpl / "styles" / style_name
-        if style_src.is_file():
-            shutil.copy2(style_src, style_dst)
+    theme_dst = cfg_dir / "theme.md"
+    if not theme_dst.exists():
+        # film_cinematic sessions start realistic; otherwise the config's theme (old key: style), else lowpoly
+        name = "realistic" if target_mode == "film_cinematic" else (
+            _config_value(cfg_dir / "config.md", "theme") or _config_value(cfg_dir / "config.md", "style") or "lowpoly")
+        theme_src = tpl / "themes" / f"{name}.md"
+        if name.startswith("_") or not theme_src.is_file():
+            theme_src = tpl / "themes" / "stylized.md"   # unknown theme: a neutral start the user can edit
+        if theme_src.is_file():
+            shutil.copy2(theme_src, theme_dst)
 
     return cfg_dir
+
+
+def _config_value(config_md: Path, key: str) -> Optional[str]:
+    """The value of `key:` in a config.md (first word, comment stripped), or None."""
+    try:
+        text = config_md.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(rf"^{re.escape(key)}:[ \t]*([^\s#]+)", text, re.M)
+    return m.group(1).strip().lower() if m else None
 
 
 def mirror_state_to_blend(state_update: Dict[str, Any]) -> Dict[str, Any]:

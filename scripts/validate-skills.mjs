@@ -9,7 +9,9 @@ const skillsDir = path.join(root, "skills");
 const templates = path.join(skillsDir, "blender-setup", "templates");
 const REQUIRED = ["## Requires", "## Inputs", "## Steps", "## Hard rules", "## Done when", "## On fail", "## Next"];
 const ENGINE_REQUIRED = ["## Import", "## Coordinates and scale", "## Limits", "## Mesh rules", "## Naming", "## Rig", "## Animation", "## Materials", "## VFX", "## Camera", "## Export call", "## Import test"];
-const RUNTIME_ONLY = new Set(["engine.md", "style.md"]);
+// Made per project at setup time. style.md is the 4.2 name of theme.md: only setup's update step
+// (the migration) may name it, which the stale-path check below enforces.
+const RUNTIME_ONLY = new Set(["engine.md", "theme.md", "style.md"]);
 const MAX_LINES = 140, MAX_DESC = 420;
 
 const errors = [], warnings = [];
@@ -107,6 +109,72 @@ for (const m of routes.matchAll(/\bblender-[a-z0-9-]+\b/g)) if (!skillNames.incl
   for (const f of d.missing) err(`docs/blender/${f} missing (run npm run sync)`);
   for (const f of d.differing) err(`docs/blender/${f} differs from blender-setup/templates (run npm run sync)`);
   for (const f of d.extra) err(`docs/blender/${f} has no template (run npm run sync to remove it)`);
+}
+
+// themes: fixed fields in a fixed order, front matter = file name, every word owned by one theme,
+// and the VFX table and FX audit presets cover every built-in theme
+{
+  const THEME_FIELDS = ["Looks like", "Use for", "Words", "Shapes", "Topology and budgets", "Materials and textures",
+    "Shading", "Outlines", "Lighting", "Colour", "Post effects", "Animation timing", "VFX", "Sprites", "Render",
+    "Rig and hands", "Pitfalls", "Audit overrides"];
+  const themeDir = path.join(templates, "themes");
+  const themes = [];
+  const wordOwner = new Map();
+  for (const f of fs.readdirSync(themeDir).filter((x) => x.endsWith(".md")).sort()) {
+    const t = fs.readFileSync(path.join(themeDir, f), "utf8");
+    const name = f.replace(/\.md$/, "");
+    const fm = frontmatter(t);
+    if (!fm) { err(`themes/${f}: front matter missing`); continue; }
+    if (fm.theme !== name) err(`themes/${f}: front matter theme "${fm.theme}" != file name`);
+    if (!fm.label) err(`themes/${f}: label missing`);
+    const rows = [...t.matchAll(/^\| ([^|]+?) \| (.*) \|$/gm)].map((m) => [m[1].trim(), m[2].trim()]).filter(([k]) => k !== "Field");
+    if (rows.map(([k]) => k).join("|") !== THEME_FIELDS.join("|")) err(`themes/${f}: rows must be exactly, in order: ${THEME_FIELDS.join(", ")}`);
+    for (const [k, v] of rows) if (!v) err(`themes/${f}: row "${k}" is empty`);
+    if (name.startsWith("_")) continue;
+    themes.push(name);
+    if (fm.based_on && !fs.existsSync(path.join(themeDir, `${fm.based_on}.md`))) err(`themes/${f}: based_on "${fm.based_on}" is not a theme`);
+    const words = ((rows.find(([k]) => k === "Words") || [])[1] || "").split(",").map((w) => w.trim().toLowerCase()).filter(Boolean);
+    if (!words.length) err(`themes/${f}: Words row has no words`);
+    for (const w of words) {
+      if (wordOwner.has(w)) err(`themes/${f}: word "${w}" already belongs to theme ${wordOwner.get(w)}`);
+      else wordOwner.set(w, name);
+    }
+  }
+  const vfx = fs.readFileSync(path.join(templates, "reference", "vfx-themes.md"), "utf8");
+  const sections = vfx.split(/^## /m);
+  for (const [i, title] of [[1, "theme table"], [2, "build checklist"], [3, "audit presets"]]) {
+    for (const th of themes) if (!new RegExp(`^\\| ${th} \\|`, "m").test(sections[i] || "")) err(`vfx-themes.md section ${i} (${title}) has no row for theme ${th}`);
+  }
+  const audit = fs.readFileSync(path.join(templates, "scripts", "audit_fx_style.py"), "utf8");
+  const presetBlock = (audit.match(/^PRESETS = \{([\s\S]*?)^\}/m) || [])[1] || "";
+  const presets = [...presetBlock.matchAll(/^\s+"([a-z0-9_-]+)":/gm)].map((m) => m[1]);
+  for (const th of themes) if (!presets.includes(th)) err(`audit_fx_style.py PRESETS has no theme ${th}`);
+  for (const p of presets) if (!themes.includes(p)) err(`audit_fx_style.py PRESETS has ${p}, which is not a theme`);
+  // old style-system paths must not come back (setup's update step and its eval name style.md for the 4.2 migration)
+  const stale = [/vfx-styles\.md/, /templates\/styles\//, /\bstyles\/[<a-z]/, /\bstyle\.md\b/];
+  const MIGRATION_DOCS = new Set([path.join("skills", "blender-setup", "SKILL.md"), path.join("evals", "cases.md")]);
+  const scan = [...walkAll(skillsDir), ...walkAll(path.join(root, "mcp")), ...["README.md", "CONTRIBUTING.md", "AGENTS.md", "evals/cases.md", "scripts/sync-docs.mjs"].map((r) => path.join(root, r))]
+    .filter((p) => /\.(md|py|mjs)$/.test(p) && !p.includes("__pycache__") && fs.existsSync(p));
+  for (const p of scan) {
+    const rel = path.relative(root, p);
+    const t = fs.readFileSync(p, "utf8");
+    for (const re of stale) {
+      if (re.test(t) && !(MIGRATION_DOCS.has(rel) && String(re) === String(/\bstyle\.md\b/))) err(`${rel}: stale style-system path ${re} (themes replaced styles in 4.3.0)`);
+    }
+  }
+}
+
+// skills are not tied to an engine: only the export profiles in templates/engines/ may name one
+{
+  const ENGINE_NAMES = /\b(roblox|unity|unreal|godot|three\.js|threejs)\b/i;
+  const engineDir = path.join("skills", "blender-setup", "templates", "engines");
+  for (const f of walkAll(skillsDir).filter((p) => /\.(md|py)$/.test(p) && !p.includes("__pycache__"))) {
+    const rel = path.relative(root, f);
+    if (rel.startsWith(engineDir)) continue;
+    const t = fs.readFileSync(f, "utf8");
+    const m = t.match(ENGINE_NAMES);
+    if (m) err(`${rel}: names the engine "${m[0]}" (skills stay engine-neutral; engine facts go in templates/engines/)`);
+  }
 }
 
 // one version everywhere

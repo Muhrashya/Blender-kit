@@ -1,5 +1,5 @@
 """
-Server-Side Skill Gateway for blender-kit v4.2.
+Server-Side Skill Gateway for blender-kit v4.3.
 Discovers all skills under skills/, classifies user prompts with the rules in
 skills/blender/references/intents.md, serves SKILL.md briefs directly through MCP,
 issues stage tokens, and enforces pre-execution skill gating (strict | balanced | off)
@@ -57,7 +57,11 @@ _STAGE_TOOLS: Dict[str, List[str]] = {
         "mesh_transform_and_assemble", "mesh_clean_and_strip_shells",
         "node_graph_build", "generate_3d_start", "generate_3d_status",
         "generate_3d_import", "mesh_reduce_to_budget", "material_recolor", "bake_maps",
-        "mesh_loft_sections", "render_mask_compare", "look", "audit_run_isolated",
+        "mesh_loft_sections", "render_mask_compare", "mesh_sculpt", "look", "audit_run_isolated",
+    ],
+    "blender-sculpt": [
+        "workflow_checkpoint", "mesh_sculpt", "mesh_modifier", "get_object_info", "render_mask_compare",
+        "look", "audit_run_isolated",
     ],
     "blender-hands": [
         "workflow_checkpoint", "mesh_create_primitive", "mesh_bmesh_edit",
@@ -80,21 +84,21 @@ _STAGE_TOOLS: Dict[str, List[str]] = {
         "uv_unwrap_and_pack", "bake_maps", "look", "audit_run_isolated",
     ],
     "blender-material": [
-        "material_apply_preset", "node_graph_build", "surface_add_gleam_effect",
-        "bake_maps", "look", "audit_run_isolated",
+        "look_apply_theme", "material_apply_preset", "material_recolor", "node_graph_build",
+        "surface_add_gleam_effect", "bake_maps", "look", "audit_run_isolated",
     ],
     "blender-rig": [
         "rig_build_armature", "look", "audit_run_isolated",
     ],
     "blender-animate": [
-        "anim_pro_motion", "look", "audit_run_isolated",
+        "anim_object_motion", "anim_pro_motion", "look", "audit_run_isolated",
     ],
     "blender-vfx": [
         "surface_add_gleam_effect", "node_graph_build", "mesh_create_primitive",
         "look", "audit_run_isolated",
     ],
-    "blender-camera": ["get_scene_info", "look", "execute_code"],
-    "blender-qa": ["audit_run_isolated", "look", "get_scene_info", "get_object_info"],
+    "blender-camera": ["get_scene_info", "look_apply_theme", "anim_object_motion", "look", "execute_code"],
+    "blender-qa": ["audit_run_isolated", "look_apply_theme", "look", "get_scene_info", "get_object_info"],
     "blender-export": ["workflow_checkpoint", "export_asset", "audit_run_isolated"],
     "blender-diagnose": ["get_scene_info", "get_object_info", "look", "audit_run_isolated"],
 }
@@ -108,7 +112,8 @@ _STAGE_TOOLS: Dict[str, List[str]] = {
 _DEFAULT_INTENT_RULES: List[Tuple[str, str, Optional[str], List[str]]] = [
     ("2", "hands", "blender-hands", ["hand", "finger", "thumb", "glove", "paw", "claw", "tangan", "jari", "sarung tangan"]),
     ("3", "fix topology", "blender-topology-fix", ["fix topology", "repair", "clean up mesh", "bad flow", "ngon", "pole", "uneven", "double shell", "rapikan", "perbaiki topologi", "bersihkan mesh"]),
-    ("5", "retopology", "blender-retopo", ["retopo", "retopology", "high poly to low poly", "sculpt", "ai mesh messy", "messy ai mesh", "remesh", "quadriflow"]),
+    ("5", "retopology", "blender-retopo", ["retopo", "retopology", "retopologize", "high poly to low poly", "ai mesh messy", "messy ai mesh", "remesh", "quadriflow"]),
+    ("5b", "sculpting", "blender-sculpt", ["sculpt", "sculpting", "sculpt detail", "pahat", "memahat", "wrinkles", "kerutan", "muscle detail", "dyntopo", "voxel remesh", "brush stroke", "organic detail"]),
     ("8", "rigging", "blender-rig", ["rig", "bone", "armature", "skin", "weights", "ik", "constraints", "envelope weights", "kdtree weights", "deform", "mesh tears when bent", "pinch"]),
     ("4", "topology rules", "blender-topology", ["topology", "edge flow", "loops", "quads", "triangles", "quads to tris", "polycount", "tris", "budget", "reduce", "lower poly", "subd", "subdivision", "holding loops", "support loops", "edge crease", "bevel weight", "film topology", "dual cage", "kurangi"]),
     ("6", "UV and bake", "blender-uv-bake", ["uv", "uv mapping", "uv wrapping", "unwrap", "seam", "texel", "facet atlas", "zero bleed", "conformal", "box projection", "bake", "normal map", "ao", "texture stretched", "missing texture", "white patches"]),
@@ -117,7 +122,7 @@ _DEFAULT_INTENT_RULES: List[Tuple[str, str, Optional[str], List[str]]] = [
     ("10", "VFX", "blender-vfx", ["effect", "vfx", "gleam sweep", "starburst", "glint", "slash", "explosion", "smoke", "fire", "aura", "shockwave", "beam", "trail", "particle", "hit", "magic", "efek"]),
     ("18", "sound effects", None, ["sound effect", "sfx", "audio", "sound", "efek suara", "suara"]),
     ("10b", "cinematic camera", "blender-camera", ["camera", "shot", "shot list", "cinematic", "dolly", "pan", "tilt", "tracking shot", "zoom", "whip pan", "crane", "turntable", "trailer", "kamera", "sinematik", "sudut kamera"]),
-    ("11", "export", "blender-export", ["export", "fbx", "glb", "gltf", "import into roblox", "import into unity", "import into unreal", "import into godot", "scale wrong", "rotated 90", "ekspor"]),
+    ("11", "export", "blender-export", ["export", "fbx", "glb", "gltf", "import into", "import to", "game engine", "scale wrong", "rotated 90", "ekspor"]),
     ("12", "QA", "blender-qa", ["check", "audit", "ready?", "ship?", "review", "qa", "cek", "compare to reference"]),
     ("15", "setup", "blender-setup", ["install", "setup", "connect mcp", "engine profile", "config", "doctor"]),
     ("14", "diagnose", "blender-diagnose", ["why", "kenapa", "wrong", "looks weird", "dark", "black", "flipped", "missing", "error", "bug", "not working", "what is", "apa itu", "how do i", "bagaimana"]),
@@ -125,7 +130,7 @@ _DEFAULT_INTENT_RULES: List[Tuple[str, str, Optional[str], List[str]]] = [
 ]
 
 # Row ids in priority order for prompts that are not creation requests.
-_ROW_PRIORITY = ["2", "3", "5", "8", "4", "6", "7", "9", "10", "18", "10b", "11", "12", "15", "14", "13"]
+_ROW_PRIORITY = ["2", "3", "5", "5b", "8", "4", "6", "7", "9", "10", "18", "10b", "11", "12", "15", "14", "13"]
 
 _REFERENCE_CUES = [
     "like this", "like the picture", "like the image", "like the photo", "like the reference",
@@ -141,8 +146,9 @@ _CREATE_VERB_RE = re.compile(
     r"(?<!\w)(make|create|build|generate|design|craft|produce|buat|buatkan|bikin|bikinin|bikinkan|"
     r"ciptakan|rancang|membuat|modelkan)(?!\w)"
 )
+_SCULPT_VERB_RE = re.compile(r"(?<!\w)(sculpt|sculpting|sculpted|pahat|pahatkan|memahat)(?!\w)")
 _MODEL_VERB_RE = re.compile(
-    r"^\s*(?:please\s+|pls\s+|tolong\s+|can you\s+|could you\s+)?(?:model|sculpt|modelkan)\s+"
+    r"^\s*(?:please\s+|pls\s+|tolong\s+|can you\s+|could you\s+)?(?:model|sculpt|modelkan|pahat|pahatkan)\s+"
     r"(?:a|an|the|my|this|some|me|sebuah|satu)?(?!\w)"
 )
 _HEAD_SPLIT_RE = re.compile(
@@ -198,11 +204,22 @@ _CAMERA_NOUNS = ["shot", "shot list", "camera move", "camera", "dolly zoom", "do
                  "cinematic", "kamera", "sinematik"]
 _MATERIAL_NOUNS = ["material", "shader", "texture", "pbr", "tekstur"]
 
-_ENGINE_WORDS = {"roblox": "roblox", "unity": "unity", "unreal": "unreal", "godot": "godot",
-                 "three.js": "web-three", "threejs": "web-three", "webgl": "web-three"}
-_STYLE_WORDS = {"low poly": "lowpoly", "low-poly": "lowpoly", "lowpoly": "lowpoly", "voxel": "voxel",
-                "realistic": "realistic", "photoreal": "realistic", "stylized": "stylized",
-                "stylised": "stylized", "cartoon": "stylized", "toon": "stylized"}
+# Theme words: the Words row of every skills/blender-setup/templates/themes/<theme>.md (custom themes in the
+# project's docs/blender/themes/ add theirs). This copy is only the fallback; tests keep it equal to the files.
+_THEME_WORDS_FALLBACK = {
+    "realistic": ["realistic", "realistis", "photoreal", "photorealistic", "photo-real", "lifelike"],
+    "stylized": ["stylized", "stylised", "hand-painted", "hand painted", "painterly"],
+    "lowpoly": ["low poly", "lowpoly", "low-poly", "faceted", "poly rendah"],
+    "voxel": ["voxel", "blocky", "kotak-kotak"],
+    "cartoon": ["cartoon", "cartoony", "cartoonish", "kartun", "toon"],
+    "anime": ["anime", "anime-style", "anime style", "gaya anime", "cel shaded", "cel-shaded", "cel shading"],
+    "comic": ["comic", "comic book", "comic-book", "komik", "halftone", "ink style", "pop art"],
+    "pixel": ["pixel art", "pixel-art", "pixelart", "pixel style", "pixel look", "pixel effect", "pixelated",
+              "8-bit", "8bit", "8 bit", "16-bit style", "retro pixel", "piksel", "gaya piksel"],
+}
+# "8-bit PNG", "16 bit depth": a file format, not the pixel theme.
+_BIT_FORMAT_AFTER = re.compile(r"[\s-]*(?:png|tiff?|exr|jpe?g|colou?rs?|channels?|depth|images?|textures?|audio|"
+                               r"integers?|ints?|float|precision|per channel)(?![\w-])")
 _TRIS_RE = re.compile(
     r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k)?\s*(?:tris|triangles?|polys?|polygons?|faces|segitiga)(?!\w)"
 )
@@ -219,19 +236,130 @@ def _first_match(text: str, words: List[str]) -> Optional[str]:
     return m.group(0) if m else None
 
 
-def find_skills_dir() -> Optional[Path]:
-    env_dir = os.environ.get("BLENDER_KIT_SKILLS_DIR")
-    if env_dir and Path(env_dir).is_dir():
-        return Path(env_dir)
+# Where `npx skills add` and the agents put skills (project folder first, then the home folder).
+_SKILL_HOMES = (".agents", ".claude", ".cursor", ".codex", ".windsurf", ".gemini", ".github")
+
+
+def skills_dir_candidates() -> List[Path]:
     here = Path(__file__).resolve()
-    candidates = [
-        here.parents[2] / "skills",
-        Path.cwd() / "skills",
-        Path.cwd() / ".agents" / "skills",
-    ]
-    for c in candidates:
-        if c.is_dir() and (c / "blender" / "SKILL.md").is_file():
-            return c
+    out: List[Path] = []
+    env_dir = os.environ.get("BLENDER_KIT_SKILLS_DIR")
+    if env_dir:
+        out.append(Path(env_dir).expanduser())
+    out += [here.parents[2] / "skills", Path.cwd() / "skills"]
+    for base in (Path.cwd(), Path.home()):
+        out += [base / sub / "skills" for sub in _SKILL_HOMES]
+    return out
+
+
+def find_skills_dir() -> Optional[Path]:
+    """The skills folder that holds blender/SKILL.md: BLENDER_KIT_SKILLS_DIR, the repo, ./skills, or an agent's
+    skills folder (.agents, .claude, .cursor, .codex, ...) in the project or the home folder."""
+    for c in skills_dir_candidates():
+        try:
+            if c.is_dir() and (c / "blender" / "SKILL.md").is_file():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+_SKILLS_NOT_FOUND = (
+    "blender-kit skills not found. Install them (npx skills@latest add Muhrashya/blender-kit) in the project or "
+    "home folder, run the MCP server from the repo, or set BLENDER_KIT_SKILLS_DIR to the folder that holds "
+    "blender/SKILL.md."
+)
+
+
+def _theme_file_words(path: Path) -> Tuple[Optional[str], List[str]]:
+    """(theme name, words) from one theme file: front matter `theme:` and the `| Words |` row."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None, []
+    name = re.search(r"^theme:[ \t]*([A-Za-z0-9_-]+)[ \t]*$", text, re.M)
+    row = re.search(r"^\|[ \t]*Words[ \t]*\|([^|\n]*)\|", text, re.M)
+    if not name or not row or name.group(1).startswith("_"):
+        return None, []
+    words = [w.strip().strip('"').strip("'").lower() for w in row.group(1).split(",")]
+    return name.group(1).lower(), [w for w in words if w and not w.startswith("<")]
+
+
+def load_theme_words() -> Tuple[Dict[str, str], str]:
+    """word -> theme from the theme files (built-in, then the project's custom themes). Returns (map, source)."""
+    sdir = find_skills_dir()
+    tdir = sdir / "blender-setup" / "templates" / "themes" if sdir else None
+    words: Dict[str, str] = {}
+    source = "builtin"
+    if tdir and tdir.is_dir():
+        for p in sorted(tdir.glob("*.md")):
+            name, ws = _theme_file_words(p)
+            for w in ws:
+                words.setdefault(w, name)
+        if words:
+            source = "theme files"
+    if not words:
+        words = {w: name for name, ws in _THEME_WORDS_FALLBACK.items() for w in ws}
+    custom_dir = Path.cwd() / "docs" / "blender" / "themes"
+    if custom_dir.is_dir():
+        for p in sorted(custom_dir.glob("*.md")):
+            name, ws = _theme_file_words(p)
+            if name and not (tdir and (tdir / p.name).is_file()):
+                for w in ws:
+                    words[w] = name          # the user's own theme wins over a built-in word
+    return words, source
+
+
+def load_engine_words() -> Dict[str, str]:
+    """word -> engine profile, from skills/blender-setup/templates/engines/*.md (front matter `engine:` plus an
+    optional `words:` line) and the project's docs/blender/engines/. No engine is built into the code."""
+    dirs = []
+    sdir = find_skills_dir()
+    if sdir:
+        dirs.append(sdir / "blender-setup" / "templates" / "engines")
+    dirs.append(Path.cwd() / "docs" / "blender" / "engines")
+    words: Dict[str, str] = {}
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.md")):
+            if p.name.startswith("_"):
+                continue
+            try:
+                head = p.read_text(encoding="utf-8", errors="ignore")[:1200]
+            except OSError:
+                continue
+            name = re.search(r"^engine:[ \t]*([A-Za-z0-9_.-]+)[ \t]*$", head, re.M)
+            if not name:
+                continue
+            eng = name.group(1).lower()
+            words.setdefault(eng, eng)
+            extra = re.search(r"^words:[ \t]*(.+)$", head, re.M)
+            for w in (extra.group(1).split(",") if extra else []):
+                w = w.strip().lower()
+                if w:
+                    words.setdefault(w, eng)
+    return words
+
+
+def _strip_theme_words(text: str) -> str:
+    """The text with every theme phrase blanked out (so "comic book" never reads as the object "book")."""
+    words, _ = load_theme_words()
+    return _phrase_re(list(words)).sub(" ", text) if words else text
+
+
+def _find_theme(low: str) -> Optional[str]:
+    """The theme named first in the message, or None. Skips bit-depth phrases such as "8-bit PNG"."""
+    words, _ = load_theme_words()
+    if not words:
+        return None
+    for m in _phrase_re(list(words)).finditer(low):
+        phrase = m.group(0)
+        if "bit" in phrase and _BIT_FORMAT_AFTER.match(low, m.end()):
+            continue
+        for cand in (phrase, phrase[:-2] if phrase.endswith("es") else None, phrase[:-1] if phrase.endswith("s") else None):
+            if cand and cand in words:
+                return words[cand]
     return None
 
 
@@ -275,7 +403,7 @@ def _parse_frontmatter(text: str) -> Dict[str, str]:
 def list_skills() -> Dict[str, Any]:
     sdir = find_skills_dir()
     if not sdir:
-        return {"skills_dir": None, "count": 0, "skills": []}
+        return {"skills_dir": None, "count": 0, "skills": [], "error": _SKILLS_NOT_FOUND}
     out = []
     for d in sorted(sdir.iterdir()):
         sm = d / "SKILL.md"
@@ -293,7 +421,7 @@ def list_skills() -> Dict[str, Any]:
 def read_skill(skill_name: str, reference_file: Optional[str] = None) -> Dict[str, Any]:
     sdir = find_skills_dir()
     if not sdir:
-        return {"error": "skills/ directory not found"}
+        return {"error": _SKILLS_NOT_FOUND, "searched": [str(c) for c in skills_dir_candidates()]}
     target_dir = sdir / skill_name
     if not target_dir.is_dir():
         return {"error": f"Unknown skill '{skill_name}'"}
@@ -331,14 +459,15 @@ def _extract_constraints(low: str) -> Dict[str, Any]:
             out["tri_budget"] = int(round(val))
         except ValueError:
             pass
-    for word, eng in _ENGINE_WORDS.items():
-        if re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", low):
-            out["engine"] = eng
-            break
-    for word, style in _STYLE_WORDS.items():
-        if re.search(rf"(?<![\w-]){re.escape(word)}(?![\w-])", low):
-            out["style"] = style
-            break
+    engine_words = load_engine_words()
+    if engine_words:
+        m = _phrase_re(list(engine_words)).search(low)
+        if m:
+            w = m.group(0)
+            out["engine"] = engine_words.get(w) or engine_words.get(w[:-1], w)
+    theme = _find_theme(low)
+    if theme:
+        out["theme"] = theme
     if re.search(r"(?<!\w)(subd|subdivision|film|cinematic render)(?!\w)", low):
         out["target_mode_hint"] = "film_cinematic"
     return out
@@ -396,8 +525,15 @@ def classify_intent(prompt: str, has_reference: bool = False) -> Dict[str, Any]:
 
     result: Dict[str, Any]
     if creation:
-        intent, skill, sig, reason = _classify_creation(head)
+        # theme words are constraints, not the subject ("a comic book explosion" is an explosion),
+        # unless nothing else names one ("a pixel effect" is still an effect)
+        intent, skill, sig, reason = _classify_creation(_strip_theme_words(head))
+        if sig is None:
+            intent, skill, sig, reason = _classify_creation(head)
         result = {"intent": intent, "skill": skill, "matched_signal": sig, "reason": reason}
+        if skill == "blender-model" and _SCULPT_VERB_RE.search(low):
+            result["next_skill"] = "blender-sculpt"
+            result["reason"] = reason + "; sculpt asked: block out the base mesh, then blender-sculpt"
     else:
         result = {"intent": None, "skill": None, "matched_signal": None, "reason": ""}
         for _rid, intent, skill, signals in rules:

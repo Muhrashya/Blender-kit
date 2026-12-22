@@ -1,5 +1,6 @@
 ---
 engine: godot
+words: godot engine
 version: UNVERIFIED
 source: https://docs.godotengine.org/en/stable/tutorials/assets_pipeline/importing_3d_scenes/index.html
 verified: never

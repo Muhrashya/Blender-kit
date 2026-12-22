@@ -5,7 +5,7 @@ description: Use when a mesh has bad topology and must be repaired - ngons, tria
 # Topology fix (diagnose -> repair -> verify -> escalate)
 
 ## Requires
-A mesh object. Checkpoint saved. Armature if it exists (for joint checks). brief.md budget and style.
+A mesh object. Checkpoint saved. Armature if it exists (for joint checks). brief.md budget and theme.
 
 ## Inputs
 Object name. Optional: deforming? yes/no, symmetric? yes/no.

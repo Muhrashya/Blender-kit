@@ -2,13 +2,13 @@
 
 engine: generic-gltf        # name of the active profile; the full profile is docs/blender/engine.md
 target_mode: game_realtime  # game_realtime | film_cinematic | dual_cage
-style: lowpoly              # voxel | lowpoly | stylized | realistic; the full file is docs/blender/style.md
+theme: lowpoly              # realistic | stylized | lowpoly | voxel | cartoon | anime | comic | pixel | <custom>; the full file is docs/blender/theme.md (old key style: still works)
 rigor: balanced             # strict | balanced | flex (how rigid the workflow is; see ground-rules.md section 10)
 ask_mode: when_needed       # when_needed (default: show a blockout first, ask only without a safe default) | stage_decisions (Q1..Qn before every stage with open choices) | every_call | upfront_grill
 creation_mode: procedural   # procedural (the kit models it; Tripo/Meshy only when the user asks) | hybrid (AI Image-to-3D + cleanup) | ai_retopo
 swarm_mode: auto            # auto (spawn 5-role swarm for multi-part assets) | single | swarm
 session_storage: appdata    # appdata (zero-footprint OS App-Data Session Vault) | workspace
-fx_style: stylized          # realistic | stylized | lowpoly | voxel (defaults to style; override per effect with fx=)
+fx_theme: stylized          # any theme name (defaults to theme; override per effect with fx=; old key fx_style: still works)
 platform: pc                # pc | mobile  (mobile = use the Mobile column)
 up_axis_blender: Z
 units: metric, unit_scale 1.0
@@ -58,7 +58,7 @@ Base control-cage quad count before Catmull-Clark SUBSURF evaluation (`levels=2`
 ## Textures  [START]
 texel_density_px_per_m: 256       # one value per project; keep every asset within +-20 percent
 texture_size_by_role: prop-small 256 | prop-mid 512 | prop-hero 1024 | env-module 512 | char 1024 | fx-texture 128-256 | flipbook-frame 128-256
-palette_texture_styles: voxel, lowpoly may use a tiny palette texture (16x16 to 64x64) with nearest filtering
+palette_texture_themes: voxel, lowpoly, pixel and flat-colour themes (cartoon, anime, comic) may use a tiny palette texture (16x16 to 64x64) with nearest filtering
 
 ## LOD  [START]
 lods: none unless engine.md or the user asks. If asked: LOD1 about 50 percent, LOD2 about 25 percent of LOD0 triangles.

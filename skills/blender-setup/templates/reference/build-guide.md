@@ -30,7 +30,7 @@ Pictures: `figures/rig-ready-zones.png`, `figures/joint-loops.png`.
 Common mistakes: single loop at the shoulder, pole at the elbow, skinning in a different pose.
 
 ## 4. Hands
-Order: tier from style -> compute tris first -> wrist ring count = forearm -> palm openings -> finger tubes with joint loops -> thumb base loops -> rest pose -> weight plan.
+Order: tier from the theme -> compute tris first -> wrist ring count = forearm -> palm openings -> finger tubes with joint loops -> thumb base loops -> rest pose -> weight plan.
 Pictures: `figures/finger-tiers.png`, `figures/hand-layout.png`.
 | Tier | Hand tris (finger tubes + palm and wrist) |
 |---|---|
@@ -45,7 +45,7 @@ checkpoint -> audit_mesh + audit_topology (defect map) -> recipes A (cleanup) ->
 Loop density changes use `figures/transition-patterns.png` blocks (parity rule: N + M + left + right even).
 
 ## 6. VFX
-Order: style (`fx=`) -> recipe from the cookbook -> cheapest type -> layers with t-ranges -> assets -> style audit -> readability on dark and light -> qa -> export.
+Order: theme (`fx=`) -> recipe from the cookbook -> cheapest type -> layers with t-ranges -> assets -> theme audit -> readability on dark and light -> qa -> export.
 Pictures: `figures/vfx-style-compare.png`, `figures/vfx-life-curve.png`.
 | Gate | Number |
 |---|---|

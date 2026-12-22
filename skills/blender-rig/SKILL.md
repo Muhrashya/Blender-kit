@@ -5,7 +5,7 @@ description: "Use when rigging a mesh for game_realtime or film_cinematic - decl
 # Rig (declarative armature, IK/constraints & deterministic skin weights)
 
 ## Requires
-Mesh with `state.md` topology = PASS (or `Landmark Graph` coordinates in Swarm Phase 1). Hands done (characters). `docs/blender/engine.md` Rig rows (skeleton type, bone naming, influences, max bones). Transforms applied.
+Mesh with `state.md` topology = PASS (or `Landmark Graph` coordinates in Swarm Phase 1). Hands done (characters). `docs/blender/engine.md` Rig rows (skeleton type, bone naming, influences, max bones) when the rig leaves Blender. `docs/blender/theme.md` row Rig and hands (stretchy bones for cartoon squash and stretch, rigid weights for voxel, face shape keys for anime). Transforms applied.
 
 ## Inputs
 Rig type (humanoid / quadruped / mech-prop) -> read ONE file from `variants/`. `target_mode` (`game_realtime` max 4 influences vs `film_cinematic` max 8 influences + bendy bones).

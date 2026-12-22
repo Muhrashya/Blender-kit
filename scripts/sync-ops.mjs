@@ -18,6 +18,7 @@ const ORDER = [
   "vision_inspect.py",
   "ai_extensions.py",
   "reference_match.py",
+  "object_pipeline.py",
 ];
 
 const INTERNAL_MODULES = new Set([
@@ -30,6 +31,7 @@ const INTERNAL_MODULES = new Set([
   "vision_inspect",
   "ai_extensions",
   "reference_match",
+  "object_pipeline",
 ]);
 
 function stripInternalImports(src) {

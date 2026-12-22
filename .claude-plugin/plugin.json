@@ -1,6 +1,6 @@
 {
   "name": "blender-kit",
-  "version": "4.2.0",
+  "version": "4.3.0",
   "description": "Universal Agent Skills & Context-Free Native MCP for Blender (Game Realtime & Film Catmull-Clark SubD): Q1..Qn decision interviews, 5-role multi-agent swarm, zero-footprint OS App-Data Session Vault, declarative Shader/Geometry/Compositor node graphs, and armature/IK rigging.",
   "author": {
     "name": "blender-kit contributors"

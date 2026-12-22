@@ -1,17 +1,17 @@
 ---
 name: blender
-description: Use for ANY Blender or 3D asset request (game_realtime or film_cinematic SubD) and EVERY follow-up message - props, weapons, vehicles, architecture, nature, characters, hands, creatures, VFX, gleam, retopo, rigging, animation, export. Classifies intent, runs Q1..Qn decision interviews, coordinates the 5-role swarm in an OS App-Data Session Vault, and verifies visually.
+description: Use for ANY Blender or 3D asset request (game_realtime or film_cinematic SubD) and EVERY follow-up message - any object in any theme (props, weapons, vehicles, buildings, nature, characters, creatures), sculpting, theme looks, VFX, retopo, rigging, animation, export. Classifies intent, runs decision interviews, coordinates the 5-role swarm in an OS App-Data Session Vault, and verifies visually.
 ---
 # /blender - router & multi-agent swarm orchestrator
 
 ## Requires
 - Works in **both modes**:
-  1. **MCP Mode (Automatic Gateway, no `/blender` needed):** `blender-kit-mcp` v4.2 enforces `skill_gateway(prompt=...)` automatically before Blender mutations and initializes the OS App-Data Session Vault (`session_manage(action="init")`).
+  1. **MCP Mode (no `/blender` needed):** the `blender-kit-mcp` server tells every AI client to call `skill_gateway(prompt=...)` before Blender changes; it classifies the request, loads the SKILL.md and returns a stage token. Gateway mode (Blender N-panel): `strict` blocks changing tools until the gateway ran, `balanced` (default) lets them run with a reminder, `off` does not check. Initialize the Session Vault with `session_manage(action="init")`.
   2. **No-MCP / Offline Script Mode (`/blender ...`):** works standalone without any MCP server by reading `skills/*/SKILL.md` directly and emitting self-contained stage scripts using `docs/blender/scripts/blender_kit_ops.py` (ground-rules.md section 7).
 
 ## Inputs
-`/blender <mode> "<what>" [target=game_realtime|film_cinematic|dual_cage] [swarm=auto|single|swarm] [ref=<file>] [role=<budget row>] [tris=<n>] [style=<name>] [engine=<name>] [platform=pc|mobile]`
-Modes: `prop char hands env match rig anim fx cam retopo fix optimize export audit ask doctor`. No mode: classify with `references/intents.md`. Argument grammar: `references/arguments.md`.
+`/blender <mode> "<what>" [target=game_realtime|film_cinematic|dual_cage] [swarm=auto|single|swarm] [ref=<file>] [role=<budget row>] [tris=<n>] [theme=<name>] [engine=<name>] [platform=pc|mobile]`
+Modes: `prop char hands env match sculpt look rig anim fx cam retopo fix optimize export audit ask doctor`. No mode: classify with `references/intents.md`. Argument grammar: `references/arguments.md`.
 
 ## Steps
 1. PRE-FLIGHT once per session: call `session_manage(action="init")` (or read `docs/blender/config.md`, `docs/blender/ground-rules.md`, `docs/blender/assets.md` from the resolved Session Vault). Run `docs/blender/scripts/scene_info.py`. Quote Blender version.

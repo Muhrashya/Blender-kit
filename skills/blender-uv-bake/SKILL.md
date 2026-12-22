@@ -12,7 +12,7 @@ Role | texture size (config.md) | UV mode (`auto_seams` | `conformal` | `smart_p
 
 ## Steps
 1. DECISIONS: if `state.md` has not locked the UV/texture strategy (`Q1: UV Mode — Zero-Bleed Per-Facet Palette Atlas vs Auto-Seam Angle/Conformal Unwrap vs Box/Cylinder/Sphere Projection`, `Q2: Texture Resolution & Map Slots`), decide per `ask_mode` in config.md (default `when_needed`: take the `(Recommended)` option, label it [ASSUMED], and ask at most one question, only when no safe default exists).
-2. PATH by style (`style.md`): palette / low-poly (`voxel`, `lowpoly`) -> section A of `references/uv-rules.md` or `method="zero_bleed_facet_atlas"`; baked / PBR (`stylized`, `realistic`) -> section B of `references/uv-rules.md`.
+2. PATH by theme (`docs/blender/theme.md` row Materials and textures): palette (`voxel`, `lowpoly`, `pixel`, and flat-colour themes such as `cartoon`, `anime`, `comic`) -> section A of `references/uv-rules.md` or `method="zero_bleed_facet_atlas"`; painted, baked or PBR (`stylized`, `realistic`, or a custom theme that says so) -> section B of `references/uv-rules.md`.
 3. NATIVE SEAMS, UNWRAP, TEXEL DENSITY & PACK (`uv_unwrap_and_pack`):
    - Call MCP tool `uv_unwrap_and_pack` (script mode: `kit_uv_unwrap` in `docs/blender/scripts/blender_kit_ops.py`) with:
      - `method="auto_seams"` (marks seams at boundary edges + hard edges `>= seam_angle_deg`, unwraps with `ANGLE_BASED`, and packs islands with `island_margin`).
@@ -21,7 +21,7 @@ Role | texture size (config.md) | UV mode (`auto_seams` | `conformal` | `smart_p
      - `method="cube_project"`, `"cylinder_project"`, `"sphere_project"`, or `"smart_project"` for architectural, tubular, spherical, or mechanical parts.
    - Set `scale_to_target_density=True` with `texture_size` and `target_density_px_per_m` from `config.md` to normalize texel density automatically.
 4. TEXEL DENSITY AUDIT: run `audit_run_isolated(audit_type="uv", target_objects=[...], texture_px=..., target_density=...)` (or `docs/blender/scripts/audit_uv.py`). Keep all islands within `+-20%` tolerance and `out_of_bounds_uvs == 0`.
-5. BAKE (baked styles, `dual_cage` high-to-low, or procedural-to-texture): call MCP tool `bake_maps` (script mode: `kit_bake_maps` in `docs/blender/scripts/blender_kit_ops.py`, e.g., `lp_obj_name`, optional `hp_obj_name`, `maps=["NORMAL", "AO", "DIFFUSE", "ROUGHNESS"]`, `cage_extrusion`, `margin`), or follow `references/bake.md`. Verify by `look` screenshot: LP with baked map vs HP/reference.
+5. BAKE (baked themes, `dual_cage` high-to-low, or procedural-to-texture): call MCP tool `bake_maps` (script mode: `kit_bake_maps` in `docs/blender/scripts/blender_kit_ops.py`, e.g., `lp_obj_name`, optional `hp_obj_name`, `maps=["NORMAL", "AO", "DIFFUSE", "ROUGHNESS"]`, `cage_extrusion`, `margin`), or follow `references/bake.md`. Verify by `look` screenshot: LP with baked map vs HP/reference.
 6. SAVE working textures to `<session_dir>/assets/<asset>/textures/` (or `blender-out/<asset>/textures/` on SHIP); pack images (`img.pack()`); names per config.md.
 7. AUDIT: run `audit_run_isolated(audit_type="uv")` and `audit_run_isolated(audit_type="visual_match")` (`bleed_ratio <= 0.05`).
 

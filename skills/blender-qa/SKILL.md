@@ -21,9 +21,10 @@ Asset name | asset type (`prop` / `env` / `char` / `hands` / `fx-mesh` / `fx-fli
      1. Silhouette & aspect ratio (`audit_visual_match.py` `pass = true`).
      2. Dual-target topology integrity (`film_cinematic`: `ngons == 0`, `curved_surface_tris == 0`, `pole_balance % 8 == 0`, `SUBSURF` live; `game_realtime`: `ngons == 0`, `tris <= budget`, `poles_near_joints == 0`).
      3. Texture & surface quality (`bleed_faces == 0`, zero missing-texture white occlusion patches, zero inverted black facets).
-5. DEFECTS: classify per `references/verdict-template.md` section 2 (blocker, major, minor).
-6. VERDICT: SHIP only with zero blockers and zero majors; minors listed. Else NO-SHIP with the route for each defect (and in Swarm Mode, route strictly to the owning specialist `agent_role`).
-7. RECORD: write the verdict block (`references/verdict-template.md` section 1) to `<session_dir>/assets/<asset>/qa.md`; update `assets.md` row and `state.md`.
+5. THEME: `look_apply_theme(theme=<asset theme>, obj_names=[...], action="check")` must pass when the brief asks for the look (materials themed, outline as the theme says, view transform); check the theme's Audit overrides row before counting a finding.
+6. DEFECTS: classify per `references/verdict-template.md` section 2 (blocker, major, minor).
+7. VERDICT: SHIP only with zero blockers and zero majors; minors listed. Else NO-SHIP with the route for each defect (and in Swarm Mode, route strictly to the owning specialist `agent_role`).
+8. RECORD: write the verdict block (`references/verdict-template.md` section 1) to `<session_dir>/assets/<asset>/qa.md`; update `assets.md` row and `state.md`.
 
 ## Hard rules
 | Rule | Detail |

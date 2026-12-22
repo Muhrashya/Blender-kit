@@ -9,7 +9,7 @@ Put a label on every limit, engine fact and measurement you write in a brief, sp
 |---|---|---|
 | [USER] | the user stated it in chat or in docs/blender/config.md | user text |
 | [MEASURED] | produced by a script or MCP call in THIS session | audit JSON, scene_info JSON, screenshot file |
-| [DOC] | copied from a docs/blender/ file that has a `source:` URL and a real `verified:` date | engine.md, style.md |
+| [DOC] | copied from a docs/blender/ file that has a `source:` URL and a real `verified:` date | engine.md, theme.md |
 | [RECALLED] | written from the kit author's memory, not confirmed | seed engine profiles |
 | [START] | starting-point default from this kit, NOT an engine limit | config.md budgets |
 | [ASSUMED] | you chose it because nothing else was available | your own choice |
@@ -85,3 +85,6 @@ Ask only for facts you cannot verify and that change the result: at most 1 quest
 Skip rules (routes.md section 5) apply in every mode; each skip is a Decision labeled [ASSUMED] and the user can reverse it.
 Waiver: when the user says "waive", "skip this check", "ignore", "lewati" or "abaikan", record in state.md `waivers` (check, reason, date), mark that gate WAIVED (not PASS), continue. QA lists waived gates as accepted risk in the verdict.
 Never waivable: checkpoint before destructive steps; saving the .blend before running code; file-exists check after export; evidence labels (no claiming compliance with an UNVERIFIED limit); honest reporting of an audit result.
+
+## 11. Theme
+The asset's theme is brief.md Theme (from `theme=`, the prompt or the reference picture), else config.md `theme`. Read that theme's file: `docs/blender/theme.md` when it is the project theme, else `docs/blender/themes/<theme>.md`. One asset in another theme never changes config.md `theme`. A look that no theme file describes: run `/blender-setup theme <name>` to make one before modeling.

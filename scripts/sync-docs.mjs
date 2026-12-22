@@ -1,4 +1,4 @@
-// Regenerates docs/blender/ (this repo's own sample project: engine roblox, style lowpoly, platform pc)
+// Regenerates docs/blender/ (this repo's own sample project: engine generic-gltf, theme lowpoly, platform pc)
 // from skills/blender-setup/templates/, laid out exactly as blender-setup step 3 lays out a real project,
 // so the two can never drift again. Only docs/blender/assets.md (sample project data) is hand-written.
 // Also keeps the repo's AGENTS.md block equal to templates/agents-block.md.
@@ -11,14 +11,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const templatesDir = path.join(root, "skills", "blender-setup", "templates");
 export const docsDir = path.join(root, "docs", "blender");
 
-// The sample project's choices (what blender-setup would write for "Roblox, low poly, PC").
-export const SAMPLE = { engine: "roblox", style: "lowpoly", platform: "pc" };
+// The sample project's choices (what blender-setup would write for "glTF, low poly, PC").
+export const SAMPLE = { engine: "generic-gltf", theme: "lowpoly", platform: "pc" };
 
 // Kit-owned paths, as blender-setup step 3 copies them.
-export const MIRRORED_DIRS = ["scripts", "reference", "styles", "engines"];
+export const MIRRORED_DIRS = ["scripts", "reference", "themes", "engines"];
 export const MIRRORED_FILES = ["ground-rules.md"];
 export const PER_ASSET_TEMPLATES = ["brief.md", "state.md", "ref-analysis.md", "fx-spec.md", "shot-list.md"];
-const GENERATED_PROJECT_FILES = ["config.md", "engine.md", "style.md"];
+const GENERATED_PROJECT_FILES = ["config.md", "engine.md", "theme.md"];
 
 // Build and OS litter that must never be mirrored (compileall and Blender write __pycache__ next to the scripts).
 const IGNORED = (name) => name === "__pycache__" || name.endsWith(".pyc") || name === ".DS_Store" || name === "Thumbs.db";
@@ -58,7 +58,7 @@ export function expectedDocsFiles() {
   for (const [k, v] of Object.entries(SAMPLE)) config = setConfigKey(config, k, v);
   files.set("config.md", Buffer.from(config));
   files.set("engine.md", fs.readFileSync(path.join(templatesDir, "engines", `${SAMPLE.engine}.md`)));
-  files.set("style.md", fs.readFileSync(path.join(templatesDir, "styles", `${SAMPLE.style}.md`)));
+  files.set("theme.md", fs.readFileSync(path.join(templatesDir, "themes", `${SAMPLE.theme}.md`)));
   return files;
 }
 

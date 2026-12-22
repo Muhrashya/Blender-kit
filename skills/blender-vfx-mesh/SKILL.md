@@ -11,7 +11,7 @@ FX spec (blender-vfx), mask textures (blender-vfx-texture), engine.md VFX rows (
 Shape type | size in meters | trigger | platform.
 
 ## Steps
-1. SHAPE + STYLE: pick from `references/shapes.md`; triangle range from `docs/blender/reference/vfx-styles.md` (low-poly 8-60, voxel 12-120 boxes, stylized 30-150, realistic 100-500). Low-poly: faceted shards, flat discs/rings/stars, hard alpha mask.
+1. SHAPE + STYLE: pick from `references/shapes.md`; triangle range from the theme's row of `docs/blender/reference/vfx-themes.md` (lowpoly and pixel 8-60, voxel 12-120 boxes, anime and comic 20-120, stylized and cartoon 30-150, realistic 100-500). Low-poly: faceted shards, flat discs/rings/stars, hard alpha mask.
 2. UV: U runs in the direction of motion; V across; all UVs in 0-1.
 3. PIVOT: origin at the effect origin (slash: handle end, ring: center, beam: start, dome: base center); apply scale and rotation.
 4. VERTEX COLOR (only if engine.md says supported): R = fade along length/life, G = edge softness.

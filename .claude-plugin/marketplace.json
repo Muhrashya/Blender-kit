@@ -7,7 +7,7 @@
     {
       "name": "blender-kit",
       "source": "./",
-      "description": "21 skills: /blender router with state and intent switching, setup, diagnose, ref analysis, modeling, topology, topology-fix, retopo, hands, UV/bake, material, rig, animate, cinematic camera, VFX (realistic or low-poly: router, mesh, flipbook, texture, sim), QA, export.",
+      "description": "22 skills for any object in any theme (realistic, stylized, low poly, voxel, cartoon, anime, comic, 8-bit pixel): /blender router with state and intent switching, setup, diagnose, ref analysis, modeling (primitives, bmesh, modifier recipes), sculpting, topology, topology-fix, retopo, hands, UV/bake, material and theme looks, rig, animate (rigs and any object), cinematic camera, VFX in every theme (router, mesh, flipbook, texture, sim), QA, export.",
       "category": "creative",
       "author": { "name": "blender-kit contributors" }
     }

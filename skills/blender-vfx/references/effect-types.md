@@ -2,7 +2,7 @@
 
 Contents: 1 classification | 2 timing | 3 effect recipes | 4 what never ships
 
-Style (realistic, stylized, low-poly game-like, voxel) is defined in `docs/blender/reference/vfx-styles.md`; full per-effect recipes are in `cookbook.md`.
+The theme (realistic, stylized, lowpoly, voxel, cartoon, anime, comic, pixel, or a custom one) is defined in `docs/blender/reference/vfx-themes.md`; full per-effect recipes are in `cookbook.md`.
 
 ## 1. Classification
 | Type | Good for | Method in Blender | Delivered | Skill |

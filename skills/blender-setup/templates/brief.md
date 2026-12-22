@@ -9,7 +9,7 @@ Written by /blender before any modeling. Every value carries a label (see ground
 | Role (budget row) | | [USER] or [ASSUMED] |
 | Triangle budget (final mesh) | | [START] or [USER] |
 | Deforming (rigged or animated) | yes / no | [USER] or [ASSUMED] |
-| Style | voxel / lowpoly / stylized / realistic | [USER] |
+| Theme | realistic / stylized / lowpoly / voxel / cartoon / anime / comic / pixel / custom (docs/blender/theme.md) | [USER] (the reference picture or the prompt) |
 | Engine profile | | [USER] |
 | Platform | pc / mobile | [USER] |
 | Camera distance in game | close / mid / far | [USER] or [ASSUMED] |

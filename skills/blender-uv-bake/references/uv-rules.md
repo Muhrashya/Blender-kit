@@ -19,13 +19,13 @@ Contents: 1 seams | 2 packing and margin | 3 section A palette | 4 section B bak
 | Rotation | allow only if the texture has no directional detail |
 | Coverage | aim for over 80 percent of UV space used [START] |
 
-## 3. Section A: palette textures (voxel, lowpoly)
+## 3. Section A: palette textures (voxel, lowpoly, pixel and flat-colour themes)
 | Item | Rule |
 |---|---|
 | Texture | 16x16 to 64x64 palette, one texel per color |
 | UV | island collapsed onto the texel center of its color: place UVs at (x + 0.5)/W, (y + 0.5)/H |
 | Filtering | nearest in the engine; mention in the export report |
-| Gradients | a ramp row in the palette if the style needs smooth shading |
+| Gradients | a ramp row in the palette if the theme needs smooth shading |
 | Audit | audit_uv density does not apply; check UVs inside 0-1 and unique colors count |
 
 ## 4. Section B: baked textures (stylized, realistic)
